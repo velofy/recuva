@@ -14,14 +14,18 @@ use crate::ntfs_record::{self as record, Record, COMPRESSED, ENCRYPTED, INDEX};
 use crate::ntfs_start;
 use crate::ntfs_tree::{known_as, report, Tree};
 use crate::ranges::Ranges;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// How much is read at a time.
 const WINDOW: u64 = 1024 * 1024;
 /// The largest file record.
 const MAX_RECORD: usize = 65536;
-/// How sure a check has to be before it stops.
+/// The score that ends a check of a new start, and of one that other records fit already.
 const SURE: i32 = 12;
+const ENOUGH: i32 = 4;
+/// The most reads for one check, and for all of them. Each can be a seek.
+const MAX_CHECKS: u32 = 48;
+const MAX_READS: u32 = 150_000;
 
 /// What the search for lost records starts with.
 pub struct Clues<'a> {
@@ -177,6 +181,8 @@ fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink)
     starts.extend(ntfs_start::from_tables(&all));
     // Where partitions start on most disks: at once, after one track, or at 1 MB.
     starts.extend_from_slice(&[0, 63 * 512, 1 << 20]);
+    let mut seen: HashSet<u64> = HashSet::new();
+    starts.retain(|start| *start < src.size() && seen.insert(*start));
     let mut left = assign(src, &starts, all, &mut lots, sink);
     if !left.is_empty() && !sink.stopped() {
         let starts = ntfs_start::from_indexes(src, &left, &clues.indexes);
@@ -204,17 +210,18 @@ fn assign(
 ) -> Vec<Group> {
     let mut left: Vec<Group> = Vec::new();
     let mut last: Option<u64> = None;
+    let mut reads = MAX_READS;
     for mut group in all {
         let mut best: Option<(i32, u64)> = None;
-        for start in last.iter().chain(starts.iter()) {
+        for (start, goal) in last.iter().map(|s| (*s, ENOUGH)).chain(starts.iter().map(|s| (*s, SURE))) {
             if sink.stopped() {
                 return left;
             }
-            let score = judge(src, &place(src, *start, group.cluster, group.size), &group);
+            let score = judge(src, &place(src, start, group.cluster, group.size), &group, goal, &mut reads);
             if score > best.map_or(0, |b| b.0) {
-                best = Some((score, *start));
+                best = Some((score, start));
             }
-            if score >= SURE {
+            if score >= goal {
                 break;
             }
         }
@@ -235,42 +242,50 @@ fn place(src: &dyn Source, base: u64, cluster: u64, size: usize) -> Boot {
 }
 
 /// Says how well a group's directories and files fit a volume that starts at a place: more
-/// than 0 if they do.
-fn judge(src: &dyn Source, boot: &Boot, group: &Group) -> i32 {
+/// than 0 if they do. Stops at `goal`, or when it is clear that they don't.
+fn judge(src: &dyn Source, boot: &Boot, group: &Group, goal: i32, reads: &mut u32) -> i32 {
     let mut score = 0i32;
-    let mut reads = 0u32;
+    let last = reads.saturating_sub(MAX_CHECKS);
     for r in group.records.iter().filter(|r| r.live) {
-        if let Some(points) = fits(src, boot, r) {
-            score += points;
-            reads += 1;
-        }
-        if score >= SURE || score <= -SURE || reads >= 64 {
+        score += fits(src, boot, r, reads);
+        if score >= goal || score <= -SURE / 2 || *reads <= last {
             break;
         }
     }
     score
 }
 
-/// Checks what is where a record says that its content is. `None` if that can't tell.
-fn fits(src: &dyn Source, boot: &Boot, r: &Record) -> Option<i32> {
-    if let Some(index) = r.streams.iter().find(|s| s.kind == INDEX && s.vcn == 0) {
-        let first = index.runs.first().filter(|run| !run.is_hole())?;
-        let mut b = read_vec(src, boot.place(first.off), 4096);
+/// Checks what is where a record says that its content is. Gives 0 if that can't tell.
+fn fits(src: &dyn Source, boot: &Boot, r: &Record, reads: &mut u32) -> i32 {
+    let index = r.streams.iter().find(|s| s.kind == INDEX && s.vcn == 0);
+    let content = match index.or(main_stream(r)) {
+        Some(s) => s,
+        None => return 0,
+    };
+    let first = match content.runs.first() {
+        Some(run) if !run.is_hole() && content.init >= 16 && *reads > 0 => boot.place(run.off),
+        _ => return 0,
+    };
+    if index.is_some() {
+        *reads -= 1;
         // The block names the directory that it belongs to.
-        return match names::block(&mut b) {
-            Some(block) if block.owner == known_as(r) => Some(4),
-            Some(_) => Some(-2),
-            None => Some(-1),
+        return match names::block(&mut read_vec(src, first, 4096)) {
+            Some(block) if block.owner == known_as(r) => 4,
+            Some(_) => -2,
+            // It can have been overwritten since.
+            None => 0,
         };
     }
-    let content = main_stream(r)?;
-    let first = content.runs.first().filter(|run| !run.is_hole())?;
-    let ext = ext_of(&r.names.first()?.text);
-    if ext.is_empty() || content.flags & (COMPRESSED | ENCRYPTED) != 0 || content.init < 16 {
-        return None;
+    let ext = r.names.first().map_or(String::new(), |n| ext_of(&n.text));
+    if ext.is_empty() || content.flags & (COMPRESSED | ENCRYPTED) != 0 {
+        return 0;
     }
-    let b = read_vec(src, boot.place(first.off), content.init.min(4096) as usize);
-    carve::agrees(&ext, &b).map(|yes| if yes { 2 } else { -1 })
+    *reads -= 1;
+    match carve::agrees(&ext, &read_vec(src, first, content.init.min(4096) as usize)) {
+        Some(true) => 2,
+        Some(false) => -1,
+        None => 0,
+    }
 }
 
 #[cfg(test)]
