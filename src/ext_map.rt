@@ -58,7 +58,11 @@ struct Walk<'a> {
     next: u64,
     runs: Vec<Run>,
     whole: bool,
+    /// The index blocks that were read, and how many blocks of content they gave.
     seen: HashSet<u64>,
+    mapped: u64,
+    /// The map goes on after the file's size.
+    more: bool,
 }
 
 /// The first part of the checksum of an inode's index blocks.
@@ -144,7 +148,7 @@ pub fn layout(fs: &Fs, from: &dyn Index, inode: &Inode, strict: bool, budget: &m
     }
     let seed = node_seed(fs, inode);
     let mut w =
-        Walk { fs, from, seed, strict, total, next: 0, runs: Vec::new(), whole: true, seen: HashSet::new() };
+        Walk { fs, from, seed, strict, total, next: 0, runs: Vec::new(), whole: true, seen: HashSet::new(), mapped: 0, more: false };
     if inode.flags & FLAG_EXTENTS != 0 {
         if total > 1 << 32 {
             return Layout { runs: Vec::new(), whole: false };
@@ -161,6 +165,11 @@ pub fn layout(fs: &Fs, from: &dyn Index, inode: &Inode, strict: bool, budget: &m
     if w.next < w.total {
         let rest = w.total - w.next;
         w.hole(rest);
+    }
+    // An index block that was used again can look like one with holes. The count shows it.
+    if strict && !w.more && fs.sb.cluster == 1 {
+        let found = w.mapped + w.seen.len() as u64;
+        w.whole = w.whole && inode.data_blocks(fs).map_or(false, |n| found >= n);
     }
     Layout { runs: w.runs, whole: w.whole }
 }
@@ -192,6 +201,7 @@ impl<'a> Walk<'a> {
             let e = 12 + i * 12;
             let logical = le32(node, e) as u64;
             if logical >= self.total {
+                self.more = true;
                 return;
             }
             if logical < self.next || !budget.take() {
@@ -209,6 +219,7 @@ impl<'a> Walk<'a> {
                     continue;
                 }
                 self.hole(logical - self.next);
+                self.mapped += count;
                 if written {
                     self.add(start, count);
                 } else {
@@ -278,6 +289,7 @@ impl<'a> Walk<'a> {
             return;
         }
         if level == 0 {
+            self.mapped += 1;
             self.add(block, 1);
             return;
         }

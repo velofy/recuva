@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 /// The group's inode table was never used, and the disk may have anything there.
 pub const INODE_UNINIT: u16 = 1;
-/// The group's bitmap of blocks was never written, because no file has any of them.
+/// The group's bitmap of blocks was never written, because no file has any of its blocks.
 pub const BLOCK_UNINIT: u16 = 2;
 
 /// What a group descriptor says. `inode_table` is 0 if no copy of it makes sense.
@@ -28,7 +28,20 @@ pub struct Group {
     pub current: bool,
 }
 
+/// Which of the volumes at one place is meant, if one was made over another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    /// The one that is there now.
+    Now,
+    /// One from before, whose superblock survived. Anything of it may be written over.
+    Old,
+    /// What the one before left in the inode tables of the one that is there now, where no
+    /// inode was used yet. This works if both have the same shape.
+    Rest,
+}
+
 pub struct Fs<'a> {
+    pub view: View,
     pub src: &'a dyn Source,
     pub base: u64,
     pub sb: Super,
@@ -49,17 +62,17 @@ impl<'a> Fs<'a> {
             Some(sb) if sb.group == 0 => sb,
             _ => ext_sb::backup(src, base, len)?,
         };
-        Some(Fs::with(src, base, sb))
+        Some(Fs::with(src, base, sb, View::Now))
     }
 
     /// Opens a volume from any copy of its superblock.
-    pub fn with(src: &'a dyn Source, base: u64, sb: Super) -> Fs<'a> {
+    pub fn with(src: &'a dyn Source, base: u64, sb: Super, view: View) -> Fs<'a> {
         let crc = Crc::new();
         let seed = match sb.seed {
             Some(seed) => seed,
             None => crc.update(!0, &sb.uuid),
         };
-        let mut fs = Fs { src, base, sb, groups: Vec::new(), newer: HashMap::new(), crc, seed };
+        let mut fs = Fs { view, src, base, sb, groups: Vec::new(), newer: HashMap::new(), crc, seed };
         fs.load_groups();
         fs
     }
@@ -141,7 +154,8 @@ impl<'a> Fs<'a> {
                         let from = k * self.sb.desc_size as usize;
                         let desc = &data[from..from + self.sb.desc_size as usize];
                         if slot.is_none() {
-                            *slot = self.descriptor(first + k as u64, desc, i == 0, strict);
+                            let current = i == 0 && self.view != View::Old;
+                            *slot = self.descriptor(first + k as u64, desc, current, strict);
                         }
                     }
                 }
@@ -162,7 +176,7 @@ impl<'a> Fs<'a> {
         }
     }
 
-    /// The places of a block of group descriptors: the first copy, then the backups.
+    /// The places of a block of group descriptors, in the order in which to try them.
     fn descriptor_blocks(&self, index: u64) -> Vec<u64> {
         let sb = &self.sb;
         let each = sb.block / sb.desc_size;
@@ -188,11 +202,17 @@ impl<'a> Fs<'a> {
             }
             g += 1;
         }
+        if self.view == View::Old {
+            // A new volume has its own table where the first was. The copy that came with this
+            // superblock is the most likely to be the old one's.
+            let own = if sb.group == 0 { head } else { sb.group_start(sb.group as u64) };
+            out.insert(0, own + 1 + index);
+        }
         out
     }
 
     /// Reads a group descriptor, if it makes sense.
-    fn descriptor(&self, group: u64, d: &[u8], first_copy: bool, strict: bool) -> Option<Group> {
+    fn descriptor(&self, group: u64, d: &[u8], current: bool, strict: bool) -> Option<Group> {
         let wide = self.sb.desc_size >= 64;
         let high = |at: usize| -> u64 { if wide { (le32(d, at) as u64) << 32 } else { 0 } };
         let high16 = |at: usize| -> u32 { if wide { (le16(d, at) as u32) << 16 } else { 0 } };
@@ -229,19 +249,18 @@ impl<'a> Fs<'a> {
             free_inodes: le16(d, 14) as u32 | high16(46),
             flags: le16(d, 18),
             unused: le16(d, 28) as u32 | high16(50),
-            current: first_copy && right,
+            current: current && right,
         })
     }
 
-    /// The bitmap of a group's clusters in use, if its count of free ones fits the
-    /// descriptor's. It is empty if none is.
+    /// The bitmap of a group's clusters in use, if its count of free ones fits the descriptor's.
     pub fn block_bitmap(&self, group: u64) -> Option<Vec<u8>> {
         let g = self.groups.get(group as usize)?;
         if !g.current || g.block_bitmap == 0 {
             return None;
         }
         if g.flags & BLOCK_UNINIT != 0 {
-            return Some(Vec::new());
+            return Some(self.own_blocks(group, g));
         }
         let bits = self.block(g.block_bitmap);
         let blocks = (self.sb.blocks - self.sb.group_start(group)).min(self.sb.blocks_per_group);
@@ -252,6 +271,28 @@ impl<'a> Fs<'a> {
             }
         }
         if free == g.free_blocks { Some(bits) } else { None }
+    }
+
+    /// The bitmap of a group that no file uses: only the volume's own blocks are set.
+    fn own_blocks(&self, group: u64, g: &Group) -> Vec<u8> {
+        let mut bits = vec![0u8; self.sb.block as usize];
+        let start = self.sb.group_start(group);
+        let mut own = vec![(g.block_bitmap, 1), (g.inode_bitmap, 1), (g.inode_table, self.table_blocks())];
+        if self.sb.has_super(group) {
+            let table = (self.sb.groups() * self.sb.desc_size).div_ceil(self.sb.block);
+            own.push((start, 1 + table + self.sb.reserved));
+        }
+        for (first, count) in own {
+            for block in first..first + count {
+                if block >= start && block - start < self.sb.blocks_per_group {
+                    let i = (block - start) / self.sb.cluster;
+                    if let Some(x) = bits.get_mut((i / 8) as usize) {
+                        *x |= 1 << (i % 8);
+                    }
+                }
+            }
+        }
+        bits
     }
 
     /// The bitmap of a group's inodes in use, on the same condition.
@@ -310,6 +351,18 @@ mod tests {
         assert_eq!(fs.groups[1].inode_table, 8193 + 4);
         assert!(fs.groups[2].current);
         assert_eq!(fs.used_inodes(0), 64);
+    }
+
+    #[test]
+    fn sets_the_volumes_own_blocks_in_an_unused_group() {
+        let mut m = Maker::new(128);
+        m.data[2 * 1024 + 32 + 18] = BLOCK_UNINIT as u8;
+        let src = Memory { data: m.data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        let bits = fs.block_bitmap(1).unwrap();
+        // The superblock, the descriptors, two bitmaps and 8 blocks of inodes.
+        assert_eq!(bits.iter().fold(0, |sum, b| sum + b.count_ones()), 12);
+        assert!(bit(&bits, 11) && !bit(&bits, 12));
     }
 
     #[test]

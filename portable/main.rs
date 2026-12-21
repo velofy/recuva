@@ -40,6 +40,8 @@ mod ext_fs;
 mod ext_inode;
 #[path = "../src/ext_jbd.rt"]
 mod ext_jbd;
+#[path = "../src/ext_lost.rt"]
+mod ext_lost;
 #[cfg(test)]
 #[path = "../src/ext_make.rt"]
 mod ext_make;

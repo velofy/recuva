@@ -1,10 +1,11 @@
 //! The current state of an ext volume: its live files with their folders.
 
 use crate::ext_dir::{self, KIND_DIR};
-use crate::ext_fs::{bit, Fs};
-use crate::ext_inode::{Inode, FLAG_EA_INODE, FLAG_INLINE};
+use crate::ext_fs::{bit, Fs, View};
+use crate::ext_inode::{credible, Inode, FLAG_EA_INODE, FLAG_INLINE};
 use crate::ext_map::{self, Budget};
-use crate::model::{Found, FsKind, Origin, Sink};
+use crate::model::{Found, FsKind, Health, Origin, Sink};
+use crate::scan::is_zero;
 use std::collections::HashMap;
 
 pub const ROOT: u32 = 2;
@@ -57,8 +58,9 @@ pub struct State {
     paths: HashMap<u32, String>,
 }
 
-/// Passes the raw inodes of a group to `each`, from the first to the last that was used.
-pub fn table(fs: &Fs, group: u64, count: u32, each: &mut dyn FnMut(u32, &[u8])) {
+/// Passes the raw inodes of a group to `each`, from the first to the last that was used. An
+/// older volume doesn't say which that was, but a long run of zeros does.
+fn table(fs: &Fs, group: u64, count: u32, each: &mut dyn FnMut(u32, &[u8])) {
     let size = fs.sb.inode_size;
     let start = match fs.groups.get(group as usize) {
         Some(g) if g.inode_table != 0 => g.inode_table,
@@ -66,11 +68,15 @@ pub fn table(fs: &Fs, group: u64, count: u32, each: &mut dyn FnMut(u32, &[u8])) 
     };
     let first = group * fs.sb.inodes_per_group as u64 + 1;
     let blocks = (count as u64 * size).div_ceil(fs.sb.block);
-    let step = (BATCH / fs.sb.block).max(1);
+    let batch = if fs.view == View::Now { BATCH } else { BATCH / 16 };
+    let step = (batch / fs.sb.block).max(1);
     let mut done = 0u64;
     while done < blocks {
         let n = step.min(blocks - done);
         let data = fs.blocks(start + done, n);
+        if fs.view != View::Now && is_zero(&data) {
+            return;
+        }
         let before = done * fs.sb.block / size;
         for (i, raw) in data.chunks_exact(size as usize).enumerate() {
             let index = before + i as u64;
@@ -102,11 +108,18 @@ impl State {
             if group % (groups / 100 + 1) == 0 {
                 sink.progress(group, groups);
             }
-            let used = fs.used_inodes(group);
+            let used = if fs.view == View::Now { fs.used_inodes(group) } else { fs.sb.inodes_per_group };
             if used == 0 {
                 continue;
             }
-            let bits = fs.inode_bitmap(group);
+            let mut bits = if fs.view == View::Old { None } else { fs.inode_bitmap(group) };
+            if fs.view == View::Rest {
+                // Here the inodes count that the volume doesn't use.
+                match bits.as_mut() {
+                    Some(bits) => bits.iter_mut().for_each(|x| *x = !*x),
+                    None => continue,
+                }
+            }
             table(fs, group, used, &mut |ino, raw| {
                 let i = Inode::parse(ino, raw);
                 let index = (ino as u64 - 1) % fs.sb.inodes_per_group as u64;
@@ -114,8 +127,13 @@ impl State {
                 if !i.is_file() && !i.is_dir() {
                     return;
                 }
+                if fs.view != View::Now && !credible(fs, &i, raw) {
+                    return;
+                }
                 if !i.is_live() {
-                    s.gone.push(i);
+                    if fs.view != View::Rest {
+                        s.gone.push(i);
+                    }
                 } else if taken {
                     s.live.push(i);
                 }
@@ -135,7 +153,7 @@ impl State {
                 inside.push((i.ino, ext_dir::read_inline(fs, i.ino, &i.inline)));
                 continue;
             }
-            for run in ext_map::layout(fs, fs, i, false, budget).runs {
+            for run in ext_map::layout(fs, fs, i, fs.view == View::Old, budget).runs {
                 if !run.is_hole() {
                     parts.push(((run.off - fs.base) / fs.sb.block, run.len / fs.sb.block, i.ino));
                 }
@@ -153,7 +171,10 @@ impl State {
             }
             for b in 0..*count {
                 let names = ext_dir::read(fs, &fs.block(start + b));
-                self.add_names(*ino, names);
+                // An older volume's folder may be written over.
+                if fs.view == View::Now || (names.whole && (names.own == 0 || names.own == *ino)) {
+                    self.add_names(*ino, names);
+                }
             }
         }
         self.parts = parts;
@@ -189,7 +210,7 @@ impl State {
         let mut chain: Vec<u32> = Vec::new();
         let mut at = ino;
         let mut path = String::new();
-        while at != ROOT {
+        while at != ROOT && at != 0 {
             if let Some(p) = self.paths.get(&at) {
                 path = p.clone();
                 break;
@@ -256,7 +277,11 @@ impl State {
             };
             let path = if parent == 0 { lost_folder(fs, i.ino) } else { self.path(parent) };
             let mut f = found(name, path, i, Origin::Live);
-            f.runs = ext_map::layout(fs, fs, i, false, budget).runs;
+            let l = ext_map::layout(fs, fs, i, fs.view == View::Old, budget);
+            f.runs = l.runs;
+            if !l.whole {
+                f.health = Health::Partial;
+            }
             if f.size == 0 || !f.runs.is_empty() || !f.inline.is_empty() {
                 sink.emit(f);
             }

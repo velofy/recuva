@@ -1,8 +1,9 @@
 //! ext2, ext3 and ext4, and what their journal remembers.
 
 use crate::disk::{read_vec, Source};
-use crate::ext_fs::Fs;
+use crate::ext_fs::{Fs, View};
 use crate::ext_jbd::Log;
+use crate::ext_lost;
 use crate::ext_map::Budget;
 use crate::ext_old::Old;
 use crate::ext_sb::{self, Super};
@@ -46,12 +47,16 @@ fn volume(sb: &Super, base: u64) -> Volume {
 
 /// Reports every live and deleted file that the volume's own records describe.
 pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
-    let mut fs = match Fs::open(src, vol.base, vol.len) {
-        Some(fs) => fs,
-        None => return,
-    };
+    if let Some(fs) = Fs::open(src, vol.base, vol.len) {
+        survey(fs, sink);
+    }
+}
+
+/// Reports the files of an open volume, and then what its journal and its folders remember.
+pub fn survey(mut fs: Fs, sink: &mut dyn Sink) {
     let mut budget = Budget::new();
-    let mut log = Log::open(&fs, &mut budget, sink);
+    // The journal knows the volume that is there now, and not what is left of another.
+    let mut log = if fs.view == View::Rest { None } else { Log::open(&fs, &mut budget, sink) };
     if let Some(log) = log.as_mut() {
         log.replay(&mut fs);
     }
@@ -71,7 +76,9 @@ pub fn sniff(sector: &[u8]) -> Option<Hint> {
 }
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
-pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    ext_lost::harvest(src, hints, vols, sink);
+}
 
 #[cfg(test)]
 mod tests {

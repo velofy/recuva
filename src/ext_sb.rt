@@ -37,6 +37,8 @@ pub struct Super {
     pub inodes_per_group: u32,
     pub inode_size: u64,
     pub desc_size: u64,
+    /// Blocks after each copy of the descriptors that are kept for more of them.
+    pub reserved: u64,
     /// The block group that this copy of the superblock is in.
     pub group: u32,
     pub compat: u32,
@@ -135,6 +137,7 @@ impl Super {
             inodes_per_group,
             inode_size,
             desc_size,
+            reserved: le16(b, 206) as u64,
             group,
             compat,
             incompat,

@@ -91,6 +91,9 @@ impl Old {
             old.read_tables(fs, state, log, sink);
         }
         for mut i in std::mem::take(&mut state.gone) {
+            if i.ino < 11 {
+                continue;
+            }
             let known = old.versions.contains_key(&i.ino);
             let rest = i.size == 0 && ext_map::may_remain(&i);
             if rest && i.is_dir() {
@@ -139,6 +142,10 @@ impl Old {
                 }
                 for (i, all) in slots.into_iter().enumerate() {
                     let ino = (first + b * each + i as u64) as u32;
+                    // The numbers below 11 are the volume's own, such as the journal.
+                    if ino < 11 && ino != ROOT {
+                        continue;
+                    }
                     let live = state.inode(ino);
                     let now = live.map(id);
                     if let Some(live) = live.filter(|i| i.is_file()) {
@@ -328,7 +335,7 @@ impl Old {
     /// Reports the deleted files whose content can be placed: for each user that an inode
     /// number had, the last state that still had its content.
     pub fn report(&mut self, fs: &Fs, state: &mut State, log: Option<&Log>, budget: &mut Budget, sink: &mut dyn Sink) {
-        let mut reuse = Reuse { groups: HashMap::new() };
+        let mut reuse = Reuse::new();
         let mut sizes = 0u32;
         let mut all: Vec<u32> = self.versions.keys().copied().collect();
         all.sort();
@@ -436,11 +443,15 @@ fn ending(fs: &Fs, f: &Found) -> u64 {
 
 /// Counts the blocks of deleted files that something uses again. Live files are known to the
 /// scan, but folders, index blocks and the journal are only in the volume's bitmaps.
-struct Reuse {
+pub struct Reuse {
     groups: HashMap<u64, Option<Vec<u8>>>,
 }
 
 impl Reuse {
+    pub fn new() -> Reuse {
+        Reuse { groups: HashMap::new() }
+    }
+
     fn blocks(&mut self, fs: &Fs, start: u64, count: u64) -> u64 {
         let mut sum = 0u64;
         for block in start..start + count {
@@ -462,13 +473,18 @@ impl Reuse {
         self.blocks(fs, block, 1) == 0 && self.groups.get(&group).is_some_and(|b| b.is_some())
     }
 
-    /// Grades a file, if parts of it are missing or in use. The scan grades the rest.
-    fn grade(&mut self, fs: &Fs, f: &mut Found, whole: bool) {
+    /// Grades a file, if parts of it are missing or in use. The scan grades the rest. The file
+    /// may come from an older volume at the same place, with blocks of another size.
+    pub fn grade(&mut self, fs: &Fs, f: &mut Found, whole: bool) {
         let mut stored = 0u64;
         let mut reused = 0u64;
         for r in f.runs.iter().filter(|r| !r.is_hole()) {
-            stored += r.len / fs.sb.block;
-            reused += self.blocks(fs, (r.off - fs.base) / fs.sb.block, r.len / fs.sb.block);
+            let start = (r.off.saturating_sub(fs.base) / fs.sb.block).max(fs.sb.first_data);
+            let end = (r.off.saturating_add(r.len).saturating_sub(fs.base)).div_ceil(fs.sb.block).min(fs.sb.blocks);
+            stored += r.len.div_ceil(fs.sb.block);
+            if start < end {
+                reused += self.blocks(fs, start, end - start);
+            }
         }
         if whole && reused == 0 {
             return;
