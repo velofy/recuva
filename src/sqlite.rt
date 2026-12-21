@@ -1,0 +1,114 @@
+//! SQLite databases: pages of one size, and a header that says how many there are.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, over, Rules, Step, Walk};
+use crate::kernel::{be16, be32, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+
+pub fn starts(b: &[u8]) -> bool {
+    let size = page_size(b);
+    b.starts_with(b"SQLite format 3\0") && size >= 512 && (size as u32).is_power_of_two() && b[21..24] == [64, 32, 32]
+}
+
+fn page_size(b: &[u8]) -> u64 {
+    if be16(b, 16) == 1 { 65536 } else { be16(b, 16) as u64 }
+}
+
+#[derive(Clone)]
+struct Pages {
+    at: u64,
+    size: u64,
+    /// How many pages there are, or 0 if the header doesn't say.
+    count: u64,
+}
+
+impl Walk for Pages {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        let number = self.at / self.size;
+        if self.count > 0 && number >= self.count {
+            return Step::End;
+        }
+        let most = if self.count > 0 { self.count } else { w.len() / self.size };
+        if self.at + self.size > w.len() || !page(w.at(self.at, self.size as usize), number == 0, most) {
+            return if self.count > 0 { Step::Bad } else { over(w, self.at) };
+        }
+        self.at += self.size;
+        Step::More
+    }
+}
+
+/// Whether this can be a page: a node of a B-tree whose cells are inside it, a list of page
+/// numbers, or a page that starts with the number of the next one.
+fn page(b: &[u8], first: bool, count: u64) -> bool {
+    let at = if first { 100 } else { 0 };
+    let head = match u8_at(b, at) {
+        2 | 5 => 12usize,
+        10 | 13 => 8,
+        _ => 0,
+    };
+    let cells = be16(b, at + 3) as usize;
+    if head > 0 && at + head + cells * 2 <= b.len() {
+        let inside = (0..cells).all(|i| {
+            let cell = be16(b, at + head + i * 2) as usize;
+            cell >= at + head && cell < b.len()
+        });
+        if inside {
+            return true;
+        }
+    }
+    // Overflow and free pages. In a map of pages, a kind from 1 to 5 comes first.
+    !first && (be32(b, 0) as u64 <= count || (1..=5).contains(&u8_at(b, 0)) && be32(b, 1) as u64 <= count)
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let b = w.at(0, 100).to_vec();
+    // The count is only right if the last program to write knew about it.
+    let count = if be32(&b, 24) == be32(&b, 92) { be32(&b, 28) as u64 } else { 0 };
+    let mut walk = Pages { at: 0, size: page_size(&b), count };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 256 << 20, steps: 4, weak: false });
+    if walk.at == 0 {
+        return None;
+    }
+    made(&w, walk.at, path, used, "sqlite", String::new(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    #[test]
+    fn pages_in_two_pieces() {
+        let mut file: Vec<u8> = Vec::new();
+        for i in 0..20u32 {
+            let start = file.len();
+            if i == 0 {
+                file.extend_from_slice(b"SQLite format 3\0\x10\0\x01\x01\0\x40\x20\x20\0\0\0\x07\0\0\0\x14");
+                file.resize(92, 0);
+                file.extend_from_slice(&[0, 0, 0, 7, 0, 0, 0, 0]);
+            }
+            if i == 9 {
+                file.extend_from_slice(&[0, 0, 0, 10]);
+            } else {
+                file.extend_from_slice(&[13, 0, 0, 0, 1, 0x0F, 0, 0, 0x0F, 0]);
+            }
+            file.resize(start + 4096, 0x41);
+        }
+        assert!(starts(&file));
+        let mut data = file[..36864].to_vec();
+        data.resize(49152, 0x77);
+        data.extend_from_slice(&file[36864..]);
+        data.resize(131_072, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 36864), Run::new(49152, 45056)]);
+        assert_eq!((c.size, c.health), (81920, Health::Good));
+    }
+}
