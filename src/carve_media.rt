@@ -1,5 +1,6 @@
 //! Recognizing and rebuilding video and audio. See `carve.rt`.
 
+use crate::amr;
 use crate::asf;
 use crate::bmff;
 use crate::carve::Carved;
@@ -43,6 +44,8 @@ pub enum Kind {
     Iff,
     /// MIDI.
     Midi,
+    /// AMR.
+    Amr,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -63,6 +66,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         b'O' if ogg::starts(sector) => Some(Kind::Ogg),
         b'F' | b'c' if iff::starts(sector) => Some(Kind::Iff),
         b'M' if midi::starts(sector) => Some(Kind::Midi),
+        b'#' if amr::starts(sector) => Some(Kind::Amr),
         _ => mpeg::packets(sector).map(|size| Kind::Packets(size as u16)),
     }
 }
@@ -81,6 +85,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Ogg => ogg::carve(src, off, end, used),
         Kind::Iff => iff::carve(src, off, end, used),
         Kind::Midi => midi::carve(src, off, end, used),
+        Kind::Amr => amr::carve(src, off, end, used),
     }
 }
 
@@ -110,6 +115,7 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
         "aif" | "aiff" | "aifc" => Some(head.starts_with(b"FORM")),
         "caf" => Some(head.starts_with(b"caff")),
         "mid" | "midi" => Some(head.starts_with(b"MThd") || head.starts_with(b"RIFF")),
+        "amr" => Some(head.starts_with(b"#!AMR")),
         _ => None,
     }
 }
