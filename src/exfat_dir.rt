@@ -1,0 +1,290 @@
+//! exFAT directory entries.
+//!
+//! A file has a set of them: one with its times, one with its clusters and its sizes, and
+//! some with its name. Deletion clears the highest bit of each and nothing else, so the
+//! set's checksum still shows whether all of it is there.
+
+use crate::kernel::{le16, le32, le64, u8_at};
+use crate::text;
+
+pub const ENTRY: usize = 32;
+const FILE: u8 = 0x85;
+const STREAM: u8 = 0xC0;
+const NAME: u8 = 0xC1;
+const LABEL: u8 = 0x83;
+const BITMAP: u8 = 0x81;
+/// The bit that says that an entry is in use.
+const LIVE: u8 = 0x80;
+
+/// A file or a folder that a directory lists, or used to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub deleted: bool,
+    pub dir: bool,
+    pub cluster: u32,
+    pub size: u64,
+    /// How many of its bytes were written. The rest reads as zeros.
+    pub valid: u64,
+    /// Whether its clusters follow each other. The table has no chain for it then.
+    pub straight: bool,
+    pub created: i64,
+    pub modified: i64,
+    /// When it was made, in hundredths of a second since 1970.
+    pub born: i64,
+    /// When it was made or changed last, in the same unit.
+    pub written: i64,
+}
+
+/// Reads the entries of a directory.
+pub fn parse(raw: &[u8]) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    let count = raw.len() / ENTRY;
+    let mut ended = false;
+    let mut i = 0usize;
+    while i < count {
+        let kind = u8_at(raw, i * ENTRY);
+        ended |= kind == 0;
+        if kind | LIVE == FILE {
+            if let Some((mut entry, used)) = set(raw, i) {
+                entry.deleted |= ended;
+                out.push(entry);
+                i += used;
+                continue;
+            }
+        }
+        // A newer set can have taken the start of an older one, which had the times.
+        if kind | LIVE == STREAM {
+            if let Some(mut entry) = orphan(&raw[i * ENTRY..]) {
+                entry.deleted = true;
+                out.push(entry);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Reads the set that starts at entry `at`. Returns how many entries it has.
+fn set(raw: &[u8], at: usize) -> Option<(Entry, usize)> {
+    let first = &raw[at * ENTRY..(at + 1) * ENTRY];
+    let more = u8_at(first, 1) as usize;
+    if !(2..=18).contains(&more) || (at + 1 + more) * ENTRY > raw.len() {
+        return None;
+    }
+    let all = &raw[at * ENTRY..(at + 1 + more) * ENTRY];
+    let live = first[0] & LIVE;
+    // Another file's entries can be in the place of some of these.
+    if all.chunks_exact(ENTRY).any(|e| e[0] & LIVE != live) || checksum(all) != le16(first, 2) {
+        return None;
+    }
+    let mut entry = stream(&all[ENTRY..])?;
+    entry.deleted = live == 0;
+    entry.dir = le16(first, 4) & 0x10 != 0;
+    let created = time(le32(first, 8), u8_at(first, 20), u8_at(first, 22));
+    let modified = time(le32(first, 12), u8_at(first, 21), u8_at(first, 23));
+    entry.created = created / 100;
+    entry.modified = modified / 100;
+    entry.born = if created == 0 { modified } else { created };
+    entry.written = created.max(modified);
+    Some((entry, 1 + more))
+}
+
+/// Reads an entry with a file's clusters, and those with its name behind it.
+fn stream(all: &[u8]) -> Option<Entry> {
+    let s = all.get(..ENTRY)?;
+    let len = u8_at(s, 3) as usize;
+    if s[0] | LIVE != STREAM || len == 0 {
+        return None;
+    }
+    let mut units: Vec<u8> = Vec::with_capacity(len * 2);
+    for i in 1..=len.div_ceil(15) {
+        let e = all.get(i * ENTRY..(i + 1) * ENTRY)?;
+        if e[0] | LIVE != NAME {
+            return None;
+        }
+        units.extend_from_slice(&e[2..ENTRY]);
+    }
+    let name = text::utf16le(&units[..len * 2]);
+    let size = le64(s, 24);
+    if !text::plausible(&name) {
+        return None;
+    }
+    Some(Entry {
+        name,
+        deleted: s[0] & LIVE == 0,
+        dir: false,
+        cluster: le32(s, 20),
+        size,
+        valid: le64(s, 8).min(size),
+        straight: u8_at(s, 1) & 2 != 0,
+        created: 0,
+        modified: 0,
+        born: 0,
+        written: 0,
+    })
+}
+
+/// Reads what is left of a set that lost its first entry. The hash of the name shows that
+/// the name belongs to it.
+fn orphan(all: &[u8]) -> Option<Entry> {
+    let entry = stream(all)?;
+    let mut hash = 0u16;
+    for unit in entry.name.encode_utf16() {
+        for x in upper(unit).to_le_bytes() {
+            hash = hash.rotate_right(1).wrapping_add(x as u16);
+        }
+    }
+    if hash == le16(all, 4) && entry.cluster >= 2 { Some(entry) } else { None }
+}
+
+/// The upper-case form of a character, if it is one character too.
+fn upper(unit: u16) -> u16 {
+    let Some(c) = char::from_u32(unit as u32) else { return unit };
+    let mut all = c.to_uppercase();
+    match (all.next(), all.next()) {
+        (Some(one), None) if (one as u32) < 0x10000 => one as u16,
+        _ => unit,
+    }
+}
+
+/// The checksum of a set, as it was when the set was in use.
+fn checksum(all: &[u8]) -> u16 {
+    let mut sum = 0u16;
+    for (i, x) in all.iter().enumerate() {
+        if i == 2 || i == 3 {
+            continue;
+        }
+        let x = if i % ENTRY == 0 { *x | LIVE } else { *x };
+        sum = sum.rotate_right(1).wrapping_add(x as u16);
+    }
+    sum
+}
+
+/// A time in hundredths of a second since 1970. `zone` is in quarters of an hour.
+fn time(stamp: u32, hundredths: u8, zone: u8) -> i64 {
+    let t = text::dos_time((stamp >> 16) as u16, stamp as u16);
+    if t == 0 {
+        return 0;
+    }
+    // Seven bits with a sign, if the highest bit says that it is known.
+    let quarters = if zone & 0x80 == 0 { 0 } else { ((zone << 1) as i8 >> 1) as i64 };
+    (t - quarters * 900) * 100 + (hundredths.min(199)) as i64
+}
+
+/// The volume's label, which is an entry of the root directory.
+pub fn label(raw: &[u8]) -> Option<String> {
+    let e = raw.chunks_exact(ENTRY).find(|e| e[0] == LABEL)?;
+    let len = (u8_at(e, 1) as usize).min(11);
+    let name = text::utf16le(&e[2..2 + len * 2]);
+    if text::plausible(&name) { Some(name) } else { None }
+}
+
+/// The first cluster and the length of the bitmap that says which clusters are in use. The
+/// root directory has an entry for it, or two for a volume with two tables.
+pub fn bitmap(raw: &[u8], second: bool) -> Option<(u32, u64)> {
+    let e = raw.chunks_exact(ENTRY).find(|e| e[0] == BITMAP && (e[1] & 1 == 1) == second)?;
+    Some((le32(e, 20), le64(e, 24)))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::fat_boot::tests::{put16, put32};
+
+    /// The entries of a file, with the time 2026-12-21 15:04:06.50 at UTC+05:30.
+    pub fn file(name: &str, dir: bool, cluster: u32, size: u64, valid: u64, straight: bool) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let names = units.len().div_ceil(15);
+        let mut b = vec![0u8; (2 + names) * 32];
+        b[0] = FILE;
+        b[1] = 1 + names as u8;
+        b[4] = if dir { 0x10 } else { 0x20 };
+        let stamp = ((46u32 << 9 | 12 << 5 | 21) << 16) | (15 << 11 | 4 << 5 | 3);
+        for at in [8, 12, 16] {
+            put32(&mut b, at, stamp);
+        }
+        b[20] = 50;
+        b[21] = 50;
+        for x in b[22..25].iter_mut() {
+            *x = 0x80 | 22;
+        }
+        b[32] = STREAM;
+        b[33] = if straight { 3 } else { 1 };
+        b[35] = units.len() as u8;
+        b[40..48].copy_from_slice(&valid.to_le_bytes());
+        put32(&mut b, 52, cluster);
+        b[56..64].copy_from_slice(&size.to_le_bytes());
+        for n in 0..names {
+            b[(2 + n) * 32] = NAME;
+        }
+        let mut hash = 0u16;
+        for u in units.iter() {
+            for x in upper(*u).to_le_bytes() {
+                hash = hash.rotate_right(1).wrapping_add(x as u16);
+            }
+        }
+        put16(&mut b, 36, hash);
+        for (i, u) in units.iter().enumerate() {
+            put16(&mut b, (2 + i / 15) * 32 + 2 + i % 15 * 2, *u);
+        }
+        let sum = checksum(&b);
+        put16(&mut b, 2, sum);
+        b
+    }
+
+    /// Does what a system does to the entries of a deleted file.
+    pub fn delete(entries: &mut [u8]) {
+        for e in entries.chunks_exact_mut(32) {
+            e[0] &= 0x7F;
+        }
+    }
+
+    #[test]
+    fn sets_of_entries() {
+        let name = "Ein langer Name für 日本 und 🗻, der viele Einträge braucht.jpeg";
+        let mut raw = file(name, false, 77, 5_000_000_000, 4_000_000_000, true);
+        raw.extend(file("DCIM", true, 5, 4096, 4096, false));
+        let mut old = file("old.txt", false, 9, 10, 10, true);
+        delete(&mut old);
+        raw.extend(old);
+        let all = parse(&raw);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].name, name);
+        assert_eq!((all[0].cluster, all[0].size, all[0].valid), (77, 5_000_000_000, 4_000_000_000));
+        assert!(all[0].straight && !all[0].dir && !all[0].deleted);
+        assert_eq!(text::show_time(all[0].modified), "2026-12-21 09:34:06");
+        assert_eq!(all[0].born, all[0].created * 100 + 50);
+        assert!(all[1].dir && !all[1].straight && !all[1].deleted);
+        assert!(all[2].deleted && all[2].name == "old.txt");
+    }
+
+    #[test]
+    fn a_damaged_set_is_not_a_file() {
+        let good = file("photo.jpg", false, 77, 100, 100, true);
+        for at in 0..good.len() {
+            let mut bad = good.clone();
+            bad[at] ^= 0x55;
+            // At most what doesn't need the damaged entry is left.
+            let all = parse(&bad);
+            assert!(all.iter().all(|e| e.deleted && e.name == "photo.jpg" && e.created == 0), "byte {}", at);
+            assert!(at >= 32 || at % 32 == 0 || all.len() == 1);
+        }
+        // The first entry is another file's now.
+        let mut mixed = file("Ärger im Büro.jpg", false, 77, 100, 100, true);
+        delete(&mut mixed);
+        mixed[..32].copy_from_slice(&[0xC1; 32]);
+        let all = parse(&mixed);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].name.as_str(), all[0].cluster, all[0].size), ("Ärger im Büro.jpg", 77, 100));
+        assert!(parse(&good[..64]).is_empty());
+    }
+
+    #[test]
+    fn a_clock_west_of_greenwich() {
+        // 0xEA is 22 quarters before UTC.
+        let stamp = (46u32 << 9 | 12 << 5 | 21) << 16 | 5 << 11;
+        assert_eq!(text::show_time(time(stamp, 0, 0xEA) / 100), "2026-12-21 10:30:00");
+        assert_eq!(text::show_time(time(stamp, 0, 0x6A) / 100), "2026-12-21 05:00:00");
+    }
+}
