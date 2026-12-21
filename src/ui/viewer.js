@@ -38,7 +38,8 @@ function image(f, how, on) {
 }
 
 function video(f, on) {
-  const v = h('video', { controls: true, preload: 'metadata', playsinline: true, src: url(f) });
+  // The fragment makes Safari show the first picture, and not a black one.
+  const v = h('video', { controls: true, preload: 'metadata', playsinline: true, src: `${url(f)}#t=0.01` });
   const e = h('div', { class: 'film' }, v);
   v.onloadedmetadata = () => {
     on.shape?.(v.videoWidth, v.videoHeight);

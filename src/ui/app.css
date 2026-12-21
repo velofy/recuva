@@ -427,11 +427,11 @@ input[type="date"] { height: 28px; padding: 0 6px; border: 1px solid var(--edge)
 #inspector .facts + .facts { padding-top: 12px; border-top: 1px solid var(--line); }
 #inspector .facts:empty { display: none; }
 
-.photo { display: grid; place-items: center; min-height: 0; cursor: zoom-in; }
-.photo img { width: 100%; height: 100%; object-fit: contain; visibility: hidden; }
+.photo { position: relative; min-height: 0; cursor: zoom-in; }
+.photo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; visibility: hidden; }
 .photo.ready img { visibility: visible; }
-.film { display: grid; place-items: center; min-height: 0; background: #0b0c0e; }
-.film video { width: 100%; height: 100%; }
+.film { position: relative; min-height: 0; background: #0b0c0e; }
+.film video { position: absolute; inset: 0; width: 100%; height: 100%; }
 .sound { display: flex; flex-direction: column; justify-content: center; gap: 20px; padding: 24px; }
 .sound .wave { width: 100%; height: 96px; }
 .sound audio { width: 100%; height: 40px; }

@@ -39,6 +39,8 @@ async function lenient(src, width, signal) {
 
 async function photo(f, width, signal) {
   const path = `file/thumb?id=${f.id}&width=${width}&scan=${f.scan}`;
+  // Safari makes an empty picture of a photo that breaks off, and says nothing.
+  if (f.health !== 'good') return lenient(`/api/${path}`, width, signal);
   const b = await blob(path, signal);
   try {
     return await createImageBitmap(b, { resizeWidth: width, resizeQuality: 'medium' });
