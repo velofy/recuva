@@ -21,6 +21,7 @@ mod carve;
 mod carve_doc;
 mod carve_image;
 mod carve_media;
+mod carve_text;
 mod claims;
 mod cli;
 mod compose;

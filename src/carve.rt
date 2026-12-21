@@ -4,13 +4,15 @@
 use crate::disk::Source;
 use crate::model::{Health, Run};
 use crate::ranges::Ranges;
-use crate::{carve_doc, carve_image, carve_media};
+use crate::{carve_doc, carve_image, carve_media, carve_text};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
     Image(carve_image::Kind),
     Media(carve_media::Kind),
     Doc(carve_doc::Kind),
+    /// Text with no mark of its own. The sweep finds it, since it takes the sector before too.
+    Text,
 }
 
 /// A file that was rebuilt from its content.
@@ -46,6 +48,7 @@ pub fn carve(src: &dyn Source, format: Format, off: u64, end: u64, used: &Ranges
         Format::Image(k) => carve_image::carve(src, k, off, end, used),
         Format::Media(k) => carve_media::carve(src, k, off, end, used),
         Format::Doc(k) => carve_doc::carve(src, k, off, end, used),
+        Format::Text => carve_text::carve(src, off, end, used),
     }
 }
 
