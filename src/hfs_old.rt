@@ -7,8 +7,8 @@
 use crate::claims::{health, Claims, Owner, Verdict};
 use crate::disk::{read_vec, Source};
 use crate::hfs_files::{build, link, Folders};
-use crate::hfs_node::{leaf_size, record, File, Header, Node, Record, Space, FIRST_USER, LEAF};
-use crate::hfs_records::{is_doomed, kind, Kind, Records};
+use crate::hfs_node::{leaf_size, record, File, Header, Node, Record, Space, FIRST_USER, LEAF, ROOT};
+use crate::hfs_records::{first_kind, is_doomed, kind, Kind, Records};
 use crate::kernel::{be32, be64, le32, le64};
 use crate::model::{Found, Health, Origin, Run, Sink};
 use crate::ranges::Ranges;
@@ -23,8 +23,13 @@ const STEP: usize = 1 << 20;
 const IN_CATALOG: u64 = 1 << 60;
 
 /// Whether the start of a sector could be a leaf of any of the trees.
-pub fn may_be_leaf(b: &[u8]) -> bool {
+fn may_be_leaf(b: &[u8]) -> bool {
     b.len() >= 20 && b[8] == LEAF && b[9] == 1 && b[12] == 0 && b[13] == 0 && b[14] < 3 && (b[10] | b[11]) != 0
+}
+
+/// Whether `b` starts a leaf, as far as its first record tells.
+pub fn is_leaf(b: &[u8]) -> bool {
+    may_be_leaf(b) && first_kind(&b[14..]).is_some()
 }
 
 /// Old records: of this volume, and of one that was here before it was formatted.
@@ -48,6 +53,14 @@ fn newest(n: &Node) -> u32 {
 }
 
 impl Old {
+    /// When a leaf was last changed, as far as its records tell, or 0.
+    pub fn age(b: &[u8]) -> u32 {
+        match leaf_size(b).and_then(|size| Node::open(&b[..size], LEAF)) {
+            Some(n) if kind(&n) == Some(Kind::Catalog) => newest(&n),
+            _ => 0,
+        }
+    }
+
     /// Adds an old leaf. `born` is when the volume was formatted.
     pub fn leaf(&mut self, b: &[u8], born: u32, rank: u64) -> bool {
         let n = match leaf_size(b).and_then(|size| Node::open(&b[..size], LEAF)) {
@@ -204,7 +217,8 @@ fn versions(space: &Space, live: &Records, old: &Records, top: &str, origin: Ori
     }
     let mut out: Vec<Candidate> = Vec::new();
     for (rank, f) in old.files.iter() {
-        if link(f).is_some() || (f.data.size == 0 && f.fork.size == 0 && !old.attrs.contains_key(&f.id)) {
+        let own = f.parent == ROOT && (f.name == ".journal" || f.name == ".journal_info_block");
+        if own || link(f).is_some() || (f.data.size == 0 && f.fork.size == 0 && !old.attrs.contains_key(&f.id)) {
             continue;
         }
         let named = if is_private(f.id, &f.name) { names.get(&f.id).copied().unwrap_or(f) } else { f };
@@ -221,18 +235,18 @@ fn versions(space: &Space, live: &Records, old: &Records, top: &str, origin: Ori
 }
 
 /// Reports the files that old records have and the live ones don't, newest first.
-pub fn report(h: &Header, live: &Records, old: &mut Old, origin: Origin, sink: &mut dyn Sink) {
+pub fn report(space: &Space, live: &Records, old: &mut Old, origin: Origin, sink: &mut dyn Sink) {
     old.own.files.sort_by(|a, b| a.0.cmp(&b.0));
     old.before.files.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut all = versions(&h.space, live, &old.own, "", origin);
+    let mut all = versions(space, live, &old.own, "", origin);
     let own = all.len();
     let name = if old.before.name.is_empty() { "Older volume" } else { old.before.name.as_str() };
-    all.append(&mut versions(&h.space, &Records::new(), &old.before, name, origin));
+    all.append(&mut versions(space, &Records::new(), &old.before, name, origin));
     let runs = all.iter().flat_map(|c| c.file.runs.iter()).filter(|r| !r.is_hole());
     let asked = Ranges::build(runs.map(|r: &Run| (r.off, r.len)).collect());
     let mut claims = Claims::new();
     for (_, f) in live.files.iter() {
-        let file = build(&h.space, live, f, f, String::new(), Origin::Live);
+        let file = build(space, live, f, f, String::new(), Origin::Live);
         if file.runs.iter().any(|r| !r.is_hole() && asked.covered(r.off, r.len) > 0) {
             claims.claim_runs(&file.runs, Owner { volume: 0, stream: f.id as u64, cloned: false });
         }
@@ -247,7 +261,7 @@ pub fn report(h: &Header, live: &Records, old: &mut Old, origin: Origin, sink: &
         let mut stored = 0u64;
         for run in c.file.runs.iter() {
             if !run.is_hole() {
-                claims.check(run, at, owner, h.space.block, &mut verdict);
+                claims.check(run, at, owner, space.block, &mut verdict);
                 stored += run.len;
             }
             at = at.saturating_add(run.len);

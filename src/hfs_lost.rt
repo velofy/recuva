@@ -1,0 +1,181 @@
+//! HFS+ volumes that have been formatted over.
+//!
+//! A format wipes both headers, but the catalog of a volume is often still there. Its
+//! records count in blocks from the start of the volume, and nothing in them says where
+//! that was or how large a block is. The records are enough to find out, though: a file
+//! fits its blocks, and what follows its last byte in the last block is zeros.
+
+use crate::disk::{read_vec, Source};
+use crate::hfs::{tree, ATTRIBUTES_FILE, CATALOG_FILE, EXTENTS_FILE};
+use crate::hfs_node::{layout, File, Header, Space, HEADER_AT};
+use crate::hfs_old::Old;
+use crate::hfs_records::Records;
+use crate::model::{Hint, Hints, Run, Volume};
+use crate::ranges::Ranges;
+use crate::scan::is_zero;
+
+/// Where partitions start on most disks, in sectors of 512 bytes: those that macOS makes,
+/// with and without a system partition before them, and those of other systems.
+const USUAL: [u64; 7] = [0, 40, 409_640, 2048, 63, 64, 411_648];
+/// How many files to try on each start.
+const TESTS: usize = 256;
+
+/// The starts that a lost volume may have had.
+pub fn bases(src: &dyn Source, hints: &Hints, vols: &[Volume]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for (_, off) in hints.iter().filter(|h| h.0 == Hint::HfsHeader).take(16) {
+        // It is the header near the volume's start, or the copy near its end. There a few
+        // sectors that don't make a whole block can follow the last one.
+        out.push(off.saturating_sub(HEADER_AT));
+        if let Some(h) = Header::parse(&read_vec(src, *off, 512), 0) {
+            let size = h.space.blocks as u64 * h.space.block;
+            for k in 0..(h.space.block / 512).min(8) {
+                out.push((off + HEADER_AT).saturating_sub(size).saturating_sub(k * 512));
+            }
+        }
+    }
+    out.extend(vols.iter().map(|v| v.base));
+    out.extend(USUAL.iter().map(|s| s * 512));
+    let mut seen: Vec<u64> = Vec::new();
+    out.retain(|b| {
+        let new = !seen.contains(b);
+        seen.push(*b);
+        new
+    });
+    out.truncate(200);
+    out
+}
+
+/// The blocks of the volume's trees as they are now.
+pub fn tree_runs(src: &dyn Source, h: &Header, live: &Records) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for (fork, id) in [(&h.extents, EXTENTS_FILE), (&h.catalog, CATALOG_FILE), (&h.attributes, ATTRIBUTES_FILE)] {
+        if let Some(t) = tree(src, h, fork, id, live) {
+            out.extend_from_slice(t.runs());
+        }
+    }
+    out
+}
+
+/// Reads the leaves at the given offsets, except those in `known`. The ones with the
+/// newest changes go first, since the first record of a folder wins.
+pub fn gather(src: &dyn Source, leaves: &[u64], known: &[Run], born: u32) -> Old {
+    let known = Ranges::build(known.iter().filter(|r| !r.is_hole()).map(|r| (r.off, r.len)).collect());
+    let mut order: Vec<(u32, u64)> = Vec::new();
+    for off in leaves.iter() {
+        if !known.contains(*off) {
+            order.push((Old::age(&read_vec(src, *off, 32768)), *off));
+        }
+    }
+    order.sort_by(|a, b| b.cmp(a));
+    let mut out = Old::default();
+    for (last, off) in order.iter() {
+        out.leaf(&read_vec(src, *off, 32768), born, (u32::MAX - *last) as u64);
+    }
+    out
+}
+
+/// The size of a block: the smallest that every file fits its blocks with.
+fn block_size(files: &[(u64, File)]) -> u64 {
+    let mut most = 512u64;
+    for f in files.iter().flat_map(|(_, f)| [&f.data, &f.fork]) {
+        if f.blocks > 0 {
+            most = most.max(f.size.div_ceil(f.blocks as u64));
+        }
+    }
+    most.min(1 << 24).next_power_of_two()
+}
+
+/// Whether a file ends where its record says, if the volume starts at `base`. `None` if
+/// the file can't tell.
+fn ends_well(src: &dyn Source, space: &Space, f: &File) -> Option<bool> {
+    let used = (f.data.size % space.block) as usize;
+    if f.data.size == 0 || used < 16 || space.block as usize - used < 16 {
+        return None;
+    }
+    let at = layout(space, &f.data, &|_| None);
+    if at.missing > 0 {
+        return None;
+    }
+    let mut left = f.data.size - used as u64;
+    for run in at.runs.iter() {
+        if left < run.len {
+            let b = read_vec(src, run.off.saturating_add(left), space.block as usize);
+            return Some(is_zero(&b[used..]) && !is_zero(&b[used - 16..used]));
+        }
+        left -= run.len;
+    }
+    None
+}
+
+/// Works out where a volume was from its files. `None` if none of the starts fits.
+pub fn guess(src: &dyn Source, files: &[(u64, File)], bases: &[u64]) -> Option<Space> {
+    if files.is_empty() {
+        return None;
+    }
+    let block = block_size(files);
+    let mut best: Option<(usize, usize, Space)> = None;
+    for base in bases.iter() {
+        let room = src.size().saturating_sub(*base) / block;
+        let space = Space { base: *base, block, blocks: room.min(u32::MAX as u64) as u32 };
+        let mut good = 0usize;
+        let mut tried = 0usize;
+        for (_, f) in files.iter() {
+            if let Some(yes) = ends_well(src, &space, f) {
+                tried += 1;
+                good += yes as usize;
+            }
+            if tried >= TESTS {
+                break;
+            }
+        }
+        if best.is_none_or(|(most, _, _)| good > most) {
+            best = Some((good, tried, space));
+        }
+    }
+    match best {
+        // By chance one file in many might fit. Most have to, unless they are overwritten.
+        Some((good, tried, space)) if tried == 0 || good * 5 >= tried => Some(space),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::hfs_node::Fork;
+
+    #[test]
+    fn finds_the_start_and_the_block_size() {
+        // A volume with blocks of 2048 bytes that started at sector 63.
+        let mut data = vec![0xE5u8; 400_000];
+        let mut files: Vec<(u64, File)> = Vec::new();
+        for i in 0..20u32 {
+            let size = 1500 + i as u64 * 97;
+            let blocks = size.div_ceil(2048) as u32;
+            let start = 10 + i * 3;
+            let at = 63 * 512 + start as usize * 2048;
+            data[at..at + blocks as usize * 2048].fill(0);
+            data[at..at + size as usize].fill(7);
+            files.push((0, File {
+                id: 20 + i,
+                parent: 2,
+                name: format!("f{}", i),
+                created: 0,
+                modified: 0,
+                changed: 0,
+                finder: [0u8; 8],
+                link: 0,
+                data: Fork { size, blocks, extents: vec![(start, blocks)] },
+                fork: Fork::default(),
+            }));
+        }
+        let src = Memory { data };
+        let starts = bases(&src, &Vec::new(), &[]);
+        let space = guess(&src, &files, &starts).unwrap();
+        assert_eq!((space.base, space.block), (63 * 512, 2048));
+        assert!(guess(&src, &files, &[0, 512]).is_none());
+        assert!(guess(&src, &[], &starts).is_none());
+    }
+}

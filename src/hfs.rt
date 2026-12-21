@@ -3,6 +3,7 @@
 use crate::decmpfs;
 use crate::disk::{read_vec, Source};
 use crate::hfs_files as files;
+use crate::hfs_lost as lost;
 use crate::hfs_node::{layout, record, Fork, Header, Node, Record, HEADER_AT, LEAF, ROOT};
 use crate::hfs_old::{self as old, Journal, Old};
 use crate::hfs_records::{Kind, Records, Tree, DATA};
@@ -11,9 +12,9 @@ use crate::model::{Found, FsKind, Hint, Hints, Origin, Sink, Volume};
 use crate::scan::is_zero;
 
 /// The ids of the trees' own files.
-const EXTENTS_FILE: u32 = 3;
-const CATALOG_FILE: u32 = 4;
-const ATTRIBUTES_FILE: u32 = 8;
+pub const EXTENTS_FILE: u32 = 3;
+pub const CATALOG_FILE: u32 = 4;
+pub const ATTRIBUTES_FILE: u32 = 8;
 
 /// Finds the header of the volume that starts at `base`: the one after the boot blocks, or
 /// else its copy near the end.
@@ -47,7 +48,7 @@ fn open(src: &dyn Source, base: u64, len: u64) -> Option<Header> {
 }
 
 /// Opens one of the volume's trees.
-fn tree(src: &dyn Source, h: &Header, fork: &Fork, id: u32, records: &Records) -> Option<Tree> {
+pub fn tree(src: &dyn Source, h: &Header, fork: &Fork, id: u32, records: &Records) -> Option<Tree> {
     let at = layout(&h.space, fork, &|n| records.more(id, DATA, n));
     Tree::open(src, at.runs)
 }
@@ -133,21 +134,65 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
         let mut found = Old::default();
         let live = read(src, &h, &mut found, sink);
         files::report_live(&h, &live, sink);
-        if let Some(j) = Journal::open(src, &h) {
-            j.leaves(src, &mut found, live.born, sink);
+        match Journal::open(src, &h) {
+            Some(j) => j.leaves(src, &mut found, live.born, sink),
+            None => sink.note(format!(
+                "The HFS+ volume \"{}\" has no journal, and macOS clears the record of a file that it deletes. Only a deep scan can find deleted files there, by their content.",
+                live.name
+            )),
         }
-        old::report(&h, &live, &mut found, Origin::Deleted, sink);
+        old::report(&h.space, &live, &mut found, Origin::Deleted, sink);
     }
 }
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
-pub fn sniff(_sector: &[u8]) -> Option<Hint> {
-    None
+pub fn sniff(sector: &[u8]) -> Option<Hint> {
+    match sector.first() {
+        Some(b'H') if Header::parse(sector, 0).is_some() => Some(Hint::HfsHeader),
+        _ if old::is_leaf(sector) => Some(Hint::HfsNode),
+        _ => None,
+    }
 }
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
-pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    // The leaves inside each volume, and at the end those outside of all.
+    let mut groups: Vec<Vec<u64>> = vec![Vec::new(); vols.len() + 1];
+    for (hint, off) in hints.iter() {
+        if *hint == Hint::HfsNode {
+            let i = vols.iter().position(|v| *off >= v.base && *off - v.base < v.len).unwrap_or(vols.len());
+            groups[i].push(*off);
+        }
+    }
+    let bases = lost::bases(src, hints, vols);
+    for (i, leaves) in groups.iter().enumerate() {
+        if leaves.is_empty() || sink.stopped() {
+            continue;
+        }
+        let home = vols.get(i);
+        let header = home.filter(|v| v.fs == FsKind::HfsPlus).and_then(|v| open(src, v.base, v.len));
+        let mut live = Records::new();
+        let mut own = Vec::new();
+        if let Some(h) = header.as_ref() {
+            live = read(src, h, &mut Old::default(), sink);
+            own = lost::tree_runs(src, h, &live);
+        }
+        let mut found = lost::gather(src, leaves, &own, live.born);
+        if let Some(h) = header.as_ref() {
+            let mut mine = Old { own: std::mem::take(&mut found.own), before: Records::new() };
+            old::report(&h.space, &live, &mut mine, Origin::Lost, sink);
+        } else {
+            // No header, so no date to go by: it is all from before.
+            found.before = std::mem::take(&mut found.own);
+        }
+        let mut near: Vec<u64> = home.map(|v| v.base).into_iter().collect();
+        near.extend_from_slice(&bases);
+        if let Some(space) = lost::guess(src, &found.before.files, &near) {
+            old::report(&space, &Records::new(), &mut found, Origin::Lost, sink);
+        }
+    }
+}
 
 /// Reads a file that HFS+ or APFS compressed (`Codec::Decmpfs`).
 pub fn read_compressed(src: &dyn Source, file: &Found, kind: u32, off: u64, buf: &mut [u8]) {
@@ -440,5 +485,33 @@ mod tests {
         image.tree(10, 20, &[vec![root, folder(2, "Work", 20)]]);
         image.finish();
         assert_eq!(scanned(&image).1.list(), vec!["deleted Before/Trip/a.jpg"]);
+    }
+
+    #[test]
+    fn a_catalog_outlives_a_format_with_another_file_system() {
+        let mut image = Image::new();
+        let none = fork(0, &[]);
+        let mut leaf = vec![folder(1, "Before", 2), folder(2, "Trip", 20)];
+        for i in 0..5u32 {
+            let at = image.content(1 + i as u8, 5000);
+            leaf.push(file(20, &format!("{}.jpg", i), 30 + i, &fork(5000, &[(at, 2)]), &none));
+        }
+        image.tree(10, 20, &[leaf]);
+        // The headers are gone, and nothing says that the volume started at sector 40.
+        let mut data = vec![0u8; 40 * 512];
+        data.extend_from_slice(&image.data);
+        let src = Memory { data };
+        let mut hints: Hints = Vec::new();
+        for (i, sector) in src.data.windows(4096).step_by(512).enumerate() {
+            if let Some(h) = sniff(sector) {
+                hints.push((h, i as u64 * 512));
+            }
+        }
+        assert_eq!(hints, vec![(Hint::HfsNode, 40 * 512 + 11 * 4096)]);
+        let mut bag = Bag::default();
+        harvest(&src, &hints, &[], &mut bag);
+        assert_eq!(bag.files.len(), 5);
+        assert_eq!(bag.list()[0], "lost Before/Trip/0.jpg");
+        assert_eq!(bytes(&src, bag.get("4.jpg")), vec![5u8; 5000]);
     }
 }
