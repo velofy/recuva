@@ -135,8 +135,28 @@ impl Open {
         index
     }
 
+    fn file(&self, r: &Request) -> Option<Arc<Found>> {
+        match r.arg("id").parse::<u32>() {
+            Ok(id) => self.index().files.get(id as usize).cloned(),
+            Err(_) => None,
+        }
+    }
+
+    fn content(&self, name: &str, r: &Request) -> Reply {
+        let file = match self.file(r) {
+            Some(f) => f,
+            None => return Reply::error(404, "There is no such file."),
+        };
+        match name {
+            "file/raw" => part(&self.session, &file, 0, file.size, kind(&file.ext).1),
+            "file/preview" => picture(&self.session, &file, 0),
+            _ => picture(&self.session, &file, r.num("width").max(1)),
+        }
+    }
+
     fn ask(&self, name: &str, r: &Request) -> Reply {
         match name {
+            "file/raw" | "file/preview" | "file/thumb" => self.content(name, r),
             "files" => {
                 let mut index = self.index();
                 let view = index.view(&query(r), self.session.finished());
@@ -401,6 +421,54 @@ fn kind(ext: &str) -> (&'static str, &'static str) {
         }
         _ => ("bytes", "application/octet-stream"),
     }
+}
+
+/// Content gets no script, no network and no origin of its own, whatever it says it is.
+const CONTENT_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+/// A sandbox turns the browser's PDF viewer off. Its scripts can't reach this page anyway.
+const PDF_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; object-src 'self'; frame-ancestors 'self'";
+
+/// Serves `len` bytes of a file from `off` on.
+fn part(session: &Arc<Session>, file: &Arc<Found>, off: u64, len: u64, mime: &str) -> Reply {
+    let (session, file) = (session.clone(), file.clone());
+    let read = move |at: u64, buf: &mut [u8]| content::read(&*session.disk, &file, off.saturating_add(at), buf);
+    let mut out = Reply::new(200, mime, Body::Reader(len, Box::new(read)));
+    out.set("Content-Security-Policy", if mime == "application/pdf" { PDF_POLICY } else { CONTENT_POLICY });
+    if mime == "application/octet-stream" {
+        out.set("Content-Disposition", "attachment");
+    }
+    out
+}
+
+/// Where a JPEG for the screen is inside a photo, as an offset and a length.
+fn preview(_ext: &str, _read: &dyn Fn(u64, &mut [u8]) -> usize, _size: u64) -> Option<(u64, u64)> {
+    None
+}
+
+/// The same for a small JPEG, about 160 pixels wide.
+fn thumbnail(_ext: &str, _read: &dyn Fn(u64, &mut [u8]) -> usize, _size: u64) -> Option<(u64, u64)> {
+    None
+}
+
+/// A picture of a photo that is good for `width` pixels, or for any size if that is 0.
+fn picture(session: &Arc<Session>, file: &Arc<Found>, width: u64) -> Reply {
+    let read = |off: u64, buf: &mut [u8]| content::read(&*session.disk, file, off, buf);
+    let (how, mime) = kind(&file.ext);
+    if width > 0 && width <= 160 {
+        if let Some((off, len)) = thumbnail(&file.ext, &read, file.size) {
+            return part(session, file, off, len, "image/jpeg");
+        }
+    }
+    if how == "image" && width > 0 {
+        return part(session, file, 0, file.size, mime);
+    }
+    if let Some((off, len)) = preview(&file.ext, &read, file.size) {
+        return part(session, file, off, len, "image/jpeg");
+    }
+    if how == "photo" || how == "image" {
+        return part(session, file, 0, file.size, mime);
+    }
+    Reply::error(404, "This file has no preview inside it.")
 }
 
 /// Why a file has its health, in a sentence.
@@ -889,5 +957,27 @@ mod tests {
         assert_eq!(reason(&*open.session.disk, &f), "Only 100 B of its 2.0 KB could be found.");
         f.health = Health::Poor;
         assert_eq!(reason(&*open.session.disk, &f), "Other files now use its space.");
+    }
+
+    #[test]
+    fn content_cannot_run() {
+        let open = found();
+        let header = |r: &Reply, name: &str| -> String {
+            r.headers.iter().filter(|h| h.0 == name).map(|h| h.1.clone()).collect::<Vec<String>>().join("")
+        };
+        let html = open.ask("file/raw", &with(&[("id", "2")]));
+        assert_eq!(header(&html, "Content-Type"), "text/plain; charset=utf-8");
+        let photo = open.ask("file/raw", &with(&[("id", "0")]));
+        assert_eq!((header(&photo, "Content-Type"), photo.body.len()), ("image/jpeg".to_string(), 100));
+        for r in [&html, &photo] {
+            assert!(header(r, "Content-Security-Policy").ends_with("; sandbox"));
+        }
+        if let Body::Reader(_, read) = &photo.body {
+            let mut buf = [0u8; 200];
+            assert_eq!((read(90, &mut buf), buf[9], buf[10]), (10, b'x', 0));
+        }
+        assert_eq!(kind("exe").1, "application/octet-stream");
+        assert_eq!(open.ask("file/raw", &with(&[("id", "9")])).status, 404);
+        assert_eq!(open.ask("file/preview", &with(&[("id", "2")])).status, 404);
     }
 }
