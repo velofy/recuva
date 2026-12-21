@@ -1,5 +1,6 @@
 //! The folders of a FAT volume, and the files in them.
 
+use crate::carve;
 use crate::disk::{read_vec, Source};
 use crate::fat_boot::Geometry;
 use crate::fat_dir::{self, Entry};
@@ -7,13 +8,19 @@ use crate::fat_guess::{settle, tick, Lost};
 use crate::fat_space::{Bits, Claim};
 use crate::fat_table::{Pieces, Table};
 use crate::kernel::fit;
-use crate::model::{Found, Origin, Sink};
+use crate::model::{ext_of, Found, Origin, Sink};
 use std::collections::{HashSet, VecDeque};
 
 /// The most that a folder can take: 65536 entries.
 const FOLDER: u64 = 2 * 1024 * 1024;
 /// Folders deeper than this are a circle that the check for circles missed.
 const DEEP: usize = 1024;
+/// How many clusters there are for each upper half of a cluster number.
+const HALF: u32 = 0x10000;
+/// How many upper halves to try for one file.
+const PLACES: usize = 64;
+/// How near is near enough: by chance, one lower half in 128 is.
+const NEAR: u32 = 256;
 
 /// A folder to read.
 struct Folder {
@@ -98,7 +105,9 @@ impl<'a> Tree<'a> {
             tick(sink, done, done + todo.len());
             done += 1;
             let raw = self.folder(folder.cluster, folder.born);
-            for e in fat_dir::parse(&raw, self.g.wide()) {
+            let mut list = fat_dir::parse(&raw, self.g.wide());
+            self.restore(&mut list, folder.cluster);
+            for e in list {
                 if e.deleted {
                     self.gone.push(Gone { entry: e, path: folder.path.clone() });
                     continue;
@@ -125,6 +134,77 @@ impl<'a> Tree<'a> {
         file.runs = self.g.grid.runs(&pieces, u64::MAX);
         file
     }
+    /// Finds the upper halves of the first clusters that Windows cleared.
+    ///
+    /// A card is written from front to back, so a file starts near the end of the one that
+    /// was written before it, and that is mostly the one before it in the folder. Of the
+    /// clusters that the lower half allows, the one nearest to that is tried first.
+    fn restore(&self, list: &mut [Entry], folder: u32) {
+        if !self.g.wide() || self.g.grid.count < HALF {
+            return;
+        }
+        // macOS and Linux don't clear them. If one is still there, 0 can be right.
+        let kept = list.iter().any(|e| e.deleted && e.cluster >= HALF);
+        let mut near = folder;
+        for e in list.iter_mut() {
+            if e.deleted && e.cluster < HALF && (e.dir || e.size > 0) {
+                let (cluster, sure) = self.whole_number(e, near, kept);
+                e.cluster = cluster;
+                e.sure = sure;
+            }
+            if self.g.grid.has(e.cluster) {
+                near = e.cluster.saturating_add(self.g.grid.clusters(e.size as u64).max(1));
+            }
+        }
+    }
+
+    /// The first cluster of an entry that has only its lower half, and whether it is sure.
+    fn whole_number(&self, e: &Entry, near: u32, kept: bool) -> (u32, bool) {
+        let mut places: Vec<u32> = Vec::new();
+        let mut c = e.cluster;
+        while self.g.grid.has(c) || c < 2 {
+            places.push(c);
+            c = c.saturating_add(HALF);
+        }
+        places.sort_by_key(|c| c.abs_diff(near));
+        if kept {
+            places.insert(0, e.cluster);
+        }
+        let nearest = places.first().copied().unwrap_or(e.cluster);
+        let mut perhaps: Vec<u32> = Vec::new();
+        for c in places.into_iter().take(PLACES) {
+            match self.starts_at(e, c) {
+                // A file of the same kind can start far away. Nearby, that is unlikely.
+                Some(true) => return (c, c == nearest || e.dir),
+                Some(false) => {}
+                None if c.abs_diff(near) <= NEAR || (kept && c == e.cluster) => return (c, true),
+                None => perhaps.push(c),
+            }
+        }
+        // If nothing can be there in any other place, this is the one.
+        match perhaps.first() {
+            Some(c) => (*c, perhaps.len() == 1),
+            None => (nearest, false),
+        }
+    }
+
+    /// Whether a deleted entry's content can start at a cluster. `None` if there is
+    /// something that fits, but would fit elsewhere too.
+    fn starts_at(&self, e: &Entry, cluster: u32) -> Option<bool> {
+        if !self.g.grid.has(cluster) || self.used.get(cluster) {
+            return Some(false);
+        }
+        if e.dir {
+            return Some(self.start(cluster).is_some());
+        }
+        let len = self.g.grid.cluster.min(4096).min(e.size as u64) as usize;
+        let head = read_vec(self.src, self.g.grid.offset(cluster), len);
+        if head.iter().all(|x| *x == 0) {
+            return Some(false);
+        }
+        carve::agrees(&ext_of(&e.name), &head)
+    }
+
     /// Reads a cluster, if a folder starts there.
     fn start(&self, cluster: u32) -> Option<Vec<u8>> {
         let raw = read_vec(self.src, self.g.grid.offset(cluster), self.g.grid.cluster as usize);
@@ -203,7 +283,12 @@ impl<'a> Tree<'a> {
             self.seen.insert(cluster);
             self.rest(cluster, &mut raw);
             let path = join(&old.path, &old.entry.name);
-            for entry in fat_dir::parse(&raw, self.g.wide()) {
+            let mut list = fat_dir::parse(&raw, self.g.wide());
+            for e in list.iter_mut() {
+                e.deleted = true;
+            }
+            self.restore(&mut list, cluster);
+            for entry in list {
                 todo.push_back(Gone { entry, path: path.clone() });
             }
         }
@@ -219,7 +304,7 @@ impl<'a> Tree<'a> {
             let mut file = Found::new(e.name, old.path, e.size as u64, self.g.kind, Origin::Deleted);
             file.created = e.created;
             file.modified = e.modified;
-            lost.push(Lost { file, start: e.cluster, stored: e.size as u64, known: None, born, written });
+            lost.push(Lost { file, start: e.cluster, stored: e.size as u64, known: None, sure: e.sure, born, written });
         }
         let claims = std::mem::take(&mut self.claims);
         settle(self.src, self.g.grid, &self.used, claims, lost, sink);

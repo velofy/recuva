@@ -26,6 +26,8 @@ pub struct Lost {
     /// The file, without its runs.
     pub file: Found,
     pub start: u32,
+    /// Whether `start` is sure.
+    pub sure: bool,
     /// How many of its bytes were written. The rest reads as zeros.
     pub stored: u64,
     /// Its clusters, if the volume still says which they were.
@@ -168,8 +170,15 @@ impl<'a> Guess<'a> {
         if first.lost {
             file.health = Health::Partial;
         }
+        if !x.sure {
+            file.health = Health::Partial;
+            if proof(self.src, &file, 0) == Some(true) {
+                file.health = Health::Good;
+                return Placed { file, pieces: first.pieces, guessed: false };
+            }
+        }
         if ways.is_empty() {
-            return Placed { file, pieces: first.pieces, guessed: false };
+            return Placed { file, pieces: first.pieces, guessed: !x.sure };
         }
         // Where the last of them parts from the others.
         let mut doubt = self.last_part(&first.pieces);
@@ -197,7 +206,7 @@ impl<'a> Guess<'a> {
         if first.jumped {
             file.health = Health::Partial;
         }
-        Placed { file, pieces: first.pieces, guessed: first.jumped }
+        Placed { file, pieces: first.pieces, guessed: first.jumped || !x.sure }
     }
 
     /// Finds a way around older files when only some of them were still there.
