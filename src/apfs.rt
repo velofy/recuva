@@ -314,7 +314,9 @@ pub mod forge {
             put(&mut b, 40, &((self.data.len() / B) as u64).to_le_bytes());
             put(&mut b, 72, &[self.uuid; 16]);
             put(&mut b, 104, &8u32.to_le_bytes());
+            put(&mut b, 108, &2u32.to_le_bytes());
             put(&mut b, 112, &1u64.to_le_bytes());
+            put(&mut b, 120, &9u64.to_le_bytes());
             put(&mut b, 136, &((self.slot * 2) as u32).to_le_bytes());
             put(&mut b, 140, &2u32.to_le_bytes());
             put(&mut b, 160, &omap.to_le_bytes());
@@ -324,6 +326,20 @@ pub mod forge {
             }
             seal(&mut b, 1, xid, 0x8000_0001, 0);
             put(&mut self.data, 0, &b);
+            // A checkpoint map with a space manager, which keeps blocks 11 to 15.
+            let mut map = vec![0u8; B];
+            put(&mut map, 36, &1u32.to_le_bytes());
+            put(&mut map, 40, &(0x8000_0000u32 | node::SPACEMAN).to_le_bytes());
+            put(&mut map, 72, &10u64.to_le_bytes());
+            seal(&mut map, 1, xid, PHYSICAL | node::CHECKPOINT_MAP, 0);
+            put(&mut self.data, (1 + self.slot * 2) * B, &map);
+            let mut space = vec![0u8; B];
+            put(&mut space, 152, &2u64.to_le_bytes());
+            put(&mut space, 164, &3u32.to_le_bytes());
+            put(&mut space, 168, &11u64.to_le_bytes());
+            put(&mut space, 176, &14u64.to_le_bytes());
+            seal(&mut space, 1024, xid, 0x8000_0000 | node::SPACEMAN, 0);
+            put(&mut self.data, 10 * B, &space);
             put(&mut self.data, (2 + self.slot * 2) * B, &b);
             self.slot = (self.slot + 1) % 4;
         }
@@ -398,6 +414,7 @@ mod tests {
         let v = probe(&src, 0, src.size()).unwrap();
         assert_eq!((v.label.as_str(), v.block, v.len), ("Holiday 2", 4096, 256 * 4096));
         assert!(probe(&src, 4096, src.size() - 4096).is_none());
+        assert_eq!(Container::open(&src, 0).unwrap().reserved, vec![(0, 1), (1, 8), (9, 2), (11, 3), (14, 2)]);
         // If the newest object map is damaged, the checkpoint before it still counts.
         let c = Container::open(&src, 0).unwrap();
         image.data[c.checkpoints[0].omap as usize * 4096 + 100] ^= 1;

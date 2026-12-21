@@ -11,6 +11,7 @@ use std::collections::HashSet;
 pub const NX_SUPER: u32 = 1;
 pub const BTREE_ROOT: u32 = 2;
 pub const BTREE_NODE: u32 = 3;
+pub const SPACEMAN: u32 = 5;
 pub const OMAP: u32 = 0xB;
 pub const CHECKPOINT_MAP: u32 = 0xC;
 pub const FS: u32 = 0xD;
