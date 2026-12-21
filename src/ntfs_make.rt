@@ -1,0 +1,162 @@
+//! Builds NTFS structures for tests.
+
+use crate::model::Run;
+
+/// Unix seconds to 100 ns steps since 1601.
+fn stamp(t: i64) -> u64 {
+    ((t + 11_644_473_600) * 10_000_000) as u64
+}
+
+fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
+    b[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// An attribute with its content in the record.
+pub fn resident(kind: u32, name: &str, body: &[u8]) -> Vec<u8> {
+    let name = utf16(name);
+    let from = (0x18 + name.len()).div_ceil(8) * 8;
+    let mut b = vec![0u8; (from + body.len()).div_ceil(8) * 8];
+    let len = b.len() as u32;
+    put(&mut b, 0, &kind.to_le_bytes());
+    put(&mut b, 4, &len.to_le_bytes());
+    b[9] = (name.len() / 2) as u8;
+    b[0x0A] = 0x18;
+    put(&mut b, 0x10, &(body.len() as u32).to_le_bytes());
+    put(&mut b, 0x14, &(from as u16).to_le_bytes());
+    put(&mut b, 0x18, &name);
+    put(&mut b, from, body);
+    b
+}
+
+/// Encodes runs in clusters as mapping pairs.
+pub fn mapping(runs: &[Run]) -> Vec<u8> {
+    let signed = |n: i64| -> Vec<u8> {
+        let mut len = 1usize;
+        while len < 8 && (n >> (len * 8 - 1)) != 0 && (n >> (len * 8 - 1)) != -1 {
+            len += 1;
+        }
+        n.to_le_bytes()[..len].to_vec()
+    };
+    let mut out = Vec::new();
+    let mut last = 0i64;
+    for run in runs {
+        let len = signed(run.len as i64);
+        let step = if run.is_hole() { Vec::new() } else { signed(run.off as i64 - last) };
+        out.push((step.len() << 4 | len.len()) as u8);
+        out.extend_from_slice(&len);
+        out.extend_from_slice(&step);
+        if !run.is_hole() {
+            last = run.off as i64;
+        }
+    }
+    out.push(0);
+    out
+}
+
+/// An attribute with its content in runs of clusters. `vcn` is where this part starts.
+#[allow(clippy::too_many_arguments)]
+pub fn stored(
+    kind: u32,
+    name: &str,
+    flags: u16,
+    unit: u8,
+    vcn: u64,
+    runs: &[Run],
+    size: u64,
+    init: u64,
+    cluster: u64,
+) -> Vec<u8> {
+    let name = utf16(name);
+    let map = mapping(runs);
+    let clusters = runs.iter().fold(0u64, |sum, r| sum + r.len);
+    let head = if unit > 0 { 0x48 } else { 0x40 };
+    let from = (head + name.len()).div_ceil(8) * 8;
+    let mut b = vec![0u8; (from + map.len()).div_ceil(8) * 8];
+    let len = b.len() as u32;
+    put(&mut b, 0, &kind.to_le_bytes());
+    put(&mut b, 4, &len.to_le_bytes());
+    b[8] = 1;
+    b[9] = (name.len() / 2) as u8;
+    b[0x0A] = head as u8;
+    put(&mut b, 0x0C, &flags.to_le_bytes());
+    put(&mut b, 0x10, &vcn.to_le_bytes());
+    put(&mut b, 0x18, &(vcn + clusters).wrapping_sub(1).to_le_bytes());
+    put(&mut b, 0x20, &(from as u16).to_le_bytes());
+    b[0x22] = unit;
+    if vcn == 0 {
+        let alloc = (clusters * cluster).max(size.div_ceil(cluster) * cluster);
+        put(&mut b, 0x28, &alloc.to_le_bytes());
+        put(&mut b, 0x30, &size.to_le_bytes());
+        put(&mut b, 0x38, &init.to_le_bytes());
+    }
+    put(&mut b, head, &name);
+    put(&mut b, from, &map);
+    b
+}
+
+/// `$STANDARD_INFORMATION`, with times in Unix seconds.
+pub fn standard(created: i64, modified: i64) -> Vec<u8> {
+    let mut v = vec![0u8; 48];
+    for (at, t) in [(0, created), (8, modified), (16, modified), (24, modified)] {
+        put(&mut v, at, &stamp(t).to_le_bytes());
+    }
+    resident(0x10, "", &v)
+}
+
+/// The value of a `$FILE_NAME` attribute.
+pub fn name_value(parent: u64, name: &str, space: u8, dir: bool) -> Vec<u8> {
+    let text = utf16(name);
+    let mut v = vec![0u8; 0x42];
+    put(&mut v, 0, &parent.to_le_bytes());
+    put(&mut v, 0x38, &(if dir { 0x1000_0000u32 } else { 0x20 }).to_le_bytes());
+    v[0x40] = (text.len() / 2) as u8;
+    v[0x41] = space;
+    v.extend_from_slice(&text);
+    v
+}
+
+pub fn name(parent: u64, name: &str, space: u8, dir: bool) -> Vec<u8> {
+    resident(0x30, "", &name_value(parent, name, space, dir))
+}
+
+/// Puts the update sequence into a record or an index block.
+pub fn protect(b: &mut [u8], list: usize) {
+    let count = b.len() / 512 + 1;
+    put(b, 4, &(list as u16).to_le_bytes());
+    put(b, 6, &(count as u16).to_le_bytes());
+    put(b, list, &[0x07, 0x5A]);
+    for i in 1..count {
+        let end = i * 512;
+        b[list + i * 2] = b[end - 2];
+        b[list + i * 2 + 1] = b[end - 1];
+        b[end - 2] = 0x07;
+        b[end - 1] = 0x5A;
+    }
+}
+
+/// A file record. In `flags`, 1 is in use and 2 is a directory.
+pub fn record(size: usize, number: u64, seq: u16, flags: u16, base: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0u8; size];
+    let first = (0x30 + (size / 512 + 1) * 2).div_ceil(8) * 8;
+    put(&mut b, 0, b"FILE");
+    put(&mut b, 0x10, &seq.to_le_bytes());
+    put(&mut b, 0x12, &1u16.to_le_bytes());
+    put(&mut b, 0x14, &(first as u16).to_le_bytes());
+    put(&mut b, 0x16, &flags.to_le_bytes());
+    put(&mut b, 0x1C, &(size as u32).to_le_bytes());
+    put(&mut b, 0x20, &base.to_le_bytes());
+    put(&mut b, 0x2C, &(number as u32).to_le_bytes());
+    let mut at = first;
+    for a in attrs {
+        put(&mut b, at, a);
+        at += a.len();
+    }
+    put(&mut b, at, &[0xFF; 4]);
+    put(&mut b, 0x18, &(at as u32 + 8).to_le_bytes());
+    protect(&mut b, 0x30);
+    b
+}

@@ -3,8 +3,9 @@
 //! Inside a record, places on the disk are in clusters. `ntfs_tree` turns them into bytes,
 //! since after a format the volume's start and cluster size may not be known yet.
 
-use crate::kernel::{le16, u8_at};
+use crate::kernel::{le16, le32, le64, u8_at};
 use crate::model::{push_run, Run};
+use crate::text;
 
 /// No volume has this many clusters.
 const MAX_CLUSTERS: u64 = 1 << 52;
@@ -89,9 +90,340 @@ fn number(b: &[u8]) -> i64 {
     n as i64
 }
 
+/// The attribute types that matter for recovery.
+pub const STANDARD: u32 = 0x10;
+pub const LIST: u32 = 0x20;
+pub const NAME: u32 = 0x30;
+pub const DATA: u32 = 0x80;
+pub const INDEX: u32 = 0xA0;
+const END: u32 = 0xFFFF_FFFF;
+
+/// The flags of an attribute.
+pub const COMPRESSED: u16 = 0x0001;
+pub const ENCRYPTED: u16 = 0x4000;
+pub const SPARSE: u16 = 0x8000;
+
+/// The number of the root directory's record.
+pub const ROOT: u64 = 5;
+
+/// The record number in a file reference. The sequence number is in the top 16 bits.
+pub fn number_of(reference: u64) -> u64 {
+    reference & 0xFFFF_FFFF_FFFF
+}
+
+pub fn reference(number: u64, seq: u16) -> u64 {
+    number_of(number) | ((seq as u64) << 48)
+}
+
+/// An attribute's place in its record.
+#[derive(Clone, Copy, Debug)]
+pub struct Attr {
+    pub kind: u32,
+    pub at: usize,
+    pub len: usize,
+}
+
+/// The attributes of a record whose update sequence is undone, up to the first that makes
+/// no sense.
+pub fn attributes(b: &[u8]) -> Vec<Attr> {
+    let mut out: Vec<Attr> = Vec::with_capacity(8);
+    let mut at = le16(b, 0x14) as usize;
+    let used = le32(b, 0x18) as usize;
+    let end = if used > at && used <= b.len() { used } else { b.len() };
+    while at + 8 <= end {
+        let kind = le32(b, at);
+        let len = le32(b, at + 4) as usize;
+        if kind == END || kind == 0 || len < 24 || len % 8 != 0 || len > end - at {
+            break;
+        }
+        out.push(Attr { kind, at, len });
+        at += len;
+    }
+    out
+}
+
+/// The value of a resident attribute.
+pub fn value<'a>(b: &'a [u8], attr: &Attr) -> &'a [u8] {
+    let a = b.get(attr.at..attr.at + attr.len).unwrap_or(&[]);
+    let len = le32(a, 0x10) as usize;
+    let from = le16(a, 0x14) as usize;
+    if u8_at(a, 8) != 0 || from > a.len() || len > a.len() - from {
+        return &[];
+    }
+    &a[from..from + len]
+}
+
+/// A name of a file: what a directory lists it as.
+#[derive(Clone, Debug)]
+pub struct Name {
+    /// The reference of the directory.
+    pub parent: u64,
+    pub text: String,
+    /// 0 is POSIX, 1 is Win32, 2 is DOS (8.3), 3 is both.
+    pub space: u8,
+}
+
+/// Reads the value of a `$FILE_NAME` attribute, which is also an index entry's key.
+pub fn name(v: &[u8]) -> Option<Name> {
+    let len = u8_at(v, 0x40) as usize;
+    let space = u8_at(v, 0x41);
+    if len == 0 || space > 3 || v.len() < 0x42 + len * 2 {
+        return None;
+    }
+    let mut text = text::utf16le(&v[0x42..0x42 + len * 2]);
+    if text.contains(|c: char| (c as u32) < 32 || c == '/') {
+        text = text.replace(|c: char| (c as u32) < 32 || c == '/', "_");
+    }
+    Some(Name { parent: le64(v, 0), text, space })
+}
+
+/// An attribute that has content, or one part of it if the content is in many pieces.
+#[derive(Clone, Debug)]
+pub struct Stream {
+    pub kind: u32,
+    /// Empty for a file's main content.
+    pub name: String,
+    pub flags: u16,
+    /// The size of a compression unit, as a power of two in clusters.
+    pub unit: u8,
+    /// The first cluster of this part, counted from the content's start.
+    pub vcn: u64,
+    /// How many clusters this part has.
+    pub clusters: u64,
+    /// The sizes are only in the first part.
+    pub size: u64,
+    pub alloc: u64,
+    /// The bytes that were ever written. What follows them reads as zeros.
+    pub init: u64,
+    pub runs: Vec<Run>,
+    /// The content, if it is in the record.
+    pub inline: Vec<u8>,
+    pub resident: bool,
+    /// Whether the header, the runs and the record's bytes all make sense.
+    pub sound: bool,
+}
+
+/// What a file record says.
+#[derive(Clone, Debug)]
+pub struct Record {
+    /// Its place on the source, in bytes.
+    pub at: u64,
+    /// Its own number. Records from before Windows XP don't have it: `u64::MAX`.
+    pub number: u64,
+    pub seq: u16,
+    pub live: bool,
+    pub dir: bool,
+    /// The reference of the file's first record, if this is one of the others, or 0.
+    pub base: u64,
+    /// The place in the volume's log of the last change to it.
+    pub lsn: u64,
+    pub created: i64,
+    pub modified: i64,
+    /// When the record itself last changed.
+    pub changed: i64,
+    /// Its names. A DOS name is only here if there is no better one.
+    pub names: Vec<Name>,
+    pub streams: Vec<Stream>,
+}
+
+/// Reads a file record. Undoes the update sequence in `b`. `at` is its place on the source.
+pub fn parse(b: &mut [u8], at: u64) -> Option<Record> {
+    if b.len() < 0x30 || (&b[..4] != b"FILE" && &b[..4] != b"BAAD") {
+        return None;
+    }
+    let whole = fix(b)?;
+    let b: &[u8] = b;
+    let first = le16(b, 0x14) as usize;
+    if first < 0x28 || first % 8 != 0 || first > 0x200 {
+        return None;
+    }
+    let flags = le16(b, 0x16);
+    let mut out = Record {
+        at,
+        number: if le16(b, 4) >= 0x30 { le32(b, 0x2C) as u64 } else { u64::MAX },
+        seq: le16(b, 0x10),
+        live: flags & 1 != 0,
+        dir: flags & 2 != 0,
+        base: le64(b, 0x20),
+        lsn: le64(b, 8),
+        created: 0,
+        modified: 0,
+        changed: 0,
+        names: Vec::new(),
+        streams: Vec::new(),
+    };
+    for attr in attributes(b) {
+        let sound = attr.at + attr.len <= whole;
+        match attr.kind {
+            STANDARD => {
+                let v = value(b, &attr);
+                out.created = text::filetime(le64(v, 0));
+                out.modified = text::filetime(le64(v, 8));
+                out.changed = text::filetime(le64(v, 16));
+            }
+            NAME => {
+                if let Some(n) = name(value(b, &attr)) {
+                    out.names.push(n);
+                }
+            }
+            _ => {
+                if let Some(s) = stream(b, &attr, sound) {
+                    out.streams.push(s);
+                }
+            }
+        }
+    }
+    if out.names.iter().any(|n| n.space != 2) {
+        out.names.retain(|n| n.space != 2);
+    }
+    Some(out)
+}
+
+/// Reads an attribute that has content or takes clusters. The small ones that live in every
+/// record, such as security descriptors, are left out.
+fn stream(b: &[u8], attr: &Attr, sound: bool) -> Option<Stream> {
+    let a = &b[attr.at..attr.at + attr.len];
+    let resident = u8_at(a, 8) == 0;
+    if resident && attr.kind != DATA && attr.kind != LIST {
+        return None;
+    }
+    let name_len = u8_at(a, 9) as usize * 2;
+    let name_at = le16(a, 0x0A) as usize;
+    let title = match a.get(name_at..name_at + name_len) {
+        Some(t) if name_len > 0 => text::utf16le(t),
+        Some(_) => String::new(),
+        None => return None,
+    };
+    let mut out = Stream {
+        kind: attr.kind,
+        name: title,
+        flags: le16(a, 0x0C),
+        unit: 0,
+        vcn: 0,
+        clusters: 0,
+        size: 0,
+        alloc: 0,
+        init: 0,
+        runs: Vec::new(),
+        inline: Vec::new(),
+        resident,
+        sound,
+    };
+    if resident {
+        let v = value(b, attr);
+        out.size = v.len() as u64;
+        out.init = out.size;
+        out.inline = v.to_vec();
+        out.sound = sound && le32(a, 0x10) as usize == v.len();
+        return Some(out);
+    }
+    let low = le64(a, 0x10);
+    let high = le64(a, 0x18);
+    let map = le16(a, 0x20) as usize;
+    if a.len() < 0x40 || map < 0x40 || map > a.len() || low >= MAX_CLUSTERS || high >= MAX_CLUSTERS && high != u64::MAX {
+        return None;
+    }
+    // An empty attribute ends one cluster before it starts.
+    out.clusters = high.wrapping_add(1).saturating_sub(low);
+    out.vcn = low;
+    out.unit = u8_at(a, 0x22);
+    if low == 0 {
+        out.alloc = le64(a, 0x28);
+        out.size = le64(a, 0x30);
+        out.init = le64(a, 0x38);
+        out.sound = sound && out.size <= out.alloc && out.init <= out.size;
+    }
+    let (runs, all) = decode_runs(&a[map..], out.clusters);
+    out.runs = runs;
+    out.sound = out.sound && all;
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ntfs_make as make;
+
+    #[test]
+    fn a_file() {
+        let runs = [Run::new(100, 5), Run::hole(3), Run::new(50, 8)];
+        let mut b = make::record(
+            1024,
+            77,
+            3,
+            1,
+            0,
+            &[
+                make::standard(1_600_000_000, 1_700_000_000),
+                make::name(reference(ROOT, 5), "LONGNA~1.JPG", 2, false),
+                make::name(reference(ROOT, 5), "Long näme 🎉.jpg", 1, false),
+                make::stored(DATA, "", SPARSE, 0, 0, &runs, 60_000, 50_000, 4096),
+                make::resident(DATA, "note", b"hello"),
+            ],
+        );
+        let r = parse(&mut b, 4096).unwrap();
+        assert_eq!((r.at, r.number, r.seq, r.live, r.dir, r.base), (4096, 77, 3, true, false, 0));
+        assert_eq!((r.created, r.modified), (1_600_000_000, 1_700_000_000));
+        assert_eq!(r.names.len(), 1);
+        assert_eq!((r.names[0].text.as_str(), r.names[0].parent), ("Long näme 🎉.jpg", reference(5, 5)));
+        assert_eq!(r.streams.len(), 2);
+        let s = &r.streams[0];
+        assert_eq!((s.size, s.alloc, s.init, s.clusters, s.sound), (60_000, 65536, 50_000, 16, true));
+        assert_eq!(s.runs, runs.to_vec());
+        assert_eq!((r.streams[1].name.as_str(), &r.streams[1].inline[..]), ("note", &b"hello"[..]));
+    }
+
+    #[test]
+    fn only_a_dos_name() {
+        let mut b = make::record(1024, 9, 1, 0, 0, &[make::name(ROOT, "A~1.TXT", 2, false)]);
+        let r = parse(&mut b, 0).unwrap();
+        assert_eq!((r.names[0].text.as_str(), r.live), ("A~1.TXT", false));
+    }
+
+    #[test]
+    fn a_torn_record() {
+        let pad = vec![1u8; 400];
+        let mut b = make::record(
+            1024,
+            9,
+            1,
+            1,
+            0,
+            &[make::resident(DATA, "", &pad), make::resident(DATA, "far", &pad)],
+        );
+        b[1023] ^= 1;
+        let r = parse(&mut b, 0).unwrap();
+        assert_eq!((r.streams[0].sound, r.streams[1].sound), (true, false));
+    }
+
+    #[test]
+    fn noise_never_panics() {
+        let good = make::record(
+            1024,
+            9,
+            1,
+            1,
+            0,
+            &[
+                make::standard(1, 2),
+                make::name(ROOT, "a name.txt", 1, false),
+                make::stored(DATA, "x", 0, 4, 0, &[Run::new(3, 4)], 9999, 9999, 4096),
+                make::resident(LIST, "", &[3; 64]),
+            ],
+        );
+        let junk = crate::lznt1::tests::noise(40_000, 77);
+        for i in 0..20_000usize {
+            let mut b = good.clone();
+            // Keep the update sequence, so that the damage gets to the parser.
+            let at = 8 + (junk[i] as usize * 256 + junk[i + 1] as usize) % 500;
+            if !(0x30..0x36).contains(&at) && at != 510 && at != 511 {
+                b[at] = junk[i + 2];
+                b[at ^ 1] = junk[i + 3];
+            }
+            parse(&mut b, 0);
+        }
+        parse(&mut [], 0);
+    }
 
     #[test]
     fn runs() {
