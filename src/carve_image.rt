@@ -1,6 +1,6 @@
 //! Recognizing and rebuilding photos and pictures. See `carve.rt`.
 
-use crate::bmff;
+use crate::heif;
 use crate::carve::Carved;
 use crate::disk::Source;
 use crate::gif;
@@ -41,7 +41,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         b'B' if pictures::is_bmp(sector) => Some(Kind::Bmp),
         b'R' if pictures::is_webp(sector) => Some(Kind::Webp),
         0 if pictures::is_ico(sector) => Some(Kind::Ico),
-        0 if bmff::brand(sector).is_some() => Some(Kind::Heif),
+        0 if heif::brand(sector).is_some() => Some(Kind::Heif),
         b'i' if pictures::is_icns(sector) => Some(Kind::Icns),
         b'I' | b'M' if raw::is_tiff(sector) => Some(Kind::Tiff),
         b'F' if raw::is_raf(sector) => Some(Kind::Raf),
@@ -61,7 +61,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Ico => laid(pictures::ico),
         Kind::Icns => laid(pictures::icns),
         Kind::Qoi => laid(pictures::qoi),
-        Kind::Heif => laid(bmff::walk),
+        Kind::Heif => laid(heif::walk),
         Kind::Tiff => laid(raw::tiff),
         Kind::Raf => laid(raw::raf),
     }
@@ -135,7 +135,7 @@ mod tests {
     use super::{Kind, agrees, carve, detect};
     use crate::disk::Memory;
     use crate::jpeg::tests::{SEQUENTIAL, hex};
-    use crate::join::tests::next;
+    use crate::seam::tests::next;
     use crate::model::Health;
     use crate::ranges::Ranges;
 

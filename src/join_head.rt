@@ -5,7 +5,7 @@
 //! rest of the file was moved by some number of clusters, and at the right distance the segments
 //! go on, up to picture data that decodes.
 
-use crate::join::{CLUSTER, align};
+use crate::seam::{CLUSTER, align};
 use crate::jpeg::{Decoder, Stop};
 use crate::kernel::be16;
 use crate::reel::Reel;

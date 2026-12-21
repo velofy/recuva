@@ -3,7 +3,7 @@
 
 use crate::carve::Carved;
 use crate::disk::Source;
-use crate::join::{CLUSTER, align};
+use crate::seam::{CLUSTER, align};
 use crate::kernel::le16;
 use crate::model::Health;
 use crate::ranges::Ranges;
@@ -279,7 +279,7 @@ fn pixels(b: &[u8], head: usize, data: usize) -> bool {
 mod tests {
     use super::{carve, detect};
     use crate::disk::{Memory, Source};
-    use crate::join::tests::{next, scatter};
+    use crate::seam::tests::{next, scatter};
     use crate::model::{Health, Run};
     use crate::ranges::Ranges;
 
