@@ -35,7 +35,7 @@ MB = 1 << 20
 SECTOR = 512
 LINUX = ["ext2", "ext3", "ext4", "ntfs", "ntfs3", "fat16", "fat32", "exfat"]
 MAC = ["apfs", "hfs", "mac-fat32", "mac-exfat"]
-SCENARIOS = ["deleted", "formatted", "wiped"]
+SCENARIOS = ["deleted", "fragmented", "formatted", "wiped"]
 # Folders that are deleted whole. A third of the other files is deleted one by one.
 FOLDERS = ["Photos/2024/Goa trip", "Documents/Taxes", "Documents/日本語", "Music/Phone", "Projects/app/level1", "Library/sizes"]
 
@@ -121,6 +121,24 @@ def third(files):
     return folders, sorted(rng.sample(rest, len(rest) // 3))
 
 
+class Noise:
+    """Files that only take up room: caches and logs, cheap to make and all different."""
+
+    def __init__(self, name):
+        self.rng = random.Random(f"{corpus.SEED}:{name}")
+        self.text = corpus.log(random.Random(corpus.SEED + ":noise"), 2 * MB)
+        self.count = 0
+
+    def next(self, size):
+        """The name and the bytes of the next file."""
+        self.count += 1
+        if self.rng.random() < 0.5:
+            at = self.rng.randrange(len(self.text) - 1)
+            first = f"# {self.count} {self.rng.getrandbits(64):x}\n".encode()
+            return f"{self.count:05}.log", (first + (self.text[at:] + self.text * (size // len(self.text) + 1)))[:size]
+        return f"{self.count:05}.cache", self.rng.randbytes(size)
+
+
 class Disk:
     """One image while it is being made: what is on it, and what became of each file."""
 
@@ -136,6 +154,46 @@ class Disk:
             shutil.copyfile(self.root / f["path"], to)
             self.keep_time(f, to)
             self.state[f["path"]] = "live"
+
+    def write_in_turns(self, at):
+        """Writes the corpus as three programs would at once, a quarter of a megabyte at a time."""
+        order = list(self.files)
+        random.Random(corpus.SEED + ":order").shuffle(order)
+        for i in range(0, len(order), 3):
+            group = order[i : i + 3]
+            pairs = []
+            for f in group:
+                to = at / f["path"]
+                to.parent.mkdir(parents=True, exist_ok=True)
+                pairs.append((open(self.root / f["path"], "rb"), open(to, "wb")))
+            left = list(pairs)
+            while left:
+                for pair in list(left):
+                    part = pair[0].read(MB // 4)
+                    if part:
+                        pair[1].write(part)
+                        pair[1].flush()
+                        os.fsync(pair[1].fileno())
+                    else:
+                        left.remove(pair)
+            for a, b in pairs:
+                a.close()
+                b.close()
+            for f in group:
+                self.keep_time(f, at / f["path"])
+                self.state[f["path"]] = "live"
+
+    def write_noise(self, at, noise, folder, total, sizes, role):
+        """Writes `total` bytes of noise in files of `sizes`, and lists them."""
+        (at / folder).mkdir(exist_ok=True)
+        made = []
+        while total > 0:
+            name, data = noise.next(min(noise.rng.randint(*sizes), max(total, sizes[0])))
+            (at / folder / name).write_bytes(data)
+            made.append({"path": f"{folder}/{name}", "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "state": "live", "role": role})
+            total -= len(data)
+        self.others += made
+        return made
 
     def keep_time(self, f, to):
         when = os.stat(self.root / f["path"]).st_mtime
@@ -168,6 +226,27 @@ def deleted(disk):
     """Files were deleted some days after they were written, and nothing was written since."""
     with disk.volume.mounted() as at:
         disk.write_corpus(at)
+    with disk.volume.mounted() as at:
+        disk.note_others(at)
+        disk.delete(at)
+
+
+def free(at):
+    room = os.statvfs(at)
+    return room.f_bavail * room.f_frsize
+
+
+def fragmented(disk):
+    """A disk that was nearly full. The files went into the holes that deleted files left, three at a time."""
+    noise = Noise(f"{disk.volume.system}:holes")
+    top = max(64 << 10, sum(f["size"] for f in disk.files) // 256)
+    with disk.volume.mounted() as at:
+        fill = disk.write_noise(at, noise, "cache", int(free(at) * 0.93), (32 << 10, top), "filler")
+        for f in noise.rng.sample(fill, int(len(fill) * 0.62)):
+            os.unlink(at / f["path"])
+            f["state"] = "deleted"
+    with disk.volume.mounted() as at:
+        disk.write_in_turns(at)
     with disk.volume.mounted() as at:
         disk.note_others(at)
         disk.delete(at)
