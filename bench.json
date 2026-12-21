@@ -1,18 +1,89 @@
 {
-  "note": null,
-  "machine": null,
-  "version": null,
-  "date": null,
+  "note": "We made 63 disk images from a set of 253 files. A file counts only if its SHA-256 is that of the original. Files whose bytes were written over are left out: no tool can bring them back.",
+  "machine": "Apple M6",
+  "version": "0.1.0",
+  "date": "2026-12-21",
   "columns": [
-    { "key": "disk", "label": "Disk" },
-    { "key": "fs", "label": "File system" },
-    { "key": "event", "label": "What happened" },
-    { "key": "deleted", "label": "Files lost", "number": true },
-    { "key": "whole", "label": "Back whole", "number": true },
-    { "key": "part", "label": "Back in part", "number": true },
-    { "key": "size_gb", "label": "Size", "unit": "GB", "number": true },
-    { "key": "scan_s", "label": "Scan", "unit": "s", "number": true },
-    { "key": "read_mb_s", "label": "Read speed", "unit": "MB/s", "number": true }
+    {
+      "key": "disk",
+      "label": "What happened"
+    },
+    {
+      "key": "images",
+      "label": "Disk images",
+      "number": true
+    },
+    {
+      "key": "lost",
+      "label": "Lost files still on the disk",
+      "number": true
+    },
+    {
+      "key": "whole",
+      "label": "Back, byte for byte",
+      "number": true
+    },
+    {
+      "key": "share",
+      "label": "Share"
+    }
   ],
-  "rows": []
+  "rows": [
+    {
+      "disk": "Deleted",
+      "images": 12,
+      "lost": 1331,
+      "whole": 1298,
+      "share": "97.5%"
+    },
+    {
+      "disk": "Deleted, on a full and fragmented disk",
+      "images": 12,
+      "lost": 1330,
+      "whole": 1230,
+      "share": "92.5%"
+    },
+    {
+      "disk": "Deleted, then partly written over",
+      "images": 12,
+      "lost": 732,
+      "whole": 697,
+      "share": "95.2%"
+    },
+    {
+      "disk": "Formatted again",
+      "images": 12,
+      "lost": 2995,
+      "whole": 2853,
+      "share": "95.3%"
+    },
+    {
+      "disk": "Partition table wiped",
+      "images": 12,
+      "lost": 2999,
+      "whole": 2966,
+      "share": "98.9%"
+    },
+    {
+      "disk": "No file system, files in one piece",
+      "images": 1,
+      "lost": 236,
+      "whole": 230,
+      "share": "97.5%"
+    },
+    {
+      "disk": "No file system, files in two pieces",
+      "images": 1,
+      "lost": 236,
+      "whole": 168,
+      "share": "71.2%"
+    },
+    {
+      "disk": "No file system, files in three pieces",
+      "images": 1,
+      "lost": 236,
+      "whole": 176,
+      "share": "74.6%"
+    }
+  ]
 }

@@ -7,8 +7,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Recuva: the paper</title>
 <meta name="description" content="A technical paper on Recuva by Velofy: file recovery written in Rattle, with a Linux executable that is proved memory safe.">
-<!-- Remove this line when the text is in, and add paper/ to sitemap.xml. -->
-<meta name="robots" content="noindex">
 <link rel="canonical" href="https://velofy.github.io/recuva/paper/">
 <meta name="author" content="Velofy">
 <meta name="color-scheme" content="light dark">
@@ -21,17 +19,6 @@
 <script src="../theme.js"></script><script src="paper.js" defer></script>
 </head>
 <body>
-<!--
-  How to fill this in
-  - Every paragraph with class="todo" is a placeholder. Replace it, class included.
-  - Sections: <section class="num"><h2 id="..">Title</h2>, with <h3 id=".."> inside. CSS numbers them. Add each to the contents list.
-  - Figures: <figure class="fig"> with a <figcaption>; add class "wide" to use the margin. Tables: <figure class="tab"><table><caption>.
-    CSS numbers both, in the order of the page. Write cross-references by hand: <a href="#fig-builds">Figure 1</a>.
-  - Citations: <a href="#ref-rattle">[1]</a>. References are numbered in the order of the list.
-  - Notes: <sup><a id="back-1" href="#note-1">1</a></sup>, and a list item with id="note-1" under Notes.
-  - A formal statement: <div class="claim"><b>Contract.</b> ...</div>. Mathematics: MathML.
-  - Printing from a browser gives a numbered A4 document.
--->
 <svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false"><defs>
 <symbol id="lockup" viewBox="0 0 268 64"><path fill="currentColor" d="M30 4.072A28 28 0 0 0 4.072 30H20.168A12 12 0 0 1 30 20.168ZM34 4.072A28 28 0 0 1 59.928 30H43.832A12 12 0 0 0 34 20.168ZM30 59.928A28 28 0 0 1 4.072 34H20.168A12 12 0 0 0 30 43.832Z"/><path class="hit" d="M59.928 34A28 28 0 0 0 34 59.928H50.096A12 12 0 0 1 59.928 50.096Z"/><path fill="currentColor" d="M78 41V4H96.96Q101.35 4 104.31 5.37Q107.27 6.73 108.8 9.32Q110.32 11.9 110.32 15.56Q110.32 18.61 109.23 20.95Q108.13 23.3 105.97 24.81Q103.82 26.33 100.58 26.94L101.36 24.59L111.14 41H102.03L94.06 27.44H84.61V21.41H96.11Q98.38 21.41 99.69 20.71Q101.01 20.02 101.59 18.8Q102.17 17.59 102.17 16.13V15.42Q102.17 13.09 100.79 11.6Q99.41 10.11 96.11 10.11H83.06L86.16 7.87V41ZM127.69 41.63Q123.18 41.63 119.73 39.95Q116.28 38.28 114.34 35.17Q112.41 32.05 112.41 27.7Q112.41 23.33 114.31 20.22Q116.22 17.1 119.65 15.43Q123.09 13.76 127.59 13.76Q131.19 13.76 133.94 14.86Q136.69 15.95 138.47 17.97Q140.26 20 141.01 22.82Q141.76 25.64 141.37 29.1H118.88L118.89 24.67H135.81L134.37 26.57V25.51Q134.37 23.38 133.6 21.94Q132.83 20.5 131.33 19.79Q129.83 19.08 127.6 19.08Q124.08 19.08 122.16 20.87Q120.24 22.66 120.24 25.88V28.51Q120.24 32.14 122.14 34.14Q124.05 36.14 127.62 36.14Q129.52 36.14 130.85 35.71Q132.19 35.28 133.09 34.33Q134 33.38 134.48 31.88L141.32 32.93Q140.69 35.72 138.83 37.66Q136.97 39.61 134.13 40.62Q131.29 41.63 127.69 41.63ZM159.37 41.63Q156.19 41.63 153.44 40.67Q150.68 39.71 148.61 37.9Q146.54 36.09 145.37 33.51Q144.2 30.93 144.2 27.69Q144.2 23.36 146.18 20.24Q148.16 17.12 151.59 15.44Q155.02 13.76 159.35 13.76Q161.85 13.76 164.11 14.37Q166.38 14.98 168.22 16.22Q170.06 17.46 171.31 19.33Q172.57 21.19 173.05 23.71L165.97 24.64Q165.51 22.85 164.57 21.73Q163.64 20.61 162.3 20.06Q160.97 19.51 159.28 19.51Q157.07 19.51 155.48 20.47Q153.88 21.43 153.02 23.16Q152.17 24.88 152.17 27.24V28.14Q152.17 30.46 153.03 32.21Q153.89 33.95 155.49 34.91Q157.09 35.87 159.29 35.87Q161.01 35.87 162.36 35.33Q163.72 34.78 164.65 33.63Q165.59 32.49 166.01 30.74L173.13 31.67Q172.65 34.19 171.39 36.05Q170.13 37.91 168.27 39.16Q166.41 40.4 164.13 41.01Q161.86 41.63 159.37 41.63ZM186.93 41.63Q183.8 41.63 181.44 40.51Q179.09 39.39 177.77 37.09Q176.46 34.79 176.46 31.27V14.39H184.42V29.64Q184.42 32.05 185.08 33.38Q185.74 34.71 186.95 35.24Q188.16 35.77 189.75 35.77Q191.4 35.77 192.72 35.22Q194.03 34.67 194.81 33.34Q195.59 32 195.59 29.64L197.84 33.22Q197.23 36.27 195.66 38.12Q194.09 39.97 191.84 40.8Q189.59 41.63 186.93 41.63ZM195.69 41V34.82L195.59 34.68V14.39H203.55V41ZM217.46 41 206.1 14.39H214.44L222.51 35.05H221.02L229.09 14.39H237.17L225.81 41ZM256.66 41 256.06 35.8H255.85V23.47Q255.85 21.3 254.46 20.27Q253.07 19.25 250.59 19.25Q248.27 19.25 246.87 20.19Q245.46 21.12 244.95 23.06L237.45 22.17Q237.95 19.78 239.55 17.89Q241.15 16 243.94 14.88Q246.74 13.76 250.78 13.76Q257.2 13.76 260.5 16.47Q263.8 19.18 263.8 24.27V33.29Q263.8 34.59 263.83 35.7Q263.85 36.81 263.92 38.04Q263.99 39.27 264.14 41ZM247.16 41.5Q244.14 41.5 241.83 40.59Q239.51 39.67 238.23 37.91Q236.95 36.16 236.95 33.69Q236.95 31.43 238.07 29.8Q239.19 28.16 241.43 27.08Q243.67 25.99 247.04 25.45L257.22 23.92V28.53L249.06 29.95Q247.08 30.38 246.03 31.15Q244.99 31.92 244.99 33.36Q244.99 34.8 246.05 35.58Q247.11 36.36 249.25 36.36Q250.98 36.36 252.47 35.9Q253.97 35.44 254.91 34.45Q255.85 33.47 255.85 31.94L258.46 33.77Q258.05 36.5 256.48 38.21Q254.92 39.92 252.53 40.71Q250.13 41.5 247.16 41.5Z"/><path class="by" d="M80.94 60.15Q80.34 60.15 79.91 59.96Q79.47 59.76 79.18 59.4Q78.89 59.03 78.71 58.51L79.05 57.08Q79.05 57.9 79.3 58.39Q79.56 58.88 79.97 59.1Q80.37 59.32 80.81 59.32Q81.31 59.32 81.69 59.07Q82.07 58.83 82.28 58.31Q82.5 57.8 82.5 57V56.65Q82.5 55.85 82.28 55.34Q82.07 54.82 81.69 54.58Q81.3 54.33 80.8 54.33Q80.36 54.33 79.95 54.55Q79.55 54.77 79.3 55.26Q79.05 55.75 79.05 56.57L78.71 55.19Q78.89 54.66 79.21 54.28Q79.52 53.9 79.97 53.7Q80.41 53.5 80.94 53.5Q81.46 53.5 81.94 53.7Q82.41 53.9 82.77 54.31Q83.13 54.72 83.34 55.34Q83.54 55.97 83.54 56.81Q83.54 57.66 83.32 58.29Q83.1 58.92 82.73 59.33Q82.36 59.75 81.89 59.95Q81.43 60.15 80.94 60.15ZM78 60V51.05H79.05V58.9L78.88 60ZM85.19 62.23Q84.99 62.23 84.82 62.21Q84.65 62.19 84.4 62.14V61.32Q84.87 61.4 85.19 61.37Q85.52 61.35 85.77 61.09Q86.03 60.83 86.27 60.21L86.59 59.4L86.54 60.24L84.05 53.65H85.16L87.13 59.08H86.79L88.76 53.65H89.82L87.22 60.47Q86.93 61.22 86.59 61.6Q86.24 61.98 85.88 62.1Q85.52 62.23 85.19 62.23Z"/><g transform="translate(96.052 51) scale(0.12)" class="by"><g fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"><path transform="translate(0.00 75.00) scale(0.04883 -0.04883)" d="M896 0 68 1536H288L1024 136L1760 1536H1977L1152 0Z"/><path transform="translate(114.00 75.00) scale(0.04883 -0.04883)" d="M192 0V1536H1700V1376H384V864H1645V704H384V160H1728V0Z"/><path transform="translate(215.50 75.00) scale(0.04883 -0.04883)" d="M192 0V1536H384V160H1600V0Z"/><path transform="translate(310.75 75.00) scale(0.04883 -0.04883)" d="M871 -32Q646 -32 501.0 -1.5Q356 29 274.5 111.0Q193 193 160.5 347.0Q128 501 128 748V788Q128 992 148.0 1130.5Q168 1269 217.0 1356.0Q266 1443 350.5 1489.0Q435 1535 563.0 1551.5Q691 1568 871 1568H1274Q1454 1568 1582.0 1551.5Q1710 1535 1794.5 1489.0Q1879 1443 1928.0 1356.0Q1977 1269 1997.0 1130.5Q2017 992 2017 788V748Q2017 501 1984.5 347.0Q1952 193 1870.5 111.0Q1789 29 1644.0 -1.5Q1499 -32 1274 -32ZM871 134H1274Q1417 134 1515.0 144.0Q1613 154 1674.5 187.0Q1736 220 1768.5 287.0Q1801 354 1813.0 466.0Q1825 578 1825 748V788Q1825 964 1813.0 1078.0Q1801 1192 1768.5 1258.0Q1736 1324 1674.5 1354.5Q1613 1385 1515.0 1393.5Q1417 1402 1274 1402H871Q728 1402 630.0 1393.5Q532 1385 470.5 1354.5Q409 1324 376.5 1258.0Q344 1192 332.0 1078.0Q320 964 320 788V748Q320 578 332.0 466.0Q344 354 376.5 287.0Q409 220 470.5 187.0Q532 154 630.0 144.0Q728 134 871 134Z"/><path transform="translate(429.49 75.00) scale(0.04883 -0.04883)" d="M192 0V1536H1640V1376H384V864H1583V704H384V0Z"/><path transform="translate(527.86 75.00) scale(0.04883 -0.04883)" d="M992 0V640L128 1536H384L1088 784L1792 1536H2048L1184 640V0Z"/></g></g></symbol>
 </defs></svg>
@@ -43,9 +30,8 @@
 
 <main class="page">
   <header class="head">
-    <h1>Recuva: file recovery from hostile disks, with a proof of memory safety</h1>
-    <p class="who"><b>Velofy</b><br>Draft. The date and authors are to be supplied.</p>
-    <p class="draft">This page is a layout. The text of the paper is still being written, and the title may change.</p>
+    <h1>Recuva: deep file recovery with a proof of memory safety</h1>
+    <p class="who"><b>Velofy</b><br>21 December 2026. <a href="recuva-paper.pdf">Read it as a PDF</a></p>
   </header>
 
   <nav class="toc" aria-label="Contents">
@@ -53,11 +39,11 @@
     <ol>
       <li class="plain"><a href="#abstract">Abstract</a></li>
       <li><a href="#introduction">Introduction</a></li>
-      <li><a href="#background">Background</a><ol><li><a href="#deleting">What deleting does</a></li><li><a href="#rattle">Rattle</a></li></ol></li>
-      <li><a href="#design">Design</a><ol><li><a href="#stages">Five stages</a></li><li><a href="#formats">File systems</a></li><li><a href="#carving">Files without records</a></li></ol></li>
-      <li><a href="#compilers">One source, two compilers</a></li>
-      <li><a href="#proved">What is proved</a><ol><li><a href="#contracts">Contracts</a></li><li><a href="#trusted">What is trusted</a></li><li><a href="#not-covered">What is not covered</a></li></ol></li>
-      <li><a href="#evaluation">Evaluation</a><ol><li><a href="#images">Disk images</a></li><li><a href="#results">Results</a></li></ol></li>
+      <li><a href="#background">Background</a><ol><li><a href="#deleting">What deleting does</a></li><li><a href="#fragments">Fragmentation</a></li><li><a href="#rattle">Rattle</a></li></ol></li>
+      <li><a href="#design">Design</a><ol><li><a href="#stages">Five stages</a></li><li><a href="#formats">File systems</a></li><li><a href="#carving">Files without records</a></li><li><a href="#joining">Joining the evidence</a></li><li><a href="#grading">Grades</a></li></ol></li>
+      <li><a href="#compilers">One source, two compilers</a><ol><li><a href="#cost">What it costs</a></li></ol></li>
+      <li><a href="#proved">What is proved</a><ol><li><a href="#safety">Memory safety of the whole program</a></li><li><a href="#contracts">Contracts</a></li><li><a href="#trusted">What is trusted</a></li><li><a href="#not-covered">What is not covered</a></li></ol></li>
+      <li><a href="#evaluation">Evaluation</a><ol><li><a href="#images">Disk images</a></li><li><a href="#results">Results</a></li><li><a href="#tools">Other tools</a></li><li><a href="#speed">Speed</a></li><li><a href="#validity">Threats to validity</a></li></ol></li>
       <li><a href="#limits">Limits</a></li>
       <li><a href="#related">Related work</a></li>
       <li><a href="#conclusion">Conclusion</a></li>
@@ -68,46 +54,81 @@
 
   <article class="text">
     <section class="abstract"><h2 id="abstract">Abstract</h2>
-      <p class="todo">Abstract to be supplied: the problem, what was built, what is proved and for which executable, the measured recovery, and the limits. About 180 words.</p>
+      <p>Recovery software reads the least trustworthy input that a computer has, a damaged disk, and it usually does so as root. We present Recuva, an open-source tool that recovers deleted, formatted and lost files from NTFS, FAT, exFAT, ext2/3/4, APFS and HFS+ volumes, and rebuilds files with no surviving record from their content. Its engine is one set of source files in the Rust dialect of Rattle, a language with machine-checked proofs. The Rattle compiler proves the whole Linux x86-64 program memory safe for every possible disk, in 67 seconds on a laptop; rustc compiles the same files for macOS and Windows, which the proof doesn’t cover. A deep scan reads the source once. It joins three kinds of evidence: the file systems’ own records, stray records that outlived them, and content that can be checked against its format. On 63 disk images with known contents, scored by exact SHA-256, Recuva returned 95.3% of the 10,095 lost files whose bytes were all still on the image. We also say what no tool can do: bring back overwritten blocks, or blocks that an SSD has dropped after TRIM.</p>
     </section>
 
     <section class="num"><h2 id="introduction">Introduction</h2>
-      <p class="todo">To be supplied: why recovery software reads the least trustworthy input there is, and what a memory error costs in a program that runs as root.</p>
-      <p class="todo">To be supplied: the contributions, as a short list.</p>
+      <p>When a file is deleted, a file system changes a few bytes. It marks the file’s record as free and its blocks as available, and leaves the blocks alone. Until something else is written there, the content stays on the disk. Recovery software finds it by reading what the file system no longer offers.</p>
+      <p>That input deserves no trust. The disk may be failing, half overwritten, or prepared by someone. Every length, count and pointer that a parser reads may be wrong, chains may loop, and a tree’s child may be its own ancestor. The parsers run with the rights to read raw disks. A memory error there is a way for a memory stick to take over the machine of the person who is trying to rescue it.</p>
+      <p>This paper makes three contributions.</p>
+      <ul>
+        <li><b>A deep recovery engine</b> that reads the source once and combines file system records, stray records and validated content, for ten file system variants (<a href="#design">Section 3</a>).</li>
+        <li><b>A proof of memory safety for all of it.</b> To our knowledge it is the first recovery tool whose complete executable, from command line to parsers, has one. We describe what the proof covers, what it costs and what it doesn’t say (<a href="#compilers">Sections 4</a> and <a href="#proved">5</a>).</li>
+        <li><b>An evaluation that separates the possible from the impossible.</b> For each lost file we first establish whether its bytes still exist on the image, and then ask whether the tool returned exactly those bytes (<a href="#evaluation">Section 6</a>).</li>
+      </ul>
     </section>
 
     <section class="num"><h2 id="background">Background</h2>
       <h3 id="deleting">What deleting does</h3>
-      <p class="todo">To be supplied: records, allocation, overwriting and TRIM.</p>
+      <p>File systems differ in how much they forget. <a href="#tab-forget">Table 1</a> summarizes what deletion leaves behind, which decides how a file can come back.</p>
+      <figure class="tab" id="tab-forget">
+        <table>
+          <caption>What a deletion leaves in each file system.</caption>
+          <thead><tr><th scope="col">File system</th><th scope="col">Name</th><th scope="col">Where the content is</th><th scope="col">What is lost</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">NTFS</th><td>Kept</td><td>Kept, with every fragment</td><td>Nothing, until the record is reused</td></tr>
+            <tr><th scope="row">FAT</th><td>Kept, less one character of the short name</td><td>First cluster and size</td><td>The chain of clusters; on Windows, half of a FAT32 start cluster</td></tr>
+            <tr><th scope="row">exFAT</th><td>Kept</td><td>First cluster and size; often the whole chain</td><td>The allocation bits</td></tr>
+            <tr><th scope="row">ext2</th><td>In folder slack</td><td>Kept in the inode</td><td>The link from name to inode, in part</td></tr>
+            <tr><th scope="row">ext3, ext4</th><td>In folder slack</td><td>Erased from the inode</td><td>The block map, except for old copies in the journal</td></tr>
+            <tr><th scope="row">APFS</th><td colspan="2">In older versions of the tree, which copy-on-write leaves behind</td><td>Whatever node was reused since</td></tr>
+            <tr><th scope="row">HFS+</th><td colspan="2">In the catalog’s free space and in the journal</td><td>Whatever the B-tree wrote over</td></tr>
+          </tbody>
+        </table>
+      </figure>
+      <p>Two events end recovery. The first is <b>overwriting</b>. Folk advice about reading traces beneath new data doesn’t apply to any drive in use today, and no software interface offers it. The second is <b>TRIM</b>. An SSD can’t rewrite a page in place, so the system tells it which blocks are free, and the controller erases them in its own time. A drive may promise that reads after TRIM are deterministic, or that they are zeros, and most do <a href="#ref-elcomsoft">[3]</a>. From then on the drive answers with zeros even if the flash still holds the data. A 2021 study of 220 laptops reviews the evidence: once the command has reached the drive, erasing usually takes minutes, and at most 0.6% of the data could be recovered afterwards <a href="#ref-ntfsfrag">[4]</a>. No tool that reads through the drive’s interface can do better.</p>
+      <p>We therefore call a lost file <b>intact</b> if every byte of its content is still returned by the device. The share of intact files that a tool returns is a property of the tool. The share of lost files that are intact is a property of what happened to the disk. A claim of “100% recovery” confuses the two.</p>
+      <h3 id="fragments">Fragmentation</h3>
+      <p>If a record survives, fragments don’t matter. If none does, they are the main difficulty. In that study, 2.2% of all files on 729 NTFS volumes were fragmented, but the rate depends on the type: 2.7% of JPEG files, 6.4% of MP4, 7.9% of PDF and 26.2% of SQLite databases. Of the fragmented files, 46.4% had fragments out of order <a href="#ref-ntfsfrag">[4]</a>. For photos of several megabytes the rate is about 8% <a href="#ref-jpegfrag">[5]</a>. A carver that only handles contiguous files thus fails on a small share of files, but on a larger share of the ones that people miss.</p>
       <h3 id="rattle">Rattle</h3>
-      <p class="todo">To be supplied: the language, its proofs and its state as a research preview <a href="#ref-rattle">[1]</a>.</p>
+      <p>Rattle is a Rust-like language with dependent types, released by Anthropic in December 2026 as a research preview <a href="#ref-rattle">[1]</a>. A function can carry <code>requires</code> and <code>ensures</code> clauses. The compiler turns each function into proof obligations over its intermediate representation, and a proof assistant, AnTT, checks the proofs. A verified backend carries the result down to the executable’s bytes. Its <b>Rust dialect</b> accepts a large part of ordinary Rust: there, an overflow or a bad index ends the program instead of asking for a proof, and what remains to be shown is memory safety. For most safe code the compiler generates those proofs itself.</p>
     </section>
 
     <section class="num"><h2 id="design">Design</h2>
       <h3 id="stages">Five stages</h3>
-      <p class="todo">To be supplied. <a href="#tab-stages">Table 1</a> lists the stages.</p>
+      <p>A scan has the stages in <a href="#tab-stages">Table 2</a>. A quick scan ends after the second and takes seconds. A deep scan reads the source once more, from end to end, and everything after that works from what this single pass noted.</p>
       <figure class="tab" id="tab-stages">
         <table>
           <caption>The stages of a scan. A quick scan ends after the second.</caption>
           <thead><tr><th scope="col">Stage</th><th scope="col">Reads</th><th scope="col">Gives</th></tr></thead>
           <tbody>
-            <tr><th scope="row">Volumes</th><td>Partition tables</td><td>The file system in each partition</td></tr>
+            <tr><th scope="row">Volumes</th><td>Partition tables, and their backups</td><td>The file system in each partition</td></tr>
             <tr><th scope="row">Records</th><td>Each file system’s own records</td><td>Live and deleted files</td></tr>
             <tr><th scope="row">Sweep</th><td>Every sector, once</td><td>Starts of known files, stray structures</td></tr>
-            <tr><th scope="row">Lost records</th><td>What the sweep found</td><td>Files from old volumes, journals and orphaned records</td></tr>
-            <tr><th scope="row">Rebuild</th><td>Files with no record</td><td>Their contents, checked against their format</td></tr>
+            <tr><th scope="row">Lost records</th><td>What the sweep noted</td><td>Files from old volumes, journals and orphaned records</td></tr>
+            <tr><th scope="row">Rebuild</th><td>Content with no record</td><td>Files, checked against their format</td></tr>
           </tbody>
         </table>
       </figure>
+      <p>The sweep is the only part whose cost grows with the disk, so its inner loop does very little. Threads take 4 MiB chunks in order, which keeps a hard disk’s head moving one way. Blocks of zeros are skipped with one test. For every other 512-byte sector, a set of detectors looks at the first bytes. Each detector rejects on a byte or two, and accepts only if several further fields agree, so that random data gives almost no false starts.</p>
+      <p>Live files matter as much as deleted ones. Their blocks can’t belong to a deleted file, so they protect against wrong answers three times: a deleted record whose blocks were reused is graded down, a guessed cluster chain steps around them, and a search for a missing fragment skips them.</p>
       <h3 id="formats">File systems</h3>
-      <p class="todo">To be supplied.</p>
+      <p><b>NTFS.</b> The master file table is read through its own run list, in large batches, with update sequence fixups applied to each record. Attribute lists, sparse and compressed runs, named streams and hard links are followed. Paths are rebuilt through parent references whose sequence numbers must match, which stops a deleted file from landing in a folder that reused its parent’s record. After a quick format the new table covers only the first records of the old one. Stray records elsewhere on the disk are grouped by the volume that they must have come from. If no boot sector is left, the volume’s start and cluster size are inferred: the table’s first record describes the table’s own position, so its disk offset and its run list give the start by subtraction.</p>
+      <p><b>FAT and exFAT.</b> A deleted FAT entry keeps its first cluster and its size, and loses its chain. We walk forward from the first cluster and take the clusters that are free, stepping over those in use. That reproduces the allocator’s own behaviour for a file that was written around live ones. Where Windows cleared the upper half of a FAT32 start cluster, candidates are tried and checked against the content. exFAT keeps a flag that says whether the file was contiguous, and often the old chain, so its answers are usually exact. After a format, folders are found by their <code>.</code> and <code>..</code> entries, and two of them are enough to infer the cluster size and where the data area starts.</p>
+      <p><b>ext2, ext3 and ext4.</b> Deleting a file in ext4 clears its extents, and an independent evaluation this month found that a widely used metadata tool recovers no deleted file there <a href="#ref-gernot">[6]</a>. The journal helps. A transaction logs whole blocks of the inode table, so older copies of an inode, from before the deletion, stay in the log until it wraps. We read every block that the journal still holds, including those of old transactions, take the newest copy of each inode that still maps blocks, and join it with names from the slack of folder blocks.</p>
+      <p><b>APFS.</b> APFS never changes a node in place. We walk each older checkpoint that is still valid and report what the newest one lacks. The sweep also notes every block that has the shape and the Fletcher-64 checksum of a file system tree’s leaf, and files are rebuilt from those with the newest transaction first. <b>HFS+</b> leaves old records in the unused part of its catalog nodes, and copies of whole nodes in its journal. Files that either system compressed (zlib, LZVN and LZFSE) are decoded.</p>
       <h3 id="carving">Files without records</h3>
-      <p class="todo">To be supplied.</p>
+      <p>A carver knows only content. The simplest one looks for a header and a footer, and returns whatever lies between. Ours walks each format’s structure to its end, and a file is graded <i>good</i> only if the walk reached the end and what can be checked fits.</p>
+      <p>What can be checked differs by format, and that decides what can be done about fragments. A PNG chunk carries a CRC-32, so a wrong block is certain to show: when a chunk fails, we search for the gap that makes its checksum fit, and the result is a proof and not a guess. ZIP entries have the same property. A JPEG has no checksum. But its entropy-coded data is a dense code in which a wrong block soon gives an impossible symbol or a coefficient past the end of its block, and detecting the point where a JPEG breaks is close to solved <a href="#ref-jpegfrag">[5]</a>. We decode to find that point, search forward for the block where decoding goes on, and then check that the picture is continuous across the seam. This is Garfinkel’s gap carving <a href="#ref-garfinkel">[7]</a> with a stronger validator. For video, the sample tables say how long each frame is, and each frame’s own length prefixes confirm it.</p>
+      <h3 id="joining">Joining the evidence</h3>
+      <p>The two kinds of evidence complete each other. A deleted FAT record has a name, dates and a size, but only a guess at the content. Carving proves the content, and has no name. If a proved file starts where a record says that its file started, and has the size that the record gives, the record takes the proved runs. The user gets one file, with its name, its folder and a grade that was earned.</p>
+      <h3 id="grading">Grades</h3>
+      <p>Each file is graded before the user copies it. <i>Good</i> means that no live file uses its blocks and that its first bytes fit its type, or that its structure was walked to the end. <i>Partial</i> means that some of its blocks were reused or had to be guessed. <i>Poor</i> means that its record is there and its content isn’t. A tool that lists a thousand files without saying that half of them are full of someone else’s data has not helped.</p>
     </section>
 
     <section class="num"><h2 id="compilers">One source, two compilers</h2>
-      <p class="todo">To be supplied. <a href="#fig-builds">Figure 1</a> shows both paths.</p>
-      <figure class="fig wide" id="fig-builds" tabindex="0">
+      <p>Rattle targets x86-64 Linux only. Most people who lose a file use Windows or macOS. We keep one set of source files, <code>src/*.rt</code>, inside the part of the Rust dialect that rustc also accepts, and compile them twice (<a href="#fig-builds">Figure 1</a>). The files are the same, byte for byte. One module, the kernel, has contracts that rustc can’t read, and a build script erases those lines.</p>
+            <figure class="fig wide" id="fig-builds" tabindex="0">
         <svg viewBox="0 0 820 250" role="img" aria-label="The files in src go to two compilers. Rattle proves them memory safe and builds the Linux x86-64 executable. rustc builds the macOS, Windows and Linux arm64 executables without a proof.">
           <g fill="none" stroke="currentColor" stroke-width="1.5"><path d="M190 125h50M240 125V62h40M240 125v63h40M470 188h60"/></g>
           <path d="M470 62h60" fill="none" stroke="var(--accent)" stroke-width="3"/>
@@ -119,53 +140,156 @@
         </svg>
         <figcaption>The same files go to both compilers. The proof is about the Linux x86-64 executable and no other.</figcaption>
       </figure>
+      <p>What differs between systems, listing disks and opening them, is in one module per system. On Linux that module is Rattle too, so the proof covers it. On macOS and Windows it is about 250 lines of Rust with a few system calls.</p>
+      <p>The arrangement has a useful side effect. A function that Rattle can’t prove safe is a function that we rewrite, and the rewritten one is what every system runs. The theorem stays on Linux. The habits don’t.</p>
+      <h3 id="cost">What it costs</h3>
+      <p>We measured both compilers on the same files in the same x86-64 container on an Apple M6 laptop, where it runs under emulation, so only the ratios mean much. At 18,146 lines, a clean unoptimized build took 1.6 s with Rattle and 6.4 s with rustc 1.100. An optimized build without proofs took 4.8 s, against 27.5 s for rustc with link-time optimization, as we release it. Proving the program and building it took 63 s. The version that we evaluate has 39,807 lines, tests included, and takes 67 seconds. No proof was written by hand: the compiler generated those of memory safety, and a stock tactic found those of the contracts below.</p>
     </section>
 
     <section class="num"><h2 id="proved">What is proved</h2>
+      <h3 id="safety">Memory safety of the whole program</h3>
+      <div class="claim"><b>Theorem.</b> For every content of the disk and every way that the system answers its calls, the Linux x86-64 executable has no undefined behaviour: it makes no access outside a live object, uses nothing after it is freed, and has no data race.</div>
+      <p>This covers the parsers, the carvers, the thread pool, the local web server and the code that writes recovered files. It is checked for every build that we release, and the release is the file that the check produced.</p>
       <h3 id="contracts">Contracts</h3>
-      <p class="todo">To be supplied. The listing below is from <code>src/kernel.rt</code>.<sup><a id="back-1" href="#note-1">1</a></sup></p>
-<pre tabindex="0" role="region" aria-label="The function fit, with its contract"><code><i>/// How many bytes a read of `want` bytes at `off` may take
+      <p>Two functions say more. Each turns numbers from the disk into a read.<sup><a id="back-1" href="#note-1">1</a></sup></p>
+<pre tabindex="0" role="region" aria-label="The functions fit and within, with their contracts"><code><i>/// How many bytes a read of `want` bytes at `off` may take
 /// from a volume of `total` bytes.</i>
 #[total]
 pub fn fit(off: u64, want: u64, total: u64) -&gt; u64
-    <b>ensures { (result ≤ want) × (result ≤ total) }</b></code></pre>
-      <div class="claim"><b>Contract.</b> For every offset, wanted length and volume size, the length that <code>fit</code> gives is no more than either:
-        <math display="block"><mrow><mtext>fit</mtext><mo stretchy="false">(</mo><mi>o</mi><mo>,</mo><mi>w</mi><mo>,</mo><mi>t</mi><mo stretchy="false">)</mo><mo>≤</mo><mi>min</mi><mo stretchy="false">(</mo><mi>w</mi><mo>,</mo><mi>t</mi><mo stretchy="false">)</mo></mrow></math>
-      </div>
+    <b>ensures { (result ≤ want) × ((result ≡ 0) ⊎ (off + result ≤ total)) }</b>
+
+<i>/// The offset on the source of byte `off` of a volume at `base`.</i>
+#[total]
+pub fn within(base: u64, off: u64, len: u64, volume: u64) -&gt; Option&lt;u64&gt;
+    <b>ensures { specs.Inside base off len volume result }</b></code></pre>
+      <p>In these clauses × is “and” and ⊎ is “or”. The specification of <code>within</code> is complete: it says when an offset is given, which one, and that it is refused only for a reason.</p>
+<pre tabindex="0" role="region" aria-label="The specification Inside"><code>Inside base off len volume (some at) = (at ≡ base + off) × (off + len ≤ volume)
+Inside base off len volume none = (volume &lt; off + len) ⊎ (2 ^ 64 ≤ base + off)</code></pre>
+      <p>The reader of a file’s content goes through <code>within</code> for each of its runs. So a recovered file can’t hold a byte from outside the blocks that its record or its carver gave it.</p>
       <h3 id="trusted">What is trusted</h3>
-      <p class="todo">To be supplied, with Rattle’s own threat model <a href="#ref-threat">[2]</a>.</p>
+      <p>The theorem rests on Rattle’s front end, which turns source into the representation that the proofs are about, on the proof checker, and on a formal model of the processor and of Linux. All are listed in its threat model <a href="#ref-threat">[2]</a>, with known holes. Its authors advise against production use, and so our claim is this and no more: the strongest check available today passes. We use an unofficial build of the compiler, since upstream ships source only. Its digest equals that of a second build by someone else, which is what a reproducible bootstrap should give.</p>
       <h3 id="not-covered">What is not covered</h3>
-      <p class="todo">To be supplied: the executables that rustc builds, panics, and how much a scan finds.</p>
+      <ul>
+        <li><b>The executables that rustc builds.</b> They have Rust’s own guarantees, and no <code>unsafe</code> code outside the system modules.</li>
+        <li><b>Panics.</b> A proved program may still stop. We treat a panic on a damaged disk as a bug, and look for them with random damage.</li>
+        <li><b>Finding files.</b> No theorem says that recovery is complete, or that a format was understood. That is an empirical question, and the next section treats it as one.</li>
+      </ul>
     </section>
 
     <section class="num"><h2 id="evaluation">Evaluation</h2>
       <h3 id="images">Disk images</h3>
-      <p class="todo">To be supplied: how the images were made and what each one holds.</p>
+      <p>We made 63 disk images from a corpus of 253 synthetic files: photos, video, sound, documents, archives, databases and text, 406 MB in all, with Unicode names, deep folders and sizes from a few bytes to 100 MB. Linux and macOS wrote them through their own drivers. Twelve kinds of volume went through five events. In <i>deleted</i>, a third of the files and six whole folders were removed. In <i>fragmented</i>, the same happened on a nearly full disk, where files had been written into small holes. In <i>overwritten</i>, new files were then written until many of the deleted ones had lost bytes. In <i>formatted</i>, the volume was formatted again in the quick way. In <i>wiped</i>, the partition table was cleared. Three more images have no file system at all.</p>
+      <p>A manifest records where each file’s bytes are, and a search of the raw image establishes which lost files are intact. <b>Our matching rule is exact</b>: a file counts only if the SHA-256 of the output is that of the original. A photo that lacks its last row counts as nothing. As Gernot asks <a href="#ref-gernot">[6]</a>, we also report precision, the share of written files that are exactly a file from the disk, and the volume written.</p>
       <h3 id="results">Results</h3>
-      <p class="todo">To be supplied, as a table of measured results in the format of Table 1. Right-align figures with <code>class="r"</code>.</p>
+      <p>A deep scan returned 9,618 of 10,095 intact files, <b>95.3%</b>. Precision was 83%, with 20.5 GB written over all images. Much of the rest is real data that isn’t in the corpus, such as the text that fills the gaps on the raw images; the harness counts it against us. <a href="#tab-matrix">Table 3</a> has the volumes.</p>
+      <figure class="tab wide" id="tab-matrix">
+        <table>
+          <caption>Intact lost files that a deep scan returned byte for byte, of those there were.</caption>
+          <thead><tr><th scope="col">Volume</th><th scope="col" class="r">Deleted</th><th scope="col" class="r">Fragmented</th><th scope="col" class="r">Overwritten</th><th scope="col" class="r">Formatted</th><th scope="col" class="r">Wiped</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">NTFS, written by ntfs-3g</th><td class="r">111/111</td><td class="r">111/111</td><td class="r">60/65</td><td class="r">250/250</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">NTFS, written by Linux</th><td class="r">111/111</td><td class="r">111/111</td><td class="r">71/71</td><td class="r">250/250</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">FAT16, Linux</th><td class="r">111/111</td><td class="r">102/111</td><td class="r">52/52</td><td class="r">250/250</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">FAT32, Linux</th><td class="r">111/111</td><td class="r">101/111</td><td class="r">52/52</td><td class="r">250/250</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">FAT32, macOS</th><td class="r">111/111</td><td class="r">101/111</td><td class="r">52/52</td><td class="r">248/249</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">exFAT, Linux</th><td class="r">111/111</td><td class="r">111/111</td><td class="r">53/53</td><td class="r">250/250</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">exFAT, macOS</th><td class="r">111/111</td><td class="r">93/111</td><td class="r">53/53</td><td class="r">248/249</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">APFS</th><td class="r">110/110</td><td class="r">109/109</td><td class="r">64/64</td><td class="r">248/248</td><td class="r">249/249</td></tr>
+            <tr><th scope="row">HFS+</th><td class="r">111/111</td><td class="r">111/111</td><td class="r">73/73</td><td class="r">234/249</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">ext4</th><td class="r">111/111</td><td class="r">94/111</td><td class="r">69/69</td><td class="r">233/250</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">ext3</th><td class="r">111/111</td><td class="r">105/111</td><td class="r">63/63</td><td class="r">196/250</td><td class="r">250/250</td></tr>
+            <tr><th scope="row">ext2</th><td class="r">78/111</td><td class="r">81/111</td><td class="r">35/65</td><td class="r">196/250</td><td class="r">217/250</td></tr>
+            <tr><th scope="row">All</th><td class="r">97.5%</td><td class="r">92.5%</td><td class="r">95.2%</td><td class="r">95.3%</td><td class="r">98.9%</td></tr>
+          </tbody>
+        </table>
+      </figure>
+      <p>Where records survive, the answer is nearly complete, and the names and folders come with it. A quick scan, which reads only records, already returned 91.4% of the intact files on the <i>deleted</i> images, most in well under a second. After a format it returned 16.7%, and the deep scan 95.3%: the difference is what the sweep is for.</p>
+      <p>The gaps have reasons. On ext2 the current Linux driver clears a deleted file’s block map, and there is no journal to hold a copy, so only content is left. On fragmented FAT volumes the chain is gone and some files have content that nothing can check. Formatting HFS+ over HFS+ puts the new catalog where the old one was.</p>
+      <p><a href="#tab-raw">Table 4</a> takes the file system away. Here only content remains. In one piece, 97 of 97 photos came back. Pieces are harder, and formats that carry their own checksums do best.</p>
+      <figure class="tab" id="tab-raw">
+        <table>
+          <caption>Files returned byte for byte from images with no file system. The pieces lie in order, with other data between them.</caption>
+          <thead><tr><th scope="col">Kind</th><th scope="col" class="r">One piece</th><th scope="col" class="r">Two</th><th scope="col" class="r">Three</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Photo</th><td class="r">97/97</td><td class="r">76/97</td><td class="r">81/97</td></tr>
+            <tr><th scope="row">Video</th><td class="r">9/9</td><td class="r">9/9</td><td class="r">5/9</td></tr>
+            <tr><th scope="row">Sound</th><td class="r">22/22</td><td class="r">18/22</td><td class="r">17/22</td></tr>
+            <tr><th scope="row">Document</th><td class="r">37/38</td><td class="r">29/38</td><td class="r">24/38</td></tr>
+            <tr><th scope="row">Archive</th><td class="r">7/8</td><td class="r">5/8</td><td class="r">4/8</td></tr>
+            <tr><th scope="row">Database</th><td class="r">3/3</td><td class="r">2/3</td><td class="r">2/3</td></tr>
+            <tr><th scope="row">Text</th><td class="r">55/59</td><td class="r">29/59</td><td class="r">43/59</td></tr>
+            <tr><th scope="row">All</th><td class="r">97.5%</td><td class="r">71.2%</td><td class="r">74.6%</td></tr>
+          </tbody>
+        </table>
+      </figure>
+      <p>Photos deserve a closer look, since people miss them most. In a separate test, 72 JPEG files made from photographs were cut at fresh random places, with other files’ data in the gaps. All 216 cases in two pieces came back exact, and 204 of 216 in three. PNG files came back in 192 of 192 cases in either.</p>
+      <h3 id="tools">Other tools</h3>
+      <p>We ran free tools on the same images with the versions that Ubuntu 26.04 packages, with settings chosen in their favour and documented with the harness (<a href="#tab-tools">Table 5</a>). A tool that can’t read an image’s file system wasn’t run on it, so each is paired with our result on exactly its images. We don’t compare times, because the tools ran in a Linux container and Recuva on macOS. The comparison has limits. We built the images and the harness ourselves, and an exact rule is hard on tools that append data after a file’s end, whose output often opens all the same.</p>
+      <figure class="tab wide" id="tab-tools">
+        <table>
+          <caption>The same images and the same rule. Precision is the mean over the images. Each tool is followed by our deep scan of the images that it ran on.</caption>
+          <thead><tr><th scope="col">Tool</th><th scope="col" class="r">Images</th><th scope="col" class="r">Exact</th><th scope="col" class="r">Recall</th><th scope="col" class="r">Precision</th><th scope="col" class="r">GB written</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">PhotoRec 7.2</th><td class="r">63</td><td class="r">6554/10095</td><td class="r">64.9%</td><td class="r">79%</td><td class="r">16.6</td></tr>
+            <tr><th scope="row">Recuva, same images</th><td class="r">63</td><td class="r">9618/10095</td><td class="r">95.3%</td><td class="r">88%</td><td class="r">20.5</td></tr>
+            <tr><th scope="row">TestDisk, undelete 7.2</th><td class="r">50</td><td class="r">3975/7813</td><td class="r">50.9%</td><td class="r">93%</td><td class="r">17.1</td></tr>
+            <tr><th scope="row">Recuva, same images</th><td class="r">50</td><td class="r">7485/7813</td><td class="r">95.8%</td><td class="r">88%</td><td class="r">16.2</td></tr>
+            <tr><th scope="row">The Sleuth Kit, tsk_recover 4.12.1+dfsg</th><td class="r">44</td><td class="r">3038/5857</td><td class="r">51.9%</td><td class="r">78%</td><td class="r">8.0</td></tr>
+            <tr><th scope="row">Recuva, same images</th><td class="r">44</td><td class="r">5547/5857</td><td class="r">94.7%</td><td class="r">86%</td><td class="r">13.2</td></tr>
+            <tr><th scope="row">ntfsundelete 1:2022.10.3</th><td class="r">8</td><td class="r">549/1080</td><td class="r">50.8%</td><td class="r">78%</td><td class="r">1.8</td></tr>
+            <tr><th scope="row">Recuva, same images</th><td class="r">8</td><td class="r">1075/1080</td><td class="r">99.5%</td><td class="r">92%</td><td class="r">2.2</td></tr>
+            <tr><th scope="row">extundelete </th><td class="r">12</td><td class="r">275/1613</td><td class="r">17.0%</td><td class="r">90%</td><td class="r">0.6</td></tr>
+            <tr><th scope="row">Recuva, same images</th><td class="r">12</td><td class="r">1372/1613</td><td class="r">85.1%</td><td class="r">72%</td><td class="r">3.5</td></tr>
+            <tr><th scope="row">ext4magic </th><td class="r">12</td><td class="r">483/1613</td><td class="r">29.9%</td><td class="r">98%</td><td class="r">2.7</td></tr>
+            <tr><th scope="row">Recuva, same images</th><td class="r">12</td><td class="r">1372/1613</td><td class="r">85.1%</td><td class="r">72%</td><td class="r">3.5</td></tr>
+            <tr><th scope="row">Foremost 1.5.7</th><td class="r">8</td><td class="r">472/1401</td><td class="r">33.7%</td><td class="r">46%</td><td class="r">1.0</td></tr>
+            <tr><th scope="row">Recuva, same images</th><td class="r">8</td><td class="r">1267/1401</td><td class="r">90.4%</td><td class="r">86%</td><td class="r">2.5</td></tr>
+            <tr><th scope="row">Scalpel 1.60+git20240110.6960eb2</th><td class="r">8</td><td class="r">41/1401</td><td class="r">2.9%</td><td class="r">1%</td><td class="r">16.7</td></tr>
+            <tr><th scope="row">Recuva, same images</th><td class="r">8</td><td class="r">1267/1401</td><td class="r">90.4%</td><td class="r">86%</td><td class="r">2.5</td></tr>
+          </tbody>
+        </table>
+      </figure>
+      <h3 id="speed">Speed</h3>
+      <p>We scanned 8 GB files from the page cache on an Apple M6 with twelve cores, to see what the engine costs apart from the drive. On content from our corpus a deep scan ran at 1.8 GB/s with one thread and 14.1 GB/s with twelve, and that includes rebuilding about 6,000 files. On random data it ran at 7 GB/s with one thread. It reported no file in 8 GB of it. On a real disk the drive is the limit, so a deep scan takes as long as reading the disk once: about two hours for 1 TB at 150 MB/s, and minutes for a memory card. A quick scan of a volume with 40,000 deleted files among 120,000 took 0.9 s.</p>
+      <h3 id="validity">Threats to validity</h3>
+      <p>All images are synthetic, and none was written by Windows or by a camera. No physical disk was tested, and no SSD with TRIM, where the expected result is nothing. Camera RAW formats were tested only with files that we built. The images were part of the engine’s development, so some of its choices fit them. The harness, the corpus and the scores are public, and a disk image that contradicts them is the most useful report that we could get.</p>
     </section>
 
     <section class="num"><h2 id="limits">Limits</h2>
-      <p class="todo">To be supplied: overwritten blocks, TRIM, and what the engine does not read yet.</p>
+      <p><b>What is overwritten is gone</b>, and so is what an SSD dropped after TRIM. For most deletions on the internal disk of a current computer that means nothing comes back, by any means that reads through the drive. Recuva marks such disks before a scan.</p>
+      <p><b>Encrypted volumes</b> can be read only while they are unlocked. The internal disk of a Mac with Apple silicon is always encrypted, with a key that never leaves the chip.</p>
+      <p><b>Names go before content.</b> On ext4, kernels in use today clear a deleted file’s folder entry, so a file that was deleted long after it was written may come back without its name. Carved files never have one.</p>
+      <p><b>Fragments without checksums</b> remain a matter of evidence. A JPEG’s seam can be judged by continuity, but some formats offer nothing to judge by, and there the grade is <i>partial</i>. Pieces out of order are common on real disks, and we search for them less thoroughly than for pieces in order.</p>
+      <p><b>Not read yet:</b> Btrfs, XFS, ReFS and ZFS, RAID sets, and files that Windows compressed with CompactOS. A failing drive should be copied first, and one that clicks belongs in a laboratory.</p>
     </section>
 
     <section class="num"><h2 id="related">Related work</h2>
-      <p class="todo">To be supplied.</p>
+      <p>Garfinkel studied fragmentation on second-hand drives, and introduced validation of candidate files as the basis for carving in two pieces <a href="#ref-garfinkel">[7]</a>. Pal and Memon survey how carving developed from there <a href="#ref-evolution">[8]</a>. Van der Meer and others measured fragmentation on laptops in use <a href="#ref-ntfsfrag">[4]</a> and gave a deterministic test for where a JPEG breaks, which finds over 99.4% of the points within 4 kB <a href="#ref-jpegfrag">[5]</a>. Scalpel3 reassembles fragmented files with many threads and a validator for each type, and reports exact results for in-order gaps in PNG, GIF and JPEG on its authors’ corpus; out-of-order JPEG remains hard, with 28 to 30% of the fragmented files exact <a href="#ref-scalpel3">[9]</a>.</p>
+      <p>For APFS, Dewald and Plum documented the checkpoint structures for forensic use <a href="#ref-apfs">[10]</a>, before Apple published its reference <a href="#ref-applefs">[11]</a>. PhotoRec and TestDisk are the free tools that most people use, and PhotoRec led an independent comparison under the exact rule with a recall of 0.757 <a href="#ref-gernot">[6]</a>. That paper also shows that the rule for counting a file as recovered can reverse a ranking, and asks authors to state the rule and to report precision and the volume written. We do.</p>
+      <p>Verified parsers exist for network and file formats. We know of no other recovery tool, free or sold, that has a proof about its executable.</p>
     </section>
 
     <section class="num"><h2 id="conclusion">Conclusion</h2>
-      <p class="todo">To be supplied.</p>
+      <p>A recovery tool should return everything that is still there, say plainly what isn’t, and be safe to point at a disk that someone else prepared. The first is a matter of reading every kind of evidence that a disk holds and joining it. The second is a matter of honesty. The third can now be proved, for a complete program of realistic size, in about the time that it takes to read this section.</p>
     </section>
 
     <section class="notes"><h2 id="notes">Notes</h2>
-      <ol><li id="note-1">The source is at <a href="https://github.com/velofy/recuva">github.com/velofy/recuva</a>. <a href="#back-1" aria-label="Back to the text">Back</a></li></ol>
+      <ol><li id="note-1">The source is at <a href="https://github.com/velofy/recuva">github.com/velofy/recuva</a>, with the harness and the instructions to repeat every measurement. <a href="#back-1" aria-label="Back to the text">Back</a></li></ol>
     </section>
 
     <section class="refs"><h2 id="references">References</h2>
       <ol>
-        <li id="ref-rattle">Rattle. Source repository, Anthropic. <a href="https://github.com/anthropics/rattle">github.com/anthropics/rattle</a></li>
+        <li id="ref-rattle">Rattle. Source repository, Anthropic, 2026. <a href="https://github.com/anthropics/rattle">github.com/anthropics/rattle</a></li>
         <li id="ref-threat">Rattle’s threat model. <a href="https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md">rattle/docs/THREAT_MODEL.md</a></li>
-        <li class="todo">Further references to be supplied.</li>
+        <li id="ref-elcomsoft">O. Afonin. What TRIM, DRAT, and DZAT really mean for SSD forensics. ElcomSoft blog, 2 June 2025. <a href="https://blog.elcomsoft.com/2025/06/what-trim-drat-and-dzat-really-mean-for-ssd-forensics/">blog.elcomsoft.com</a></li>
+        <li id="ref-ntfsfrag">V. van der Meer, H. Jonker, J. van den Bos. A contemporary investigation of NTFS file fragmentation. <i>Forensic Science International: Digital Investigation</i> 38, 301125, 2021. <a href="https://doi.org/10.1016/j.fsidi.2021.301125">doi:10.1016/j.fsidi.2021.301125</a>. The figures on TRIM are its summary of work by Nisbet and others.</li>
+        <li id="ref-jpegfrag">V. van der Meer, J. van den Bos, H. Jonker, L. Dassen. Problem solved: a reliable, deterministic method for JPEG fragmentation point detection. <i>Forensic Science International: Digital Investigation</i> 48, 301687, 2024. <a href="https://doi.org/10.1016/j.fsidi.2023.301687">doi:10.1016/j.fsidi.2023.301687</a></li>
+        <li id="ref-gernot">T. Gernot. The matching rule makes the ranking: an evaluation of file carving and deleted-file recovery tools with a preregistered analysis. arXiv:2612.13225, 2026. <a href="https://arxiv.org/abs/2612.13225">arxiv.org/abs/2612.13225</a></li>
+        <li id="ref-garfinkel">S. L. Garfinkel. Carving contiguous and fragmented files with fast object validation. <i>Digital Investigation</i> 4, 2–12, 2007. <a href="https://doi.org/10.1016/j.diin.2007.06.017">doi:10.1016/j.diin.2007.06.017</a></li>
+        <li id="ref-evolution">A. Pal, N. Memon. The evolution of file carving. <i>IEEE Signal Processing Magazine</i> 26, 59–71, 2009. <a href="https://doi.org/10.1109/MSP.2008.931081">doi:10.1109/MSP.2008.931081</a></li>
+        <li id="ref-scalpel3">K. Waguespack and others. Scalpel3: a high-performance data carving architecture for recovery of fragmented files. arXiv:2608.20363, 2026. <a href="https://arxiv.org/abs/2608.20363">arxiv.org/abs/2608.20363</a></li>
+        <li id="ref-apfs">A. Dewald, J. Plum. APFS internals for forensic analysis. ERNW Whitepaper 65, version 1.0. <a href="https://static.ernw.de/whitepaper/ERNW_Whitepaper65_APFS-forensics_signed.pdf">static.ernw.de</a></li>
+        <li id="ref-applefs">Apple. Apple File System Reference. <a href="https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf">developer.apple.com</a></li>
       </ol>
     </section>
   </article>

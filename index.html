@@ -158,8 +158,8 @@
 <section class="ui wrap" id="interface" aria-labelledby="h-ui">
   <h2 id="h-ui">See what it found before you copy it</h2>
   <figure>
-    <img class="on-light" src="assets/ui-light.png" width="1600" height="1000" loading="lazy" alt="The Recuva interface after a scan.">
-    <img class="on-dark" src="assets/ui-dark.png" width="1600" height="1000" loading="lazy" alt="The Recuva interface after a scan, in its dark theme.">
+    <img class="on-light" src="assets/ui-light.webp" width="1600" height="1000" loading="lazy" alt="The Recuva interface after a scan: a grid of recovered photos, filters on the left, and a large preview with its camera data on the right.">
+    <img class="on-dark" src="assets/ui-dark.webp" width="1600" height="1000" loading="lazy" alt="The Recuva interface after a scan, in its dark theme.">
     <figcaption>Start <code>recuva</code> with no arguments and the interface opens. It runs on your own machine, at 127.0.0.1.</figcaption>
   </figure>
 </section>
@@ -190,7 +190,7 @@
 /// from a volume of `total` bytes.</span>
 #[total]
 pub fn fit(off: u64, want: u64, total: u64) -&gt; u64
-    <span class="hot">ensures { (result ≤ want) × (result ≤ total) }</span></code></pre>
+    <span class="hot">ensures { (result ≤ want) × ((result ≡ 0) ⊎ (off + result ≤ total)) }</span></code></pre>
     <div>
       <p>A damaged disk can hold any number in any field. Functions like this one carry a contract, and the build fails if its proof does.</p>
       <p>A proof of memory safety is not a promise about your files. It says that a hostile disk can’t make Recuva read or write outside its own memory. Tests measure how much comes back.</p>

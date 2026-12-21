@@ -19,7 +19,7 @@ Cool greys carry the page. Cobalt means one thing: Recuva is reading this, or ha
 - `tokens.css`: colours, type and measures, shared with the paper. The dark values are in two blocks: edit both.
 - `paper/`: the paper's layout. A comment at the top of `paper/index.html` says how to fill it in.
 - `bench.json`: measured results. See below.
-- `assets/ui-light.png`, `assets/ui-dark.png`: screenshots of the interface, 1600 by 1000. **Both are placeholders.**
+- `assets/ui-light.webp`, `assets/ui-dark.webp`: screenshots of the interface. Taken from a card with generated photos.
 - `assets/disk-still.webp`: the hero for visitors without scripts.
 - `404.html`: brings its own styles, because it is served at any depth.
 - `llms.txt`, `agents.md`, `robots.txt`, `sitemap.xml`: for agents and search engines.
