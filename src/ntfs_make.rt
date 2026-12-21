@@ -1,7 +1,7 @@
 //! Builds NTFS structures for tests.
 
 use crate::disk::Memory;
-use crate::model::Run;
+use crate::model::{Found, Run, Sink};
 use crate::ntfs_mft::Boot;
 use crate::ntfs_record::{reference, DATA, ROOT};
 
@@ -250,5 +250,47 @@ impl Disk {
 
     pub fn source(&self) -> Memory {
         Memory { data: self.data.clone() }
+    }
+}
+
+/// Keeps what a scan reports.
+#[derive(Default)]
+pub struct Bag {
+    pub files: Vec<Found>,
+    pub notes: Vec<String>,
+}
+
+impl Sink for Bag {
+    fn emit(&mut self, file: Found) {
+        self.files.push(file);
+    }
+    fn progress(&mut self, _done: u64, _total: u64) {}
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn note(&mut self, text: String) {
+        self.notes.push(text);
+    }
+}
+
+impl Bag {
+    /// The one file with this path and name.
+    pub fn get(&self, path: &str) -> &Found {
+        let mut all = self.files.iter().filter(|f| format!("{}/{}", f.path, f.name).trim_start_matches('/') == path);
+        let one = all.next().unwrap_or_else(|| panic!("no {} in {:?}", path, self.paths()));
+        assert!(all.next().is_none(), "{} is there twice", path);
+        one
+    }
+    pub fn paths(&self) -> Vec<String> {
+        self.files.iter().map(|f| format!("{}/{}", f.path, f.name).trim_start_matches('/').to_string()).collect()
+    }
+    /// A file's content, as a recovery would write it.
+    pub fn content(&self, src: &Memory, path: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::content::stream(src, self.get(path), &mut |part: &[u8]| {
+            out.extend_from_slice(part);
+            true
+        });
+        out
     }
 }

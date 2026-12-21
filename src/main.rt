@@ -31,6 +31,7 @@ mod ntfs;
 mod ntfs_make;
 mod ntfs_mft;
 mod ntfs_record;
+mod ntfs_tree;
 mod parts;
 mod platform;
 mod ranges;

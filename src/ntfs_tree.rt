@@ -1,0 +1,269 @@
+//! Turns NTFS records into files with their paths and their content's places.
+
+use crate::model::{Codec, Found, FsKind, Health, Origin, Sink};
+use crate::ntfs_mft::{place_runs, Boot};
+use crate::ntfs_record::{number_of, reference, Name, Record, Stream, COMPRESSED, DATA, ROOT};
+use std::collections::HashMap;
+
+/// The first records are the volume's own files, such as `$MFT` and `$Bitmap`.
+const FIRST_USER: u64 = 24;
+/// The directory of more of the volume's own files: quotas, object identifiers, the journal.
+const EXTEND: u64 = 11;
+/// The most directories in a path, and the most bytes. Windows allows 32,767 characters.
+const MAX_DEPTH: usize = 1024;
+const MAX_PATH: usize = 65536;
+
+/// The sequence number that a record had before it was deleted.
+fn before(seq: u16) -> u16 {
+    if seq <= 1 { 0xFFFF } else { seq - 1 }
+}
+
+/// The reference that other records use for this one. Deleting a file adds one to its
+/// record's sequence number, and what pointed to it keeps the old number.
+pub fn known_as(r: &Record) -> u64 {
+    reference(r.number, if r.live { r.seq } else { before(r.seq) })
+}
+
+struct Dir {
+    parent: u64,
+    name: String,
+}
+
+/// Where a directory was.
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub path: String,
+    /// Whether the way to the root is broken.
+    pub lost: bool,
+    /// Whether it belongs to the file system and not to the user.
+    pub system: bool,
+}
+
+/// The directories of a volume, to find paths by reference.
+#[derive(Default)]
+pub struct Tree {
+    dirs: HashMap<u64, Dir>,
+    known: HashMap<u64, Folder>,
+}
+
+impl Tree {
+    pub fn new() -> Tree {
+        Tree { dirs: HashMap::new(), known: HashMap::new() }
+    }
+
+    /// Adds a directory's record.
+    pub fn add(&mut self, r: &Record) {
+        let name = match r.names.first() {
+            Some(n) if r.dir && r.base == 0 => n,
+            _ => return,
+        };
+        self.add_name(known_as(r), name);
+        if !r.live {
+            // Some drivers don't count a deletion.
+            self.add_name(reference(r.number, r.seq), name);
+        }
+    }
+
+    /// Adds what is known of a directory, unless its record already said it.
+    pub fn add_name(&mut self, reference: u64, name: &Name) {
+        self.dirs.entry(reference).or_insert_with(|| Dir { parent: name.parent, name: name.text.clone() });
+    }
+
+    /// The path of a directory. If it or one above it is gone, the path starts with
+    /// `Lost folder` and that one's number.
+    pub fn folder(&mut self, reference: u64) -> Folder {
+        let mut chain: Vec<u64> = Vec::new();
+        let mut at = reference;
+        let mut out = loop {
+            let number = number_of(at);
+            if number == ROOT {
+                break Folder { path: String::new(), lost: false, system: false };
+            }
+            if number == EXTEND {
+                break Folder { path: "$Extend".to_string(), lost: false, system: true };
+            }
+            if let Some(found) = self.known.get(&at) {
+                break found.clone();
+            }
+            // The chain can be a loop on a damaged volume.
+            let dir = if chain.len() >= MAX_DEPTH || chain.contains(&at) { None } else { self.dirs.get(&at) };
+            match dir {
+                Some(d) => {
+                    chain.push(at);
+                    at = d.parent;
+                }
+                None => break Folder { path: format!("Lost folder {}", number), lost: true, system: false },
+            }
+        };
+        for step in chain.iter().rev() {
+            if let Some(d) = self.dirs.get(step) {
+                if out.path.len() + d.name.len() < MAX_PATH {
+                    if !out.path.is_empty() {
+                        out.path.push('/');
+                    }
+                    out.path.push_str(&d.name);
+                } else {
+                    out = Folder { path: format!("Lost folder {}", number_of(*step)), lost: true, system: false };
+                }
+            }
+            self.known.insert(*step, out.clone());
+        }
+        out
+    }
+}
+
+/// Reports the files of a volume. Records that are in use are live files, unless the whole
+/// volume is an old one: then every file is lost.
+pub fn report(boot: &Boot, records: Vec<Record>, tree: &mut Tree, old: bool, sink: &mut dyn Sink) {
+    for r in records.iter() {
+        tree.add(r);
+    }
+    for r in records {
+        if sink.stopped() {
+            return;
+        }
+        let content = r.streams.iter().any(|s| s.kind == DATA && !(r.dir && s.name.is_empty()));
+        if r.base != 0 || r.number < FIRST_USER || !content {
+            continue;
+        }
+        let origin = match (old, r.live) {
+            (true, _) => Origin::Lost,
+            (false, true) => Origin::Live,
+            (false, false) => Origin::Deleted,
+        };
+        file(boot, r, tree, origin, sink);
+    }
+}
+
+/// Picks the name to report a file by. It can have several, each in its own directory.
+fn choose(r: &Record, tree: &mut Tree) -> (String, Folder) {
+    let mut out: Option<(String, Folder)> = None;
+    for n in r.names.iter() {
+        let folder = tree.folder(n.parent);
+        let good = !folder.lost;
+        if good || out.is_none() {
+            out = Some((n.text.clone(), folder));
+        }
+        if good {
+            break;
+        }
+    }
+    match out {
+        Some(found) => found,
+        None => (format!("File {}", r.number), Folder { path: String::new(), lost: true, system: false }),
+    }
+}
+
+/// Reports a file's main content and its other streams.
+fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, sink: &mut dyn Sink) {
+    let (name, folder) = choose(&r, tree);
+    for s in r.streams.iter() {
+        if s.kind != DATA || folder.system || (r.dir && s.name.is_empty()) {
+            continue;
+        }
+        let title = if s.name.is_empty() { name.clone() } else { format!("{}:{}", name, s.name) };
+        let mut found = Found::new(title, folder.path.clone(), s.size, FsKind::Ntfs, origin);
+        found.created = r.created;
+        found.modified = r.modified;
+        fill(boot, s, &mut found);
+        sink.emit(found);
+    }
+}
+
+/// Fills in where a stream's content is.
+fn fill(boot: &Boot, s: &Stream, out: &mut Found) {
+    if s.resident {
+        out.inline = s.inline.clone();
+        return;
+    }
+    let (runs, sound) = place_runs(boot, &s.runs);
+    let mapped = runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
+    if !sound || !s.sound || out.size > mapped {
+        out.health = Health::Partial;
+        out.size = out.size.min(mapped);
+    }
+    let unit = boot.cluster << s.unit.min(16);
+    if s.flags & COMPRESSED != 0 && s.unit > 0 && unit <= 1 << 22 {
+        out.codec = Codec::NtfsLz { unit: unit as u32 };
+    }
+    out.runs = runs;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Run;
+    use crate::ntfs_make::{self as make, Bag, Disk};
+
+    fn load(v: &Disk, old: bool) -> Bag {
+        let src = v.source();
+        let mut bag = Bag::default();
+        let records = crate::ntfs_mft::Mft::open(&src, &v.boot).unwrap().load(&src, &mut bag);
+        report(&v.boot, records, &mut Tree::new(), old, &mut bag);
+        bag
+    }
+
+    #[test]
+    fn paths() {
+        let mut v = Disk::small();
+        v.system("");
+        let root = reference(ROOT, 5);
+        v.file(30, 2, 3, root, "Photos", &[]);
+        v.file(31, 7, 3, reference(30, 2), "2024", &[]);
+        v.file(32, 1, 1, reference(31, 7), "a.txt", &[make::resident(DATA, "", b"live")]);
+        // Deleted, in a directory that was deleted too: its number went up from 4 to 5.
+        v.file(33, 5, 2, reference(31, 7), "old", &[]);
+        v.file(34, 9, 0, reference(33, 4), "b.txt", &[make::resident(DATA, "", b"deleted")]);
+        // Its directory's record is another file's now.
+        v.file(35, 2, 0, reference(32, 9), "c.txt", &[make::resident(DATA, "", b"orphan")]);
+        let bag = load(&v, false);
+        assert_eq!(bag.paths(), ["Photos/2024/a.txt", "Photos/2024/old/b.txt", "Lost folder 32/c.txt"]);
+        assert_eq!(bag.get("Photos/2024/a.txt").origin, Origin::Live);
+        assert_eq!(bag.get("Photos/2024/old/b.txt").origin, Origin::Deleted);
+        assert_eq!(bag.get("Photos/2024/old/b.txt").inline, b"deleted");
+        assert!(load(&v, true).files.iter().all(|f| f.origin == Origin::Lost));
+    }
+
+    #[test]
+    fn loops_end() {
+        let mut v = Disk::small();
+        v.system("");
+        v.file(30, 1, 3, reference(31, 1), "a", &[]);
+        v.file(31, 1, 3, reference(30, 1), "b", &[]);
+        v.file(32, 1, 3, reference(32, 1), "self", &[]);
+        v.file(33, 1, 1, reference(30, 1), "x", &[make::resident(DATA, "", b"1")]);
+        v.file(34, 1, 1, reference(32, 1), "y", &[make::resident(DATA, "", b"2")]);
+        assert_eq!(load(&v, false).paths(), ["Lost folder 30/b/a/x", "Lost folder 32/self/y"]);
+    }
+
+    #[test]
+    fn deep_paths_are_bounded() {
+        let mut tree = Tree::new();
+        for i in 0..50_000u64 {
+            let name = Name { parent: reference(100 + i + 1, 1), text: "n".repeat(200), space: 1 };
+            tree.add_name(reference(100 + i, 1), &name);
+        }
+        let folder = tree.folder(reference(100, 1));
+        assert!(folder.lost && folder.path.len() < MAX_PATH);
+    }
+
+    #[test]
+    fn content_in_clusters() {
+        let mut v = Disk::small();
+        v.system("");
+        let data = crate::lznt1::tests::noise(5000, 5);
+        v.put(100, &data[..2048]);
+        v.put(90, &data[2048..]);
+        let runs = [Run::new(100, 2), Run::new(90, 3)];
+        v.file(40, 1, 0, reference(ROOT, 5), "x.bin", &[make::stored(DATA, "", 0, 0, 0, &runs, 5000, 5000, 1024)]);
+        // Past the end of the volume.
+        let far = [Run::new(100, 2), Run::new(5000, 3)];
+        v.file(41, 1, 0, reference(ROOT, 5), "y.bin", &[make::stored(DATA, "", 0, 0, 0, &far, 5000, 5000, 1024)]);
+        let bag = load(&v, false);
+        assert!(bag.content(&v.source(), "x.bin") == data);
+        assert_eq!(bag.get("x.bin").health, Health::Unknown);
+        assert_eq!((bag.get("x.bin").created, bag.get("x.bin").modified), (make::MADE + 100, make::MADE + 200));
+        assert_eq!(bag.get("y.bin").health, Health::Partial);
+        assert!(bag.content(&v.source(), "y.bin")[..2048] == data[..2048]);
+    }
+}
