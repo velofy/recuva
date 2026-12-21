@@ -6,6 +6,7 @@ use crate::gzip;
 use crate::ole;
 use crate::packed;
 use crate::ranges::Ranges;
+use crate::rtf;
 use crate::sqlite;
 use crate::tar;
 use crate::zipfile;
@@ -26,6 +27,8 @@ pub enum Kind {
     Rar,
     /// DOC, XLS, PPT and MSG.
     Ole,
+    /// RTF.
+    Rtf,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -41,6 +44,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         b'7' if packed::starts_7z(sector) => Some(Kind::Seven),
         b'R' if packed::starts_rar(sector) => Some(Kind::Rar),
         0xD0 if ole::starts(sector) => Some(Kind::Ole),
+        b'{' if rtf::starts(sector) => Some(Kind::Rtf),
         _ => None,
     }
 }
@@ -54,6 +58,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Seven => packed::carve_7z(src, off, end, used),
         Kind::Rar => packed::carve_rar(src, off, end, used),
         Kind::Ole => ole::carve(src, off, end, used),
+        Kind::Rtf => rtf::carve(src, off, end, used),
     }
 }
 

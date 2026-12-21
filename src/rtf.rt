@@ -1,0 +1,86 @@
+//! RTF documents: text in braces. The one that closes the first ends the file.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{made, title, Path};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::utf8;
+
+pub fn starts(b: &[u8]) -> bool {
+    b.starts_with(b"{\\rtf") && b[5].is_ascii_digit()
+}
+
+const MOST: u64 = 1 << 30;
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let mut at = 0u64;
+    let mut depth = 0u32;
+    let mut whole = false;
+    while at < w.len().min(MOST) && !whole {
+        let b = w.at(at, 4096);
+        let mut i = 0usize;
+        // The last few bytes of a part are read with the next one.
+        while i < 4096 - 24 {
+            match b[i] {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                b'\\' if b[i + 1..].starts_with(b"bin") => {
+                    // So many bytes of anything follow.
+                    let mut n = 0u64;
+                    let mut k = i + 4;
+                    while b[k].is_ascii_digit() && k < i + 14 {
+                        n = n * 10 + (b[k] - b'0') as u64;
+                        k += 1;
+                    }
+                    at += n;
+                    i = k;
+                    break;
+                }
+                b'\\' => i += 1,
+                0 => break,
+                _ => {}
+            }
+            i += 1;
+            if depth == 0 {
+                whole = true;
+                break;
+            }
+        }
+        at += i as u64;
+        if !whole && w.u8(at) == 0 {
+            break;
+        }
+    }
+    // Programs add a line's end, and some a zero.
+    while whole && matches!(w.u8(at), b'\r' | b'\n') {
+        at += 1;
+    }
+    let head = utf8(w.at(0, 16384));
+    let name = head.split_once("{\\title ").and_then(|x| x.1.split_once('}')).map(|x| x.0).filter(|x| !x.contains('\\'));
+    let path = Path { whole, ..Path::default() };
+    if at < 16 { None } else { made(&w, at, path, used, "rtf", title(name.unwrap_or("")), 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::Health;
+
+    #[test]
+    fn braces_that_are_text_do_not_count() {
+        let mut file = b"{\\rtf1{\\info{\\title Our trip}} a \\} and \\{ b {\\pict\\bin5 }}}}}".to_vec();
+        for _ in 0..500 {
+            file.extend_from_slice(b"{\\b word} and more \\\\ ");
+        }
+        file.extend_from_slice(b"}\n");
+        assert!(starts(&file));
+        let mut data = file.clone();
+        data.resize(65536, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((c.size, c.name.as_str(), c.health), (file.len() as u64, "Our trip", Health::Good));
+    }
+}
