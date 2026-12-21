@@ -28,6 +28,7 @@ const PAGE: &str = include_str!("ui/index.html");
 const STYLE: &str = include_str!("ui/app.css");
 const APP: &str = include_str!("ui/app.js");
 const CORE: &str = include_str!("ui/core.js");
+const FILES: &str = include_str!("ui/files.js");
 const SHELL: &str = include_str!("ui/shell.js");
 const LOGO: &str = include_str!("ui/logo.svg");
 
@@ -499,19 +500,23 @@ fn folder(path: &str, files: bool, source: &str) -> Reply {
     Reply::json(out)
 }
 
-/// Where to start looking: the person's own folders, and the disks that are mounted.
-fn places(source: &str) -> Reply {
+/// Where to start looking: the person's own folders, or the `disks` that are mounted. A
+/// system can take a second to list those.
+fn places(disks: bool, source: &str) -> Reply {
     let home = PathBuf::from(platform::home());
-    let mut all: Vec<(String, String, bool)> = vec![("Home".to_string(), home.to_string_lossy().to_string(), false)];
-    for name in ["Desktop", "Documents", "Downloads"] {
-        let at = home.join(name);
-        if at.is_dir() {
-            all.push((name.to_string(), at.to_string_lossy().to_string(), false));
+    let mut all: Vec<(String, String, bool)> = Vec::new();
+    if !disks {
+        all.push(("Home".to_string(), home.to_string_lossy().to_string(), false));
+        for name in ["Desktop", "Documents", "Downloads"] {
+            let at = home.join(name);
+            if at.is_dir() {
+                all.push((name.to_string(), at.to_string_lossy().to_string(), false));
+            }
         }
     }
-    for d in platform::devices() {
+    for d in if disks { platform::devices() } else { Vec::new() } {
         // The system's own volumes on a Mac, and its start-up files elsewhere.
-        let hidden = d.mount.starts_with("/System/") || d.mount.starts_with("/boot") || d.mount.starts_with("/private/");
+        let hidden = ["/System/", "/boot", "/private/", "/Volumes/Recovery"].iter().any(|p| d.mount.starts_with(*p));
         if !d.mount.is_empty() && !hidden && !all.iter().any(|a| a.1 == d.mount) {
             all.push((if d.mount == "/" { "This computer".to_string() } else { d.name.clone() }, d.mount.clone(), true));
         }
@@ -922,6 +927,7 @@ fn script(path: &str) -> Option<&'static str> {
     match path {
         "/app.js" => Some(APP),
         "/core.js" => Some(CORE),
+        "/files.js" => Some(FILES),
         "/shell.js" => Some(SHELL),
         _ => None,
     }
@@ -1008,7 +1014,7 @@ impl App {
                 None => Reply::json("{\"scan\":0}".to_string()),
             },
             "folder" => folder(r.arg("path"), r.arg("files") == "1", &self.source()),
-            "places" => places(&self.source()),
+            "places" => places(r.arg("disks") == "1", &self.source()),
             _ => match self.current() {
                 Some(open) => open.ask(name, r),
                 None => Reply::error(409, "No scan is open."),
