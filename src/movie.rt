@@ -3,32 +3,394 @@
 use crate::bmff::{self, Atom, Codec, Movie, Sample, FTYP, MDAT, MOOV};
 use crate::carve::Carved;
 use crate::disk::Source;
-use crate::join::{made, title, Path};
+use crate::join::{choose, made, next_piece, title, Gaps, Path, Rules, Step, Walk};
 use crate::ranges::Ranges;
-use crate::tape::{Tape, Window};
+use crate::tape::{whole_blocks, Tape, Window};
 use crate::text::show_time;
 
 /// How many samples to check in a file whose boxes are all in place.
 const LOOKS: usize = 512;
 
+/// What a movie's boxes say, once they are all found.
+struct Plan<'a> {
+    movie: Movie,
+    top: Vec<Atom>,
+    /// The file up to its frames.
+    head: Tape<'a>,
+    /// The sum of the gaps between the start of the frames and what follows them, if that was found.
+    total: Option<u64>,
+    /// A gap inside the tables that follow the frames: where it starts, and its size.
+    tail: Option<(u64, u64)>,
+}
+
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     let mut w = Window::new(Tape::new(src, off, end));
     let brand = if w.be32(4) == FTYP { w.at(8, 4).to_vec() } else { Vec::new() };
-    let top = bmff::chain(&mut w, 0);
-    let moov = top.iter().find(|a| a.kind == MOOV).copied()?;
-    let mut movie = bmff::movie(&mut w, &moov)?;
-    let data = media(&top, &movie);
-    if !lands(&movie, &data) {
+    let plan = plan(&mut w, used)?;
+    let data = media(&plan.top, &plan.movie);
+    let data = (data.first()?.0, data.last()?.1);
+    w.set(plan.head.clone());
+    let movie = &plan.movie;
+    let mut path = Path::default();
+    path.whole = mend(&mut w, movie, plan.total, data, used, &mut path);
+    if let Some((at, gap)) = plan.tail {
+        w.set(w.tape.cut(at, gap));
+        path.joins += 1;
+    }
+    let last = plan.top.last()?;
+    let mut size = if last.size == 0 { data.1 } else { last.end() };
+    if path.whole && last.size > 0 {
+        // There may be more boxes after the last piece.
+        size = size.max(bmff::chain(&mut w, 0).last()?.end());
+    }
+    made(&w, size.min(w.len()), path, used, bmff::extension(&brand, movie), name(movie), movie.created)
+}
+
+/// Finds the boxes, though the file may be in pieces.
+fn plan<'a>(w: &mut Window<'a>, used: &Ranges) -> Option<Plan<'a>> {
+    let top = bmff::chain(w, 0);
+    let moov = top.iter().position(|a| a.kind == MOOV);
+    let mdat = top.iter().position(|a| a.kind == MDAT);
+    let head = w.tape.clone();
+    if let (Some(moov), Some(mdat)) = (moov, mdat) {
+        let total = if moov > mdat { Some(0) } else { None };
+        if let Some(movie) = read(w, &top) {
+            return Some(Plan { movie, top, head, total, tail: None });
+        }
+        let (movie, at, gap) = torn_tables(w, &top, used)?;
+        return Some(Plan { movie, top, head, total, tail: Some((at, gap)) });
+    }
+    go_on(w, top, used)
+}
+
+/// Reads the tables, if they fit the data.
+fn read(w: &mut Window, top: &[Atom]) -> Option<Movie> {
+    let moov = top.iter().find(|a| a.kind == MOOV)?;
+    let movie = bmff::movie(w, moov)?;
+    if lands(&movie, &media(top, &movie)) { Some(movie) } else { None }
+}
+
+/// How far on to look for the rest of a movie.
+fn reach(size: u64) -> u64 {
+    size.saturating_mul(4).clamp(64 * 1024 * 1024, 1024 * 1024 * 1024)
+}
+
+/// The box after the last one isn't where it should be. Finds where the boxes go on, so that
+/// the tables fit the data.
+fn go_on<'a>(w: &mut Window<'a>, top: Vec<Atom>, used: &Ranges) -> Option<Plan<'a>> {
+    let broken = *top.last()?;
+    let at = broken.end();
+    for unit in [4096u64, 512] {
+        let last = at - at % unit;
+        if last < broken.at || last == 0 {
+            continue;
+        }
+        let mut gaps = Gaps::new(&w.tape, broken.at, last, unit, reach(at) / (4096 / unit), used);
+        while let Some(gap) = gaps.next(used) {
+            let mut probe = Window::narrow(w.tape.cut(last, gap));
+            if bmff::atom(&mut probe, at).is_none() {
+                continue;
+            }
+            let mut all = top.clone();
+            all.extend(bmff::chain(&mut probe, at));
+            if !all.iter().any(|a| a.kind == MOOV) || !all.iter().any(|a| a.kind == MDAT) {
+                continue;
+            }
+            if broken.kind == MOOV {
+                // The gap is inside the tables, and the frames come after them.
+                if let Some((movie, split)) = best_tables(w, &all, (broken.at, last), gap, unit) {
+                    return Some(Plan { movie, top: all, head: w.tape.cut(split, gap), total: None, tail: None });
+                }
+                continue;
+            }
+            let head = w.tape.clone();
+            let total = if broken.kind == MDAT { Some(gap) } else { None };
+            let head = if total.is_some() { head } else { probe.tape.clone() };
+            if let Some(movie) = read(&mut probe, &all) {
+                return Some(Plan { movie, top: all, head, total, tail: None });
+            }
+            if let Some((movie, at, more)) = torn_tables(&mut probe, &all, used) {
+                return Some(Plan { movie, top: all, head, total, tail: Some((at, more)) });
+            }
+        }
+    }
+    None
+}
+
+/// Reads tables that follow the frames and that a gap cuts in two. Returns where the gap starts,
+/// and its size.
+fn torn_tables(w: &mut Window, top: &[Atom], used: &Ranges) -> Option<(Movie, u64, u64)> {
+    let moov = top.iter().find(|a| a.kind == MOOV)?;
+    let mut to = bmff::Tree::new(moov);
+    let mut from = to.clone();
+    loop {
+        let here = to.clone();
+        match to.step(w) {
+            Step::More => from = here,
+            Step::End => return None,
+            _ => break,
+        }
+    }
+    let rules = Rules { used, reach: reach(moov.size), steps: 3 };
+    let next = next_piece(w, &from, &to, false, &rules)?;
+    let range = (next.places[0], next.places[next.places.len() - 1]);
+    let (movie, at) = best_tables(w, top, range, next.gap, next.unit)?;
+    Some((movie, at, next.gap))
+}
+
+/// Tries each place in a range for a gap in the tables. In the right one, the samples lie side by side.
+fn best_tables(w: &Window, top: &[Atom], range: (u64, u64), gap: u64, unit: u64) -> Option<(Movie, u64)> {
+    let mut best: Option<(usize, Movie, u64)> = None;
+    let mut at = whole_blocks(range.0.max(unit), 0, unit);
+    while at <= range.1 {
+        let mut probe = Window::new(w.tape.cut(at, gap));
+        if let Some(movie) = read(&mut probe, top) {
+            let tight = movie.samples.windows(2).filter(|p| p[0].at + p[0].size as u64 == p[1].at).count();
+            if best.as_ref().is_none_or(|b| tight > b.0) {
+                best = Some((tight, movie, at));
+            }
+        }
+        at += unit;
+    }
+    best.map(|b| (b.1, b.2))
+}
+
+/// The samples that show where the file's pieces are.
+struct Marks<'m> {
+    movie: &'m Movie,
+    /// Indexes of the samples that can be checked.
+    all: Vec<usize>,
+    /// How many in a row have to fit: one if foreign data can't pass, more if it could.
+    run: usize,
+    /// Whether to look at all of a sample's bytes.
+    deep: bool,
+}
+
+impl<'m> Marks<'m> {
+    fn new(movie: &'m Movie) -> Marks<'m> {
+        let mut all: Vec<usize> = Vec::new();
+        for (i, s) in movie.samples.iter().enumerate() {
+            if strong(movie, s) {
+                all.push(i);
+            }
+        }
+        if all.len() > 2 {
+            return Marks { movie, all, run: 1, deep: false };
+        }
+        for (i, s) in movie.samples.iter().enumerate() {
+            if movie.tracks[s.track as usize].codec != Codec::Opaque {
+                all.push(i);
+            }
+        }
+        Marks { movie, all, run: 8, deep: false }
+    }
+
+    /// The last samples of every track that can be checked, to be read whole.
+    fn at_the_end(movie: &'m Movie) -> Marks<'m> {
+        let mut all: Vec<usize> = Vec::new();
+        let mut i = movie.samples.len();
+        while i > 0 && all.len() < 32 {
+            i -= 1;
+            if movie.tracks[movie.samples[i].track as usize].codec != Codec::Opaque && movie.samples[i].size >= 4 {
+                all.push(i);
+            }
+        }
+        all.reverse();
+        Marks { movie, all, run: 4, deep: true }
+    }
+
+    fn sample(&self, i: usize) -> Sample {
+        self.movie.samples[self.all[i]]
+    }
+
+    fn fits(&self, w: &mut Window, i: usize) -> bool {
+        let s = self.sample(i);
+        let codec = self.movie.tracks[s.track as usize].codec;
+        bmff::fits(w, &s, codec) != Some(false) && (!self.deep || bmff::clean(w, &s, codec))
+    }
+
+    /// Whether the marks from `i` fit, up to a full run of them.
+    fn hold(&self, w: &mut Window, i: usize) -> bool {
+        (i..(i + self.run).min(self.all.len())).all(|k| self.fits(w, k))
+    }
+
+    /// The first mark from `from` that doesn't fit. Looks at some, and then between the last
+    /// that fits and the first that doesn't.
+    fn first_bad(&self, w: &mut Window, from: usize) -> Option<usize> {
+        let step = ((self.all.len() - from.min(self.all.len())) / LOOKS).max(1);
+        let mut good = from;
+        let mut i = from;
+        while i < self.all.len() && self.hold(w, i) {
+            good = i;
+            i += step;
+        }
+        if i >= self.all.len() {
+            i = self.all.len().checked_sub(1)?;
+            if i < from || self.hold(w, i) {
+                return None;
+            }
+        }
+        let mut bad = i;
+        while good + 1 < bad {
+            let mid = good + (bad - good) / 2;
+            if self.hold(w, mid) {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        if !self.hold(w, from) {
+            bad = from;
+        }
+        (bad..self.all.len()).find(|k| !self.fits(w, *k))
+    }
+}
+
+/// Cuts the gaps out of the tape, so that every sample fits. `total` is the sum of the gaps, if
+/// it is known. Returns whether the whole file is in place.
+fn mend(w: &mut Window, movie: &Movie, total: Option<u64>, data: (u64, u64), used: &Ranges, path: &mut Path) -> bool {
+    let mut marks = Marks::new(movie);
+    let mut cut = 0u64;
+    let mut from = 0usize;
+    while path.joins < 64 {
+        let left = match total {
+            Some(t) => t - cut,
+            None => reach(data.1),
+        };
+        let k = match marks.first_bad(w, from) {
+            Some(k) if marks.deep && total.is_some() && left > 0 && k + 1 == marks.all.len() => {
+                return last_gap(w, &marks, (marks.sample(k).at, data.1), left, used, path);
+            }
+            Some(k) => k,
+            None if left == 0 => return true,
+            None if !marks.deep && !marks.all.is_empty() => {
+                // The last piece may have only the end of a frame, and some sound.
+                marks = Marks::at_the_end(movie);
+                from = 0;
+                continue;
+            }
+            None if total.is_none() => return !marks.all.is_empty(),
+            // The last gap is after the last sample that can be checked.
+            None => {
+                let a = if marks.all.is_empty() { data.0 } else { marks.sample(marks.all.len() - 1).at };
+                return last_gap(w, &marks, (a, data.1), left, used, path);
+            }
+        };
+        if left == 0 {
+            return false;
+        }
+        match next_frames(w, &marks, k, left, total.is_some(), used) {
+            Some((at, gap, sure)) => {
+                w.set(w.tape.cut(at, gap));
+                cut += gap;
+                path.joins += 1;
+                path.guessed |= !sure;
+                from = k;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Cuts out a gap whose size is known, somewhere from `a` to `b`.
+fn last_gap(w: &mut Window, marks: &Marks, range: (u64, u64), gap: u64, used: &Ranges, path: &mut Path) -> bool {
+    let (a, b) = range;
+    let mut places: Vec<u64> = Vec::new();
+    if !marks.all.is_empty() {
+        let last = marks.all.len() - 1;
+        places = best_places(w, marks, (last, last), (a, b), gap, 4096);
+    }
+    let mut at = whole_blocks(a.max(4096), 0, 4096);
+    while marks.all.is_empty() && at <= b && places.len() < 65536 {
+        places.push(at);
+        at += 4096;
+    }
+    if places.is_empty() {
+        return false;
+    }
+    let (at, sure) = choose(&w.tape, &places, gap, 4096, used);
+    w.set(w.tape.cut(at, gap));
+    path.joins += 1;
+    path.guessed |= !sure && places.len() > 1;
+    true
+}
+
+/// Finds the gap after which the marks from `k` fit. Returns where it starts, its size, and
+/// whether the place is proved.
+fn next_frames(w: &Window, marks: &Marks, k: usize, left: u64, known: bool, used: &Ranges) -> Option<(u64, u64, bool)> {
+    // The mark `k` may be the one that is cut in two. A weak one may have passed by chance.
+    let back = if marks.run > 1 { 3 } else { 1 };
+    let a = if k == 0 { 0 } else { marks.sample(k.saturating_sub(back)).at };
+    let next = if k + 1 < marks.all.len() { k + 1 } else { k };
+    let b = marks.sample(next).at;
+    // Too few weak marks prove nothing.
+    if marks.run > 1 && marks.all.len() - next < 4 && !known && !strong(marks.movie, &marks.sample(next)) {
         return None;
     }
-    learn(&mut w, &mut movie);
-    let size = match top.last() {
-        Some(a) if a.size == 0 => data.last().map(|d| d.1)?,
-        Some(a) => a.end(),
-        None => return None,
-    };
-    let path = Path { whole: spot_check(&mut w, &movie).is_none(), guessed: false, joins: 0 };
-    made(&w, size, path, used, bmff::extension(&brand, &movie), name(&movie), movie.created)
+    // A piece may be too short for three frames.
+    for (unit, need) in [(4096u64, 3usize), (4096, 1), (512, 3)] {
+        let last = b - b % unit;
+        if last < a || last == 0 || need < 3 && marks.run > 1 {
+            continue;
+        }
+        let enough = marks.run.max(need).min(marks.all.len() - next);
+        let limit = if unit == 4096 { left } else { left.min(16 * 1024 * 1024) };
+        let mut gaps = Gaps::new(&w.tape, a, last, unit, limit, used);
+        let mut first = if known && left % unit == 0 { Some(left) } else { None };
+        loop {
+            let gap = match first.take() {
+                Some(g) => g,
+                None => match gaps.next(used) {
+                    Some(g) => g,
+                    None => break,
+                },
+            };
+            let mut probe = Window::narrow(w.tape.cut(last, gap));
+            if !(next..next + enough).all(|i| marks.fits(&mut probe, i)) {
+                continue;
+            }
+            let places = best_places(w, marks, (k.saturating_sub(back), next), (a, last), gap, unit);
+            if places.len() == 1 {
+                return Some((places[0], gap, true));
+            }
+            if places.len() > 1 {
+                let (at, sure) = choose(&w.tape, &places, gap, unit, used);
+                return Some((at, gap, sure));
+            }
+        }
+    }
+    None
+}
+
+/// The places from `a` to `last` for a gap that leave the most samples whole, sound included.
+fn best_places(w: &Window, marks: &Marks, near: (usize, usize), range: (u64, u64), gap: u64, unit: u64) -> Vec<u64> {
+    let movie = marks.movie;
+    let from = marks.all[near.0];
+    let to = marks.all[near.1];
+    let mut best = 0usize;
+    let mut out: Vec<u64> = Vec::new();
+    let mut at = whole_blocks(range.0.max(unit), 0, unit);
+    while at <= range.1 {
+        let mut probe = Window::narrow(w.tape.cut(at, gap));
+        let mut good = 0usize;
+        let mut all_marks = true;
+        for s in movie.samples[from..=to].iter() {
+            let yes = bmff::fits(&mut probe, s, movie.tracks[s.track as usize].codec);
+            let yes = if yes == Some(true) { Some(bmff::clean(&mut probe, s, movie.tracks[s.track as usize].codec)) } else { yes };
+            good += (yes == Some(true)) as usize;
+            all_marks &= yes != Some(false) || (marks.run == 1 && !strong(movie, s));
+        }
+        if all_marks && good > best {
+            out.clear();
+            best = good;
+        }
+        if all_marks && good == best {
+            out.push(at);
+        }
+        at += unit;
+    }
+    out
 }
 
 /// A camera's files are known by their time, and others by their title.
@@ -64,43 +426,6 @@ fn lands(movie: &Movie, data: &[(u64, u64)]) -> bool {
         }
     }
     !movie.samples.is_empty()
-}
-
-/// Leaves only the checks that the first samples pass: `mp4a` may be MP3, for one.
-fn learn(w: &mut Window, movie: &mut Movie) {
-    for number in 0..movie.tracks.len() {
-        let codec = movie.tracks[number].codec;
-        let (mut good, mut all) = (0u32, 0u32);
-        for s in movie.samples.iter().filter(|s| s.track as usize == number).take(12) {
-            if let Some(yes) = bmff::fits(w, s, codec) {
-                all += 1;
-                good += yes as u32;
-            }
-        }
-        if good * 4 < all * 3 || all == 0 {
-            movie.tracks[number].codec = Codec::Opaque;
-        }
-    }
-}
-
-/// Checks samples from the start to the end. Returns the first that isn't where it should be.
-fn spot_check(w: &mut Window, movie: &Movie) -> Option<usize> {
-    let mut known: Vec<usize> = Vec::new();
-    for (i, s) in movie.samples.iter().enumerate() {
-        if strong(movie, s) {
-            known.push(i);
-        }
-    }
-    let step = known.len().div_ceil(LOOKS).max(1);
-    let mut i = 0usize;
-    while i < known.len() {
-        let s = movie.samples[known[i]];
-        if bmff::fits(w, &s, movie.tracks[s.track as usize].codec) == Some(false) {
-            return Some(known[i]);
-        }
-        i += step;
-    }
-    None
 }
 
 /// Whether one look at a sample is enough: foreign data can't pass.
@@ -144,5 +469,60 @@ mod tests {
         let src = disk(&file);
         let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
         assert_eq!((c.size, c.health), (file.len() as u64, Health::Partial));
+    }
+
+    /// The file with `gap` bytes of something else after its first `at` bytes.
+    fn split(file: &[u8], at: usize, gap: usize) -> Memory {
+        let mut data = file[..at].to_vec();
+        data.resize(at + gap, 0x20);
+        data.extend_from_slice(&file[at..]);
+        disk(&data)
+    }
+
+    #[test]
+    fn a_movie_in_two_pieces() {
+        let file = sample::file(60, 1500);
+        // The tables are after the frames, so where they are says how large the gap is.
+        for at in [4096usize, 40960, 86016] {
+            let src = split(&file, at, 12288);
+            let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+            let rest = Run::new(at as u64 + 12288, (file.len() - at) as u64);
+            assert_eq!(c.runs, vec![Run::new(0, at as u64), rest]);
+            assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+        }
+    }
+
+    #[test]
+    fn tables_first_then_pieces() {
+        // Only the frames themselves can say that they are somewhere else.
+        let head = 32 + sample::moov(0, 60, 1500).len();
+        let whole = sample::file(60, 1500);
+        let mut file = whole[..24].to_vec();
+        file.extend(sample::moov(head as u32, 60, 1500));
+        file.extend_from_slice(&whole[24..32 + 90000]);
+        let src = split(&file, 53248, 409600);
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 53248), Run::new(462848, file.len() as u64 - 53248)]);
+        assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+    }
+
+    #[test]
+    fn a_gap_inside_the_tables() {
+        // 2000 samples make tables of 13 KB: the gap starts in the middle of a list of numbers.
+        let file = sample::file(2000, 60);
+        let src = split(&file, 126976, 20480);
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 126976), Run::new(147456, file.len() as u64 - 126976)]);
+        assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+    }
+
+    #[test]
+    fn a_movie_in_three_pieces() {
+        let file = sample::file(200, 1500);
+        let first = split(&file, 40960, 8192);
+        let src = split(&first.data[..file.len() + 8192], 135168, 28672);
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs[..2], [Run::new(0, 40960), Run::new(49152, 86016)]);
+        assert_eq!((c.runs[2].off, c.size, c.health), (163840, file.len() as u64, Health::Good));
     }
 }
