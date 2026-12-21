@@ -1,0 +1,71 @@
+//! Builds small ext volumes in memory, for the tests of the modules that read them.
+
+use crate::ext_crc::{crc16, Crc};
+use crate::ext_sb::tests::{put16, put32, small};
+use crate::ext_sb::RO_METADATA_CSUM;
+
+/// Bytes in a block, and blocks in a group.
+pub const BLOCK: usize = 1024;
+pub const GROUP: usize = 8192;
+
+/// A volume with 3 groups of 8192 blocks of 1024 bytes and 64 inodes each. A group has a
+/// superblock, descriptors, two bitmaps and its inode table, and then data.
+pub struct Maker {
+    pub data: Vec<u8>,
+    pub inode_size: usize,
+}
+
+impl Maker {
+    pub fn new(inode_size: usize) -> Maker {
+        let mut m = Maker { data: vec![0u8; BLOCK * (1 + 3 * GROUP)], inode_size };
+        let mut sb = small();
+        put16(&mut sb, 88, inode_size as u16);
+        for g in 0..3usize {
+            let start = 1 + g * GROUP;
+            let copy = g < 2;
+            if copy {
+                put16(&mut sb, 90, g as u16);
+                m.data[start * BLOCK..(start + 1) * BLOCK].copy_from_slice(&sb);
+            }
+            for of in 0..3usize {
+                let first = 1 + of * GROUP + if of < 2 { 2 } else { 0 };
+                let at = (start + 1) * BLOCK + of * 32;
+                if copy {
+                    put32(&mut m.data, at, first as u32);
+                    put32(&mut m.data, at + 4, first as u32 + 1);
+                    put32(&mut m.data, at + 8, first as u32 + 2);
+                }
+            }
+        }
+        m
+    }
+
+    /// Sets a feature that sums metadata, and sums the descriptors.
+    pub fn checksums(&mut self, feature: u32) {
+        for g in 0..2usize {
+            put32(&mut self.data, (1 + g * GROUP) * BLOCK + 100, 1 | feature);
+        }
+        self.sum_groups();
+    }
+
+    /// Writes the checksum of each group descriptor, in both copies.
+    pub fn sum_groups(&mut self) {
+        let uuid = self.data[1024 + 104..1024 + 120].to_vec();
+        let wide = self.data[1024 + 101] & (RO_METADATA_CSUM >> 8) as u8 != 0;
+        let crc = Crc::new();
+        for copy in 0..2usize {
+            for of in 0..3usize {
+                let at = (2 + copy * GROUP) * BLOCK + of * 32;
+                put16(&mut self.data, at + 30, 0);
+                let number = (of as u32).to_le_bytes();
+                let desc = self.data[at..at + 32].to_vec();
+                let sum = if wide {
+                    crc.update(crc.update(crc.update(!0, &uuid), &number), &desc) as u16
+                } else {
+                    crc16(crc16(crc16(!0, &uuid), &number), &desc[..30])
+                };
+                put16(&mut self.data, at + 30, sum);
+            }
+        }
+    }
+}

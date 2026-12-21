@@ -1,0 +1,77 @@
+//! The checksums of ext4's metadata: CRC-32C, and the CRC-16 of old group descriptors.
+//! Both are used without a final inversion.
+
+pub struct Crc {
+    /// `table[k][x]` is the CRC of the byte `x` with `k` zeros after it.
+    table: Vec<[u32; 256]>,
+}
+
+impl Crc {
+    pub fn new() -> Crc {
+        let mut first = [0u32; 256];
+        for i in 0..256usize {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+            }
+            first[i] = c;
+        }
+        let mut table = vec![first];
+        for k in 1..8usize {
+            let mut next = [0u32; 256];
+            for i in 0..256usize {
+                let c = table[k - 1][i];
+                next[i] = first[(c & 0xFF) as usize] ^ (c >> 8);
+            }
+            table.push(next);
+        }
+        Crc { table }
+    }
+
+    /// Continues a CRC-32C over more bytes.
+    pub fn update(&self, crc: u32, data: &[u8]) -> u32 {
+        let t = &self.table;
+        let mut c = crc;
+        let mut parts = data.chunks_exact(8);
+        for b in parts.by_ref() {
+            let lo = c ^ ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24));
+            c = t[7][(lo & 0xFF) as usize]
+                ^ t[6][((lo >> 8) & 0xFF) as usize]
+                ^ t[5][((lo >> 16) & 0xFF) as usize]
+                ^ t[4][(lo >> 24) as usize]
+                ^ t[3][b[4] as usize]
+                ^ t[2][b[5] as usize]
+                ^ t[1][b[6] as usize]
+                ^ t[0][b[7] as usize];
+        }
+        for x in parts.remainder() {
+            c = t[0][((c ^ (*x as u32)) & 0xFF) as usize] ^ (c >> 8);
+        }
+        c
+    }
+}
+
+/// Continues a CRC-16 (polynomial 0x8005, reflected) over more bytes.
+pub fn crc16(crc: u16, data: &[u8]) -> u16 {
+    let mut c = crc;
+    for x in data.iter() {
+        c ^= *x as u16;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xA001 } else { c >> 1 };
+        }
+    }
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_values() {
+        let c = Crc::new();
+        assert_eq!(!c.update(!0, b"123456789"), 0xE306_9283);
+        assert_eq!(!c.update(c.update(!0, b"1234567890"), b"12345678901"), !c.update(!0, b"123456789012345678901"));
+        assert_eq!(crc16(0, b"123456789"), 0xBB3D);
+    }
+}
