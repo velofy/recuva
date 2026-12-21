@@ -28,6 +28,7 @@ const PAGE: &str = include_str!("ui/index.html");
 const STYLE: &str = include_str!("ui/app.css");
 const APP: &str = include_str!("ui/app.js");
 const CORE: &str = include_str!("ui/core.js");
+const EXIF: &str = include_str!("ui/exif.js");
 const FILES: &str = include_str!("ui/files.js");
 const LIST: &str = include_str!("ui/list.js");
 const MENU: &str = include_str!("ui/menu.js");
@@ -937,6 +938,7 @@ fn script(path: &str) -> Option<&'static str> {
     match path {
         "/app.js" => Some(APP),
         "/core.js" => Some(CORE),
+        "/exif.js" => Some(EXIF),
         "/files.js" => Some(FILES),
         "/list.js" => Some(LIST),
         "/menu.js" => Some(MENU),
