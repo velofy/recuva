@@ -63,6 +63,51 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
         "tar" => Some(tar::starts(head) || head.iter().take(100).any(|x| *x != 0)),
         "7z" => Some(head.starts_with(b"7z\xBC\xAF\x27\x1C")),
         "rar" => Some(head.starts_with(b"Rar!\x1A\x07")),
+        "doc" | "xls" | "ppt" => Some(head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) || head.starts_with(b"PK") || is_text(head)),
+        "msg" => Some(head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0])),
+        "rtf" => Some(head.starts_with(b"{\\rtf")),
+        "pdf" => Some(head.windows(5).take(1024).any(|x| x == b"%PDF-")),
+        "txt" | "md" | "csv" | "tsv" | "log" | "tex" | "html" | "htm" | "xml" | "svg" | "json" | "css" | "js" | "jsx" | "ts" | "tsx"
+        | "py" | "rb" | "php" | "sh" | "c" | "h" | "cc" | "cpp" | "hpp" | "rs" | "rt" | "go" | "java" | "kt" | "swift" | "cs"
+        | "yaml" | "yml" | "toml" | "ini" | "sql" | "ipynb" | "antt" | "ics" | "vcf" | "eml" | "mbox" => Some(is_text(head)),
+        // Preferences are text or binary, and a key may be Keynote's or a certificate's.
+        "plist" => Some(head.starts_with(b"bplist") || is_text(head)),
+        "key" => Some(head.starts_with(b"PK") || is_text(head)),
         _ => None,
+    }
+}
+
+/// Whether this is the start of a text file, in UTF-8, UTF-16 or an older code. The interface asks
+/// this too, before it shows a file as text.
+pub fn is_text(head: &[u8]) -> bool {
+    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+        return head.len() % 2 == 0 && head.len() > 2;
+    }
+    // A long text can still have a stray byte, but data that isn't text has many.
+    let odd = head.iter().filter(|x| **x < 32 && !matches!(**x, b'\t' | b'\n' | b'\r' | 0x0C | 0x1B) || **x == 0x7F).count();
+    !head.is_empty() && !head.contains(&0) && odd * 200 <= head.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_and_not() {
+        assert!(is_text("Grüße, 你好\n".as_bytes()));
+        assert!(is_text(b"caf\xE9 in Latin-1"));
+        assert!(is_text(&[0xFF, 0xFE, b'a', 0]));
+        assert!(!is_text(b""));
+        assert!(!is_text(b"text\0with a zero"));
+        assert!(!is_text(&[0x1F, 0x8B, 8, 0, 3, 7, 9, 200]));
+    }
+
+    #[test]
+    fn heads_fit_their_extensions() {
+        assert_eq!(agrees("pdf", b"%PDF-1.7\n"), Some(true));
+        assert_eq!(agrees("docx", b"PK\x03\x04"), Some(true));
+        assert_eq!(agrees("docx", b"%PDF-1.7\n"), Some(false));
+        assert_eq!(agrees("txt", &[0; 100]), Some(false));
+        assert_eq!(agrees("dat", b"anything"), None);
     }
 }
