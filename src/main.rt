@@ -50,6 +50,7 @@ mod ext_sb;
 mod ext_scan;
 mod fat;
 mod flv;
+mod frames;
 mod hfs;
 mod hfs_files;
 mod hfs_journal;
