@@ -8,9 +8,10 @@
   --hover: #eef0f4;
   --line: #dcdfe5;
   --edge: #b9bec8;
+  --control: #7f8692;
   --text: #15171c;
   --muted: #59606c;
-  --faint: #6b7280;
+  --faint: #5e6571;
   --accent: #1f5eff;
   --accent-hover: #1650e4;
   --on-accent: #ffffff;
@@ -32,9 +33,10 @@
   --hover: #24282d;
   --line: #2c3036;
   --edge: #4a505a;
+  --control: #767d89;
   --text: #e9ebee;
   --muted: #a0a7b2;
-  --faint: #8b929e;
+  --faint: #969da9;
   --accent: #7aa2ff;
   --accent-hover: #93b4ff;
   --on-accent: #0b1530;
@@ -126,7 +128,7 @@ button.tool:disabled { color: var(--edge); background: transparent; }
 input[type="text"], input[type="search"] {
   height: 28px;
   padding: 0 8px;
-  border: 1px solid var(--edge);
+  border: 1px solid var(--control);
   border-radius: 6px;
   background: var(--surface);
   color: var(--text);
@@ -143,7 +145,7 @@ input:focus-visible { outline-offset: -1px; }
   margin: 0;
   width: 16px;
   height: 16px;
-  border: 1px solid var(--edge);
+  border: 1px solid var(--control);
   border-radius: 4px;
   background: var(--surface);
 }
@@ -355,7 +357,7 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border: 1px s
 .options hr { height: 1px; margin: 8px; border: 0; background: var(--line); }
 .options .field { height: 36px; }
 .options .field:hover { background: none; }
-input[type="date"] { height: 28px; padding: 0 6px; border: 1px solid var(--edge); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
+input[type="date"] { height: 28px; padding: 0 6px; border: 1px solid var(--control); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
 .notes li { padding: 4px 8px; }
 
 .chips { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
@@ -452,7 +454,7 @@ input[type="date"] { height: 28px; padding: 0 6px; border: 1px solid var(--edge)
 
 /* One file, in the whole window. Photos are judged on a dark neutral ground in both themes. */
 
-dialog.lightbox { --surface: #17191c; --window: #131517; --sunken: #0f1113; --hover: #26292e; --line: #2b2f34; --edge: #555b65; --text: #eceef1; --muted: #a6adb8; --faint: #8f96a2; --accent: #7aa2ff; --on-accent: #0b1530; --tint: #233052; --good: #63c991; --partial: #e2b04a; --poor: #f38a80; color-scheme: dark; width: 100vw; height: 100vh; max-width: none; max-height: none; border: 0; border-radius: 0; background: var(--window); }
+dialog.lightbox { --surface: #17191c; --window: #131517; --sunken: #0f1113; --hover: #26292e; --line: #2b2f34; --edge: #555b65; --control: #767d89; --text: #eceef1; --muted: #a6adb8; --faint: #8f96a2; --accent: #7aa2ff; --on-accent: #0b1530; --tint: #233052; --good: #63c991; --partial: #e2b04a; --poor: #f38a80; color-scheme: dark; width: 100vw; height: 100vh; max-width: none; max-height: none; border: 0; border-radius: 0; background: var(--window); }
 .lightbox > header { height: 56px; padding: 0 12px 0 20px; gap: 16px; background: var(--surface); border-bottom: 1px solid var(--line); }
 .lightbox h2 { font-size: 13px; }
 .lightbox header p { font-size: 12px; line-height: 16px; color: var(--muted); }
