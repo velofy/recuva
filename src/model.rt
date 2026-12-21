@@ -269,6 +269,11 @@ pub trait Sink {
     }
     /// Records something worth telling the user.
     fn note(&mut self, text: String);
+    /// Whether a live file has the byte at `off`. A structure there is that file's content,
+    /// such as a disk image's. Only `harvest` can ask: before it, not all are known.
+    fn in_use(&self, _off: u64) -> bool {
+        false
+    }
 }
 
 /// What the deep sweep saw at a sector, to be looked at after it.
