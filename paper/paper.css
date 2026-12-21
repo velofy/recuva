@@ -1,0 +1,151 @@
+/* The paper. Source Serif for reading, the site's own faces for headings, labels and code.
+   Sections, figures and tables are numbered by counters: write the heading, not the number. */
+@font-face { font-family: 'Source Serif 4'; src: url('../fonts/source-serif.woff2') format('woff2'); font-weight: 400 700; font-style: normal; font-display: swap }
+@font-face { font-family: 'Source Serif 4'; src: url('../fonts/source-serif-italic.woff2') format('woff2'); font-weight: 400; font-style: italic; font-display: swap }
+:root { --read: 'Source Serif 4', Georgia, serif; --measure: 40rem }
+*, *::before, *::after { box-sizing: border-box }
+html { overflow-x: clip; -webkit-text-size-adjust: 100%; scroll-behavior: smooth; scroll-padding-top: 1.5rem }
+body { margin: 0; overflow-x: clip; background: var(--raised); color: var(--ink); font: 400 1.1875rem/1.62 var(--read); font-synthesis: none; -webkit-font-smoothing: antialiased; counter-reset: sec fig tab }
+h1, h2, h3, h4, p, ol, ul, figure, pre, table, blockquote { margin: 0; padding: 0 }
+a { color: var(--accent-text); text-decoration-thickness: 1px; text-underline-offset: .18em }
+a:hover { text-decoration-thickness: 2px }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 3px }
+code { font: 400 .84em/1.5 var(--mono) }
+sup a { text-decoration: none }
+.sprite { position: absolute }
+.skip { position: absolute; left: 1.25rem; top: -5rem; padding: .6rem 1rem; background: var(--ink); color: var(--ground); font-family: var(--text); border-radius: var(--radius); z-index: 5 }
+.skip:focus { top: .75rem }
+
+.bar { display: flex; align-items: center; gap: 1rem; max-width: 80rem; margin-inline: auto; padding: 1rem var(--gutter); font: 400 1rem/1.4 var(--text) }
+.bar .brand { line-height: 0; margin-right: auto }
+.bar .brand svg { width: 9rem; height: auto; overflow: visible; color: var(--ink) }
+#lockup .hit { fill: var(--accent) }
+#lockup .by { fill: var(--muted); color: var(--muted) }
+.icon { display: inline-grid; place-items: center; width: 2.75rem; height: 2.75rem; border: 0; border-radius: var(--radius); background: none; color: var(--muted); cursor: pointer }
+.icon:hover { color: var(--ink); background: var(--inset) }
+html:not(.js) .needs-js { display: none }
+
+.page { display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, var(--measure)) minmax(0, 1fr); column-gap: clamp(2rem, 5vw, 5rem); max-width: 80rem; margin-inline: auto; padding: clamp(2rem, 6vw, 5rem) var(--gutter) 7rem }
+.head { grid-column: 2 / 4; max-width: 52rem }
+.head h1 { font: 600 clamp(2.1rem, 1.4rem + 2.7vw, 3.5rem)/1.07 var(--display); letter-spacing: -.022em; text-wrap: balance; overflow-wrap: break-word }
+.head .who { margin-top: 1.6rem; font: 400 1.0625rem/1.5 var(--text); color: var(--muted) }
+.head .who b { color: var(--ink); font-weight: 600 }
+.draft { margin-top: 1.6rem; padding: .8rem 1rem; border-radius: var(--radius); background: var(--inset); font: 400 1rem/1.45 var(--text) }
+
+.toc { grid-column: 1; grid-row: 2; align-self: start; position: sticky; top: 1.5rem; max-height: calc(100svh - 3rem); overflow-y: auto; margin-top: clamp(2rem, 5vw, 4rem); font: 400 .9375rem/1.35 var(--text) }
+.toc h2 { font: 600 .9375rem/1.35 var(--text); margin-bottom: .5rem }
+.toc ol { list-style: none; counter-reset: t }
+.toc li { counter-increment: t }
+.toc a { display: block; padding: .3rem 0 .3rem 2rem; color: var(--muted); text-decoration: none; text-indent: -2rem }
+.toc a:hover, .toc a[aria-current] { color: var(--accent-text) }
+.toc a[aria-current] { font-weight: 600 }
+.toc a::before { content: counter(t); display: inline-block; width: 2rem; text-indent: 0; font-variant-numeric: tabular-nums }
+.toc ol ol { counter-reset: u }
+.toc ol ol li { counter-increment: u }
+.toc ol ol a::before { content: counter(t) '.' counter(u) }
+.toc .plain { counter-increment: none }
+.toc .plain a::before { content: '' }
+
+.text { grid-column: 2 / 4; grid-row: 2; display: grid; grid-template-columns: minmax(0, var(--measure)) minmax(0, 1fr); margin-top: clamp(2rem, 5vw, 4rem); hyphens: auto }
+.text > * { grid-column: 1; min-width: 0 }
+.text p + p { margin-top: 1.05em }
+.text p, .text li { text-wrap: pretty }
+.text > section > * + p, .text > section > * + ul, .text > section > * + ol { margin-top: 1.05em }
+.text ul, .text ol { padding-left: 1.4em }
+.text li + li { margin-top: .35em }
+.abstract { padding-bottom: clamp(2rem, 4vw, 3rem); border-bottom: 1px solid var(--line) }
+.abstract h2, .text h2 { font: 600 clamp(1.6rem, 1.3rem + 1vw, 2.125rem)/1.15 var(--display); letter-spacing: -.02em; hyphens: none; text-wrap: balance }
+.text > section { margin-top: clamp(3rem, 6vw, 4.5rem) }
+.text > .abstract { margin-top: 0 }
+.text h2 + p, .text h2 + h3 { margin-top: 1.1rem }
+.text h3 { margin-top: 2.4rem; font: 600 1.3125rem/1.3 var(--text); letter-spacing: -.008em; hyphens: none }
+.text h3 + p { margin-top: .55rem }
+.text h4 { display: inline; font: 600 1em/1.5 var(--text) }
+.num { counter-increment: sec; counter-reset: sub }
+.num > h2::before { content: counter(sec); margin-right: .65em; color: var(--accent-text) }
+.num > h3 { counter-increment: sub }
+.num > h3::before { content: counter(sec) '.' counter(sub); margin-right: .65em; color: var(--accent-text); font-variant-numeric: tabular-nums }
+
+.text figure { margin-block: 2.4rem }
+.text figure.wide { width: min(52rem, 100% + max(0px, (100vw - var(--measure) - 15rem) / 2 - 6rem)); max-width: min(52rem, calc(100vw - 2 * var(--gutter))) }
+figcaption, caption { font: 400 1rem/1.45 var(--text); color: var(--muted); text-align: left; hyphens: none }
+figcaption { margin-top: .9rem }
+figcaption::before, caption::before { font-weight: 600; color: var(--ink); margin-right: .5em }
+figure.fig { counter-increment: fig }
+figure.fig > figcaption::before { content: 'Figure ' counter(fig) '.' }
+figure.tab { counter-increment: tab; overflow-x: auto }
+caption { padding-bottom: .9rem }
+caption::before { content: 'Table ' counter(tab) '.' }
+.text svg { display: block; width: 100%; height: auto; font: 400 15px var(--text) }
+table { width: 100%; border-collapse: collapse; font: 400 1rem/1.4 var(--text); font-variant-numeric: tabular-nums lining-nums; hyphens: none }
+th, td { padding: .55rem 1.2rem .55rem 0; text-align: left; vertical-align: top }
+thead th { font-weight: 600; border-block: 1.5px solid var(--ink) }
+tbody th { font-weight: 400 }
+tbody tr + tr { border-top: 1px solid var(--line) }
+tbody tr:last-child { border-bottom: 1.5px solid var(--ink) }
+.r { text-align: right }
+pre { margin-block: 1.8rem; padding: 1.2rem 1.4rem; border-radius: var(--radius); background: var(--code); color: var(--code-ink); font: 400 .875rem/1.65 var(--mono); overflow-x: auto; hyphens: none }
+pre code { font: inherit }
+pre b { font-weight: 400; color: var(--code-accent) }
+pre i { font-style: normal; color: var(--code-soft) }
+.claim { margin-block: 1.8rem; padding: 1.1rem 1.3rem; border-radius: var(--radius); background: var(--inset) }
+.claim b { font: 600 1em/1.5 var(--text) }
+math { font-size: 1.08em }
+math[display=block] { margin-block: 1.4rem }
+.notes, .refs { font-size: 1.0625rem; line-height: 1.5 }
+.refs ol { list-style: none; padding: 0; counter-reset: ref }
+.refs li { counter-increment: ref; position: relative; padding-left: 2.6rem; overflow-wrap: anywhere; hyphens: none }
+.refs li::before { content: '[' counter(ref) ']'; position: absolute; left: 0; font: 400 1rem/1.6 var(--text); color: var(--muted) }
+.refs li:target, .notes li:target { background: var(--inset); outline: .35rem solid var(--inset); border-radius: 2px }
+.todo { color: var(--muted); font-style: italic }
+.foot { border-top: 1px solid var(--line); font: 400 .9375rem/1.5 var(--text); color: var(--muted) }
+.foot div { max-width: 80rem; margin-inline: auto; padding: 1.6rem var(--gutter) 2.5rem }
+.foot p + p { margin-top: .25rem }
+.foot a { color: inherit }
+
+@media (max-width: 62rem) {
+  .page { display: block }
+  .toc { position: static; max-height: none; padding: 1rem 1.2rem; border-radius: var(--radius); background: var(--inset) }
+  .toc ol { columns: 2; column-gap: 2rem }
+  .toc ol ol { display: none }
+  .toc li { break-inside: avoid }
+  .text { display: block; max-width: var(--measure) }
+  .text figure.wide { width: 100%; max-width: none }
+}
+@media (max-width: 40rem) {
+  body { font-size: 1.125rem }
+  .toc ol { columns: 1 }
+  .toc a { padding-block: .5rem }
+  .text { hyphens: manual }
+  figure.fig.wide { overflow-x: auto }
+  figure.fig.wide svg { min-width: 34rem }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
+
+@page { size: A4; margin: 24mm 26mm 26mm; @bottom-center { content: counter(page); font: 9pt 'Special Gothic', sans-serif } }
+@page :first { @bottom-center { content: '' } }
+@media print {
+  :root, :root[data-theme='dark'] { --ground: #fff; --raised: #fff; --inset: #f1f3f6; --line: #c4cad4; --ink: #000; --muted: #3a4250; --accent: #1f5eff; --accent-text: #000; --code: #f1f3f6; --code-ink: #000; --code-soft: #4b5462; --code-accent: #123c9c; color-scheme: light }
+  html { scroll-behavior: auto }
+  body { background: none; font-size: 10.5pt; line-height: 1.45 }
+  .bar, .skip, .draft, .foot, .icon { display: none }
+  .page, .text { display: block; max-width: none; padding: 0; margin: 0; hyphens: auto }
+  .head { max-width: none; margin-bottom: 9mm }
+  .head h1 { font-size: 23pt }
+  .head .who { font-size: 10pt }
+  .toc { position: static; max-height: none; margin: 0 0 9mm; padding: 0; background: none; font-size: 9pt }
+  .toc a, .toc a[aria-current] { color: #000; font-weight: 400; padding-block: .1rem }
+  .toc ol { columns: 2 }
+  .toc ol ol { display: none }
+  .text { margin-top: 0 }
+  .text > section { margin-top: 9mm }
+  .text h2 { font-size: 15pt }
+  .text h3 { font-size: 11.5pt; margin-top: 6mm }
+  h2, h3, caption { break-after: avoid }
+  figure, table, pre, .claim, .refs li { break-inside: avoid }
+  figcaption, caption, table { font-size: 9pt }
+  pre { font-size: 8.5pt; white-space: pre-wrap }
+  p { orphans: 3; widows: 3 }
+  a { text-decoration: none }
+  .text figure.wide { width: 100%; max-width: none }
+}
