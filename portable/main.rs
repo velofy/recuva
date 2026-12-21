@@ -122,6 +122,8 @@ mod lznt1;
 mod lzvn;
 #[path = "../src/model.rt"]
 mod model;
+#[path = "../src/movie.rt"]
+mod movie;
 #[path = "../src/ntfs.rt"]
 mod ntfs;
 #[path = "../src/ntfs_lost.rt"]
