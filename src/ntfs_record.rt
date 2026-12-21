@@ -94,6 +94,7 @@ fn number(b: &[u8]) -> i64 {
 pub const STANDARD: u32 = 0x10;
 pub const LIST: u32 = 0x20;
 pub const NAME: u32 = 0x30;
+pub const VOLUME_NAME: u32 = 0x60;
 pub const DATA: u32 = 0x80;
 pub const INDEX: u32 = 0xA0;
 const END: u32 = 0xFFFF_FFFF;
