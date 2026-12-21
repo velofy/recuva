@@ -48,8 +48,8 @@ mod crc32;
 mod decmpfs;
 #[path = "../src/disk.rt"]
 mod disk;
-#[path = "../src/ebml.rt"]
-mod ebml;
+#[path = "../src/entropy.rt"]
+mod entropy;
 #[path = "../src/exfat.rt"]
 mod exfat;
 #[path = "../src/exfat_boot.rt"]
@@ -125,8 +125,8 @@ mod http;
 mod image;
 #[path = "../src/inflate.rt"]
 mod inflate;
-#[path = "../src/join.rt"]
-mod join;
+#[path = "../src/jpeg.rt"]
+mod jpeg;
 #[path = "../src/json.rt"]
 mod json;
 mod kernel {
