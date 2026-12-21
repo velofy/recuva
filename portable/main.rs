@@ -32,6 +32,8 @@ mod exfat;
 mod ext;
 #[path = "../src/fat.rt"]
 mod fat;
+#[path = "../src/fat_boot.rt"]
+mod fat_boot;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/http.rt"]

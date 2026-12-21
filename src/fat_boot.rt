@@ -1,0 +1,311 @@
+//! The FAT boot sector: where the tables, the root directory and the clusters are.
+
+use crate::disk::{read_vec, Source};
+use crate::kernel::{le16, le32, u8_at};
+use crate::model::FsKind;
+
+/// Where everything is in a FAT volume. Offsets are absolute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub kind: FsKind,
+    pub base: u64,
+    /// The volume's length, cut at the end of the source.
+    pub len: u64,
+    pub sector: u64,
+    /// The size of a cluster in bytes.
+    pub cluster: u64,
+    /// The first allocation table, the length of each, and how many follow each other.
+    pub table: u64,
+    pub table_len: u64,
+    pub tables: u64,
+    /// The one table in use, on a volume that doesn't keep them the same.
+    pub active: Option<u64>,
+    pub media: u8,
+    /// The root directory of FAT12 and FAT16, which has a place of its own. Empty on FAT32.
+    pub root: u64,
+    pub root_len: u64,
+    /// The root directory's first cluster on FAT32.
+    pub root_cluster: u32,
+    /// The first byte of cluster 2, which is the first one.
+    pub data: u64,
+    /// How many clusters there are. The last is number `count + 1`.
+    pub count: u32,
+    /// The label in the boot sector. The one in the root directory is newer.
+    pub label: String,
+}
+
+impl Geometry {
+    /// Whether a number names a cluster of this volume.
+    pub fn has(&self, cluster: u32) -> bool {
+        cluster >= 2 && cluster - 2 < self.count
+    }
+
+    /// The first byte of a cluster.
+    pub fn offset(&self, cluster: u32) -> u64 {
+        let index = cluster.saturating_sub(2) as u64;
+        self.data.saturating_add(index.saturating_mul(self.cluster))
+    }
+
+    /// How many clusters `size` bytes take.
+    pub fn clusters(&self, size: u64) -> u32 {
+        size.div_ceil(self.cluster).min(u32::MAX as u64) as u32
+    }
+
+    pub fn wide(&self) -> bool {
+        self.kind == FsKind::Fat32
+    }
+}
+
+/// Reads a boot sector that belongs to the volume at `base`. Checks every field that the
+/// format limits, so that a sector of something else doesn't pass.
+fn parse(b: &[u8], base: u64, room: u64) -> Option<Geometry> {
+    let sector = le16(b, 11) as u64;
+    let per = u8_at(b, 13) as u64;
+    let reserved = le16(b, 14) as u64;
+    let tables = u8_at(b, 16) as u64;
+    let entries = le16(b, 17) as u64;
+    let media = u8_at(b, 21);
+    if !matches!(sector, 512 | 1024 | 2048 | 4096) || !per.is_power_of_two() || per * sector > 256 * 1024 {
+        return None;
+    }
+    // NTFS and exFAT have zeros here.
+    if reserved == 0 || !(1..=4).contains(&tables) || !(media == 0xF0 || media >= 0xF8) {
+        return None;
+    }
+    let small = le16(b, 22) as u64;
+    let wide = small == 0;
+    if wide != (entries == 0) {
+        return None;
+    }
+    let table_sectors = if wide { le32(b, 36) as u64 } else { small };
+    let total = if le16(b, 19) != 0 { le16(b, 19) as u64 } else { le32(b, 32) as u64 };
+    if table_sectors == 0 || (wide && le16(b, 42) != 0) {
+        return None;
+    }
+    let root_sectors = (entries * 32).div_ceil(sector);
+    let before = reserved + tables * table_sectors + root_sectors;
+    if before >= total || before * sector >= room {
+        return None;
+    }
+    let count = (total - before) / per;
+    if count == 0 || count > 0x0FFF_FFF5 {
+        return None;
+    }
+    // The type follows from the number of clusters. FAT32 also has a layout of its own,
+    // which some tools use for small volumes too.
+    let kind = if wide {
+        FsKind::Fat32
+    } else if count < 4085 {
+        FsKind::Fat12
+    } else {
+        FsKind::Fat16
+    };
+    let bits: u64 = match kind {
+        FsKind::Fat32 => 32,
+        FsKind::Fat16 => 16,
+        _ => 12,
+    };
+    let table_len = table_sectors * sector;
+    let slots = table_len * 8 / bits;
+    if slots < 3 || slots - 2 < count / 2 {
+        return None;
+    }
+    let data = base.checked_add(before * sector)?;
+    let cluster = per * sector;
+    // A cut image has no clusters past its end.
+    let inside = (room - before * sector).div_ceil(cluster);
+    let count = count.min(slots - 2).min(inside) as u32;
+    let root_cluster = if wide { le32(b, 44) & 0x0FFF_FFFF } else { 0 };
+    if wide && (root_cluster < 2 || root_cluster - 2 >= count) {
+        return None;
+    }
+    let flags = if wide { le16(b, 40) } else { 0 };
+    let active = if flags & 0x80 != 0 && ((flags & 15) as u64) < tables { Some((flags & 15) as u64) } else { None };
+    let label = if wide { &b[71..82] } else { &b[43..54] };
+    let marked = u8_at(b, if wide { 66 } else { 38 }) == 0x29;
+    Some(Geometry {
+        kind,
+        base,
+        len: (total * sector).min(room),
+        sector,
+        cluster,
+        table: base + reserved * sector,
+        table_len,
+        tables,
+        active,
+        media,
+        root: base + (reserved + tables * table_sectors) * sector,
+        root_len: entries * 32,
+        root_cluster,
+        data,
+        count,
+        label: if marked { clean_label(label) } else { String::new() },
+    })
+}
+
+/// A volume label from its 11 bytes, or nothing if it is the one that means none.
+pub fn clean_label(b: &[u8]) -> String {
+    let text = crate::text::cp437(b);
+    let text = text.trim_end_matches(|c| c == ' ' || c == '\0');
+    if text == "NO NAME" || !crate::text::plausible(text) { String::new() } else { text.to_string() }
+}
+
+/// Whether a table starts with the entry that repeats the media byte.
+fn table_starts(src: &dyn Source, g: &Geometry) -> bool {
+    for i in 0..g.tables.min(2) {
+        let b = read_vec(src, g.table.saturating_add(i * g.table_len), 4);
+        let rest = match g.kind {
+            FsKind::Fat32 => b[1] == 0xFF && b[2] == 0xFF && b[3] & 15 == 15,
+            FsKind::Fat16 => b[1] == 0xFF,
+            _ => b[1] == 0xFF && b[2] == 0xFF,
+        };
+        if b[0] == g.media && rest {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the sector at `at` can be the boot sector of the volume at `base`.
+fn read(src: &dyn Source, at: u64, base: u64, len: u64) -> Option<Geometry> {
+    let b = read_vec(src, at, 512);
+    let room = len.min(src.size().saturating_sub(base));
+    let g = parse(&b, base, room)?;
+    // Each of these is missing on some volume. Two are enough.
+    let jump = b[0] == 0xEB || b[0] == 0xE9;
+    let signed = b[510] == 0x55 && b[511] == 0xAA;
+    let proof = jump as u32 + signed as u32 + table_starts(src, &g) as u32;
+    if proof >= 2 { Some(g) } else { None }
+}
+
+/// Finds the geometry of the volume at `base`. `len` is the room it may take.
+pub fn open(src: &dyn Source, base: u64, len: u64) -> Option<Geometry> {
+    read(src, base, base, len)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::disk::Memory;
+
+    pub fn put16(b: &mut [u8], at: usize, v: u16) {
+        b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    pub fn put32(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Writes a boot sector and the first entries of both tables.
+    /// `kind` is 12, 16 or 32, `per` the sectors of a cluster.
+    pub fn format(disk: &mut [u8], base: usize, kind: u32, per: usize, clusters: usize) {
+        let bits = kind as usize;
+        let table = ((clusters + 2) * bits).div_ceil(8).div_ceil(512);
+        let reserved = if kind == 32 { 32 } else { 1 };
+        let entries = if kind == 32 { 0 } else { 512 };
+        let total = reserved + 2 * table + entries / 16 + clusters * per;
+        let mut b = vec![0u8; 512];
+        b[..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+        b[3..11].copy_from_slice(b"MSDOS5.0");
+        put16(&mut b, 11, 512);
+        b[13] = per as u8;
+        put16(&mut b, 14, reserved as u16);
+        b[16] = 2;
+        put16(&mut b, 17, entries as u16);
+        b[21] = 0xF8;
+        put32(&mut b, 32, total as u32);
+        if kind == 32 {
+            put32(&mut b, 36, table as u32);
+            put32(&mut b, 44, 2);
+            put16(&mut b, 48, 1);
+            put16(&mut b, 50, 6);
+            b[66] = 0x29;
+            b[71..82].copy_from_slice(b"BOOTLABEL  ");
+        } else {
+            put16(&mut b, 22, table as u16);
+            b[38] = 0x29;
+            b[43..54].copy_from_slice(b"NO NAME    ");
+        }
+        b[510] = 0x55;
+        b[511] = 0xAA;
+        disk[base..base + 512].copy_from_slice(&b);
+        if kind == 32 {
+            disk[base + 6 * 512..base + 7 * 512].copy_from_slice(&b);
+        }
+        for i in 0..2 {
+            let at = base + (reserved + i * table) * 512;
+            let start: &[u8] = match kind {
+                32 => &[0xF8, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F],
+                16 => &[0xF8, 0xFF, 0xFF, 0xFF],
+                _ => &[0xF8, 0xFF, 0xFF],
+            };
+            disk[at..at + start.len()].copy_from_slice(start);
+        }
+    }
+
+    #[test]
+    fn knows_the_three_types() {
+        for (kind, per, clusters, fs) in
+            [(12, 1, 2000, FsKind::Fat12), (16, 1, 5000, FsKind::Fat16), (32, 1, 70000, FsKind::Fat32)]
+        {
+            let mut disk = vec![0u8; 40 * 1024 * 1024];
+            format(&mut disk, 1024, kind, per, clusters);
+            let g = open(&Memory { data: disk }, 1024, u64::MAX).unwrap();
+            assert_eq!(g.kind, fs);
+            assert_eq!(g.count as usize, clusters);
+            assert_eq!(g.data - g.base, g.len - clusters as u64 * 512);
+            assert!(g.has(2) && g.has(clusters as u32 + 1) && !g.has(1) && !g.has(clusters as u32 + 2));
+            assert_eq!(g.offset(3), g.data + 512);
+            assert_eq!(g.label, if kind == 32 { "BOOTLABEL" } else { "" });
+        }
+    }
+
+    #[test]
+    fn refuses_other_sectors() {
+        let mut disk = vec![0u8; 4 * 1024 * 1024];
+        format(&mut disk, 0, 16, 1, 5000);
+        let good = Memory { data: disk.clone() };
+        assert!(open(&good, 0, u64::MAX).is_some());
+        // Each of these breaks one field.
+        let changes: [(usize, u8); 8] =
+            [(11, 1), (13, 3), (14, 0), (16, 0), (17, 0), (21, 0x12), (22, 0), (12, 0x20)];
+        for (at, to) in changes {
+            let mut bad = disk.clone();
+            bad[at] = to;
+            if at == 17 {
+                bad[18] = 0;
+            }
+            assert!(open(&Memory { data: bad }, 0, u64::MAX).is_none(), "byte {}", at);
+        }
+        // NTFS: no reserved sectors, no tables, no root entries.
+        let mut ntfs = vec![0u8; 4 * 1024 * 1024];
+        ntfs[..11].copy_from_slice(b"\xEB\x52\x90NTFS    ");
+        put16(&mut ntfs, 11, 512);
+        ntfs[13] = 8;
+        ntfs[21] = 0xF8;
+        ntfs[510] = 0x55;
+        ntfs[511] = 0xAA;
+        assert!(open(&Memory { data: ntfs }, 0, u64::MAX).is_none());
+        // Noise.
+        let mut x = 7u32;
+        for _ in 0..2000 {
+            let mut noise = vec![0u8; 512];
+            for b in noise.iter_mut() {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (x >> 24) as u8;
+            }
+            noise[510] = 0x55;
+            noise[511] = 0xAA;
+            assert!(open(&Memory { data: noise }, 0, u64::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn a_cut_image_keeps_the_clusters_it_has() {
+        let mut disk = vec![0u8; 4 * 1024 * 1024];
+        format(&mut disk, 0, 16, 1, 5000);
+        disk.truncate(1024 * 1024);
+        let g = open(&Memory { data: disk }, 0, u64::MAX).unwrap();
+        assert_eq!(g.len, 1024 * 1024);
+        assert!(g.count < 2048 && g.offset(g.count + 1) < 1024 * 1024);
+    }
+}
