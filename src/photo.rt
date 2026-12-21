@@ -3,6 +3,7 @@
 use crate::carve::Carved;
 use crate::disk::Source;
 use crate::jpeg::{Decoder, Stop};
+use crate::join;
 use crate::kernel::be16;
 use crate::model::Health;
 use crate::ranges::Ranges;
@@ -49,33 +50,20 @@ fn known_segment(b: &[u8]) -> bool {
     names.iter().any(|n| body.starts_with(n))
 }
 
-/// Decodes the image that starts at a byte of the reel, as far as its data makes sense.
-/// Returns the decoder too, which knows what it has seen.
-pub fn walk(reel: &mut Reel, at: usize) -> (Stop, Decoder) {
-    let mut decoder = Decoder::new(at + 2);
-    loop {
-        let stop = decoder.run(&reel.buf, false);
-        if stop != Stop::More {
-            return (stop, decoder);
-        }
-        if !reel.more() {
-            let stop = decoder.run(&reel.buf, true);
-            return (stop, decoder);
-        }
-    }
-}
-
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     let mut reel = Reel::new(src, used, off, end);
-    let (stop, decoder) = walk(&mut reel, 0);
+    let mut decoder = Decoder::new(2);
+    let stop = join::resume(&mut reel, &mut decoder);
     let (size, health) = match stop {
         Stop::End(at) => (at as u64, Health::Good),
-        // What is there of a photo can still be shown, if it has a row of pixels.
+        Stop::Bad(_) if decoder.data_at == 0 => return None,
         Stop::Bad(at) => {
-            if !decoder.has_picture() {
+            let (whole, end) = join::mend(&mut reel, &mut decoder, at);
+            // What is there of a photo can still be shown, if it has a row of pixels.
+            if !whole && !decoder.has_picture() {
                 return None;
             }
-            (at as u64, Health::Partial)
+            (end as u64, if whole { Health::Good } else { Health::Partial })
         }
         Stop::More => return None,
     };
