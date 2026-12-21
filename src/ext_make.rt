@@ -95,6 +95,18 @@ impl Maker {
         raw[40..100].fill(0);
     }
 
+    /// Writes the first group's bitmap of blocks. These and the group's own are in use.
+    pub fn bitmap(&mut self, used: &[u32]) {
+        let mut bits = vec![0u8; BLOCK];
+        let own = 1..5 + (64 * self.inode_size / BLOCK) as u32;
+        for b in own.chain(used.iter().copied()) {
+            bits[(b - 1) as usize / 8] |= 1 << ((b - 1) % 8);
+        }
+        let set = bits.iter().fold(0u32, |sum, b| sum + b.count_ones());
+        self.block(3, &bits);
+        put16(&mut self.data, 2 * BLOCK + 12, (GROUP as u32 - set) as u16);
+    }
+
     /// Writes a file of up to 12 blocks in a row.
     pub fn file(&mut self, ino: u32, block: u32, data: &[u8]) {
         let count = data.len().div_ceil(BLOCK) as u32;

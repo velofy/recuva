@@ -1,7 +1,7 @@
 //! The current state of an ext volume: its live files with their folders.
 
 use crate::ext_dir::{self, KIND_DIR};
-use crate::ext_fs::Fs;
+use crate::ext_fs::{bit, Fs};
 use crate::ext_inode::{Inode, FLAG_EA_INODE, FLAG_INLINE};
 use crate::ext_map::{self, Budget};
 use crate::model::{Found, FsKind, Origin, Sink};
@@ -82,29 +82,6 @@ pub fn table(fs: &Fs, group: u64, count: u32, each: &mut dyn FnMut(u32, &[u8])) 
     }
 }
 
-/// The bitmap of a group's inodes in use, if its count of free ones fits the descriptor's.
-fn inode_bitmap(fs: &Fs, group: u64) -> Option<Vec<u8>> {
-    let g = fs.groups.get(group as usize)?;
-    if !g.current || g.inode_bitmap == 0 {
-        return None;
-    }
-    let bits = fs.block(g.inode_bitmap);
-    let mut free = 0u32;
-    for i in 0..fs.sb.inodes_per_group {
-        if !bit(&bits, i as u64) {
-            free += 1;
-        }
-    }
-    if free == g.free_inodes { Some(bits) } else { None }
-}
-
-pub fn bit(bits: &[u8], index: u64) -> bool {
-    match bits.get((index / 8) as usize) {
-        Some(x) => (*x >> (index % 8)) & 1 != 0,
-        None => false,
-    }
-}
-
 impl State {
     /// Reads the inode tables, and then the folders.
     pub fn read(fs: &Fs, budget: &mut Budget, sink: &mut dyn Sink) -> State {
@@ -129,7 +106,7 @@ impl State {
             if used == 0 {
                 continue;
             }
-            let bits = inode_bitmap(fs, group);
+            let bits = fs.inode_bitmap(group);
             table(fs, group, used, &mut |ino, raw| {
                 let i = Inode::parse(ino, raw);
                 let index = (ino as u64 - 1) % fs.sb.inodes_per_group as u64;

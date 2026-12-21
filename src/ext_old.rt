@@ -5,14 +5,16 @@
 //! folders. An inode number can have had many users, so a name and an inode belong
 //! together only if they were seen at the same time.
 
+use crate::carve;
+use crate::content;
 use crate::ext_dir::{self, KIND_DIR, KIND_FILE};
-use crate::ext_fs::Fs;
+use crate::ext_fs::{bit, Fs};
 use crate::ext_inode::Inode;
 use crate::ext_jbd::Log;
 use crate::ext_map::{self, Budget, Index};
 use crate::ext_scan::{found, lost_folder, Link, Seen, State, NOW, ROOT};
 use crate::kernel::{le16, u8_at};
-use crate::model::{Health, Origin, Sink};
+use crate::model::{Found, Health, Origin, Sink};
 use std::collections::HashMap;
 
 /// What tells one user of an inode number from the next: the generation, and the time of
@@ -311,6 +313,7 @@ impl Old {
     /// Reports the deleted files whose content can be placed: for each user that an inode
     /// number had, the last state that still had its content.
     pub fn report(&mut self, fs: &Fs, state: &mut State, log: Option<&Log>, budget: &mut Budget, sink: &mut dyn Sink) {
+        let mut reuse = Reuse { groups: HashMap::new() };
         let mut all: Vec<u32> = self.versions.keys().copied().collect();
         all.sort();
         for (n, ino) in all.iter().enumerate() {
@@ -335,12 +338,50 @@ impl Old {
                 };
                 let mut f = found(name, path, &v.inode, Origin::Deleted);
                 f.runs = l.runs;
-                if !l.whole {
-                    f.health = Health::Partial;
-                }
+                reuse.grade(fs, &mut f, l.whole);
                 sink.emit(f);
             }
         }
+    }
+}
+
+/// Counts the blocks of deleted files that something uses again. Live files are known to the
+/// scan, but folders, index blocks and the journal are only in the volume's bitmaps.
+struct Reuse {
+    groups: HashMap<u64, Option<Vec<u8>>>,
+}
+
+impl Reuse {
+    fn blocks(&mut self, fs: &Fs, start: u64, count: u64) -> u64 {
+        let mut sum = 0u64;
+        for block in start..start + count {
+            let index = block - fs.sb.first_data;
+            let group = index / fs.sb.blocks_per_group;
+            let bits = self.groups.entry(group).or_insert_with(|| fs.block_bitmap(group));
+            if let Some(bits) = bits {
+                if bit(bits, index % fs.sb.blocks_per_group / fs.sb.cluster) {
+                    sum += 1;
+                }
+            }
+        }
+        sum
+    }
+
+    /// Grades a file, if parts of it are missing or in use. The scan grades the rest.
+    fn grade(&mut self, fs: &Fs, f: &mut Found, whole: bool) {
+        let mut stored = 0u64;
+        let mut reused = 0u64;
+        for r in f.runs.iter().filter(|r| !r.is_hole()) {
+            stored += r.len / fs.sb.block;
+            reused += self.blocks(fs, (r.off - fs.base) / fs.sb.block, r.len / fs.sb.block);
+        }
+        if whole && reused == 0 {
+            return;
+        }
+        let mut head = vec![0u8; f.size.min(4096) as usize];
+        content::read(fs.src, f, 0, &mut head);
+        let gone = head.iter().all(|x| *x == 0) || carve::agrees(&f.ext, &head) == Some(false);
+        f.health = if gone || reused >= stored { Health::Poor } else { Health::Partial };
     }
 }
 
@@ -360,6 +401,7 @@ fn add_version(all: &mut Vec<Version>, inode: Inode, when: u64) {
 mod tests {
     use crate::ext_make::{paths, Catch, Journal, Maker};
     use crate::ext_sb::tests::{put16, put32};
+    use crate::model::Health;
 
     /// Marks an inode as deleted, and keeps its pointers, as ext2 did.
     fn delete(m: &mut Maker, ino: u32) {
@@ -458,5 +500,22 @@ mod tests {
         assert_eq!(paths(&files), vec!["/a.bin deleted"]);
         let runs: Vec<(u64, u64)> = files[0].runs.iter().map(|r| (r.off / 1024, r.len / 1024)).collect();
         assert_eq!(runs, vec![(200, 12), (400, 2)]);
+    }
+
+    #[test]
+    fn sees_blocks_that_a_folder_uses_again() {
+        let mut m = Maker::new(128);
+        m.folder(2, 2, 100, &[(12, 2, "docs")]);
+        m.file(13, 200, &[9u8; 2000]);
+        m.file(14, 210, &[9u8; 2000]);
+        m.file(15, 220, &[9u8; 2000]);
+        m.folder(12, 2, 201, &[]);
+        m.word(210, 0, 7);
+        for ino in [13, 14, 15] {
+            delete(&mut m, ino);
+        }
+        m.bitmap(&[100, 201, 210, 211]);
+        let health: Vec<Health> = Catch::scan(&m.data).iter().map(|f| f.health).collect();
+        assert_eq!(health, vec![Health::Partial, Health::Poor, Health::Unknown]);
     }
 }

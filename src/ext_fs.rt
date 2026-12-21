@@ -10,6 +10,8 @@ use std::collections::HashMap;
 
 /// The group's inode table was never used, and the disk may have anything there.
 pub const INODE_UNINIT: u16 = 1;
+/// The group's bitmap of blocks was never written, because no file has any of them.
+pub const BLOCK_UNINIT: u16 = 2;
 
 /// What a group descriptor says. `inode_table` is 0 if no copy of it makes sense.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +233,43 @@ impl<'a> Fs<'a> {
         })
     }
 
+    /// The bitmap of a group's clusters in use, if its count of free ones fits the
+    /// descriptor's. It is empty if none is.
+    pub fn block_bitmap(&self, group: u64) -> Option<Vec<u8>> {
+        let g = self.groups.get(group as usize)?;
+        if !g.current || g.block_bitmap == 0 {
+            return None;
+        }
+        if g.flags & BLOCK_UNINIT != 0 {
+            return Some(Vec::new());
+        }
+        let bits = self.block(g.block_bitmap);
+        let blocks = (self.sb.blocks - self.sb.group_start(group)).min(self.sb.blocks_per_group);
+        let mut free = 0u32;
+        for i in 0..blocks.div_ceil(self.sb.cluster) {
+            if !bit(&bits, i) {
+                free += 1;
+            }
+        }
+        if free == g.free_blocks { Some(bits) } else { None }
+    }
+
+    /// The bitmap of a group's inodes in use, on the same condition.
+    pub fn inode_bitmap(&self, group: u64) -> Option<Vec<u8>> {
+        let g = self.groups.get(group as usize)?;
+        if !g.current || g.inode_bitmap == 0 {
+            return None;
+        }
+        let bits = self.block(g.inode_bitmap);
+        let mut free = 0u32;
+        for i in 0..self.sb.inodes_per_group as u64 {
+            if !bit(&bits, i) {
+                free += 1;
+            }
+        }
+        if free == g.free_inodes { Some(bits) } else { None }
+    }
+
     /// How many inodes of a group may have been used. Only a volume with checksums keeps
     /// count of those that weren't.
     pub fn used_inodes(&self, group: u64) -> u32 {
@@ -244,6 +283,14 @@ impl<'a> Fs<'a> {
             return all;
         }
         if g.flags & INODE_UNINIT != 0 { 0 } else { all.saturating_sub(g.unused) }
+    }
+}
+
+/// A bit of a bitmap. What is past its end is free.
+pub fn bit(bits: &[u8], index: u64) -> bool {
+    match bits.get((index / 8) as usize) {
+        Some(x) => (*x >> (index % 8)) & 1 != 0,
+        None => false,
     }
 }
 
