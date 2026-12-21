@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget, ◌≡◌, ◌⊎◌
+mod specs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from std.Option use Option, none, some
+
+-- What `kernel::within` promises, in full. An offset that it gives is the volume's base
+-- plus the offset that was asked for, and the whole read lies inside the volume. It gives
+-- none only if the read would pass the volume's end, or its place has no 64-bit offset.
+abbrev pub Inside : (base off len volume : ℕ) → Option ℕ → Type 0
+Inside base off len volume (some at) = (at ≡ base + off) × (off + len ≤ volume)
+Inside base off len volume none = (volume < off + len) ⊎ (2 ^ 64 ≤ base + off)
