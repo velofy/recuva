@@ -18,6 +18,7 @@ mod carve;
 mod carve_doc;
 mod carve_image;
 mod carve_media;
+mod claims;
 mod cli;
 mod content;
 mod crc32;

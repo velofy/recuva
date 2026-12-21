@@ -6,9 +6,10 @@
 
 use crate::apfs_container::{Container, Mapping, Omap, Vol};
 use crate::apfs_files::{self as files, Folders, Layout};
-use crate::apfs_grade::{self as grade, Claims, Owner};
+use crate::apfs_grade::Grader;
 use crate::apfs_node::{self as node, header, Node};
 use crate::apfs_records::{Inode, Records, PRIVATE};
+use crate::claims::{health, Owner};
 use crate::disk::Source;
 use crate::model::{Found, Health, Origin, Sink};
 use crate::ranges::Ranges;
@@ -406,14 +407,14 @@ fn report(src: &dyn Source, c: &Container, known: &mut [Known], seen: &HashSet<u
             }
         }
     }
-    let mut claims = Claims::new(c, known, seen, &Ranges::build(asked));
+    let mut grader = Grader::new(c, known, seen, &Ranges::build(asked));
     for mut f in all {
         if sink.stopped() {
             return;
         }
-        let verdict = claims.check(src, c, &f.at, f.owner);
+        let verdict = grader.check(src, c, &f.at, f.owner);
         if f.file.health == Health::Unknown {
-            f.file.health = grade::health(&verdict, f.file.size, f.at.missing);
+            f.file.health = health(&verdict, f.file.size, f.at.missing);
         }
         sink.emit(f.file);
     }
