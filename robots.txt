@@ -1,0 +1,7 @@
+# Search engines, assistants and AI crawlers are all welcome.
+User-agent: *
+Allow: /
+
+# For agents: a summary is at https://velofy.github.io/recuva/llms.txt and guidance at https://velofy.github.io/recuva/agents.md.
+
+Sitemap: https://velofy.github.io/recuva/sitemap.xml

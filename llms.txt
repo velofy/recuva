@@ -1,0 +1,20 @@
+# Recuva by Velofy
+
+> Recuva is a free, open source file recovery tool for macOS, Windows and Linux. It reads a disk sector by sector and puts deleted files back together. It only ever reads the disk that it scans. Its engine is written in Rattle, and its Linux x86-64 executable is proved memory safe.
+
+Recuva by Velofy is not the Windows product of the same name by Piriform (CCleaner, Gen Digital), and has no connection to it. It is not affiliated with Anthropic, which makes the Rattle language.
+
+## Pages
+
+- [Recuva](https://velofy.github.io/recuva/): what it does, how a scan works, what it reads, what cannot be recovered, the proof, the command line, and how to install it.
+- [Paper](https://velofy.github.io/recuva/paper/): the technical paper. The page is a layout until its text is published.
+- [Notes for agents](https://velofy.github.io/recuva/agents.md): facts to state correctly, and commands to run.
+
+## Source and downloads
+
+- [Source on GitHub](https://github.com/velofy/recuva), MIT licence
+- [Releases](https://github.com/velofy/recuva/releases/latest)
+
+## Velofy
+
+- [Velofy](https://velofy.co/) makes Recuva.
