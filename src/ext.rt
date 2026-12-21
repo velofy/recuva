@@ -70,6 +70,7 @@ pub fn survey(mut fs: Fs, sink: &mut dyn Sink) {
     let mut log = if fs.view == View::Rest { None } else { Log::open(&fs, &mut budget, sink) };
     if let Some(log) = log.as_mut() {
         log.replay(&mut fs);
+        log.mend(&mut fs);
     }
     let mut state = State::read(&fs, &mut budget, sink);
     let mut old = Old::collect(&fs, &mut state, log.as_ref(), &mut budget, sink);

@@ -147,3 +147,52 @@ fn older<'a>(src: &'a dyn Source, hints: &Hints, known: &[Fs], sink: &dyn Sink) 
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::disk::Memory;
+    use crate::ext;
+    use crate::ext_make::{paths, Catch, Journal, Maker};
+
+    /// A volume with a folder and two files.
+    fn filled() -> Maker {
+        let mut m = Maker::new(128);
+        m.folder(2, 2, 100, &[(12, 2, "docs"), (14, 1, "b.txt")]);
+        m.folder(12, 2, 101, &[(13, 1, "a.txt")]);
+        m.file(13, 200, b"a");
+        m.file(14, 201, b"b");
+        m
+    }
+
+    #[test]
+    fn reads_a_volume_from_its_journal_alone() {
+        let mut m = filled();
+        let mut j = Journal::new(&mut m, 1000, 60, 0);
+        j.save_inode(&mut m);
+        let all = [m.copy(1), m.copy(2), m.copy(100), m.copy(101)];
+        j.commit(&mut m, &all);
+        // Both superblocks go, with the descriptors and the root folder.
+        for block in [1u32, 2, 100, 8193, 8194] {
+            m.block(block, &[0xF1u8; 1024]);
+        }
+        assert_eq!(paths(&Catch::harvest(&m.data, &[])), vec!["/b.txt lost", "docs/a.txt lost"]);
+    }
+
+    #[test]
+    fn reads_the_inodes_that_a_new_volume_does_not_use() {
+        let mut m = Maker::new(128);
+        m.folder(2, 2, 150, &[(12, 1, "new.txt")]);
+        m.file(12, 201, b"new");
+        // In the second group, the old volume had a folder and two files. One doesn't add up.
+        m.folder(70, 2, 9001, &[(71, 1, "a.txt"), (72, 1, "b.txt")]);
+        m.file(71, 9002, b"a");
+        m.file(72, 9003, b"b");
+        let at = m.place(72);
+        m.data[at + 28] = 200;
+        let now = ext::probe(&Memory { data: m.data.clone() }, 0, 1 << 30).unwrap();
+        // Without a bitmap that adds up, nothing says that they aren't in use.
+        assert!(Catch::harvest(&m.data, &[now.clone()]).is_empty());
+        m.inode_bitmap(1, &[]);
+        assert_eq!(paths(&Catch::harvest(&m.data, &[now])), vec!["Lost folder 70/a.txt lost"]);
+    }
+}

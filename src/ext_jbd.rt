@@ -3,7 +3,7 @@
 //! circle, so copies from long before the last one are still there.
 
 use crate::disk::{read_vec, Source};
-use crate::ext_fs::Fs;
+use crate::ext_fs::{Fs, View};
 use crate::ext_inode::{Inode, FLAG_EXTENTS};
 use crate::ext_map::{self, Budget};
 use crate::ext_sb::{Super, INCOMPAT_RECOVER};
@@ -289,6 +289,25 @@ impl Log {
         fs.set_newer(newer);
     }
 
+    /// Takes the group descriptors from the log, if the volume's own are written over.
+    pub fn mend(&self, fs: &mut Fs) {
+        if fs.view != View::Old || fs.groups.iter().all(|g| g.inode_table != 0) {
+            return;
+        }
+        let mut newer: HashMap<u64, (u64, bool)> = HashMap::new();
+        for block in fs.first_descriptors() {
+            for k in self.kept.get(&block).map_or(&[][..], |all| all.as_slice()).iter().rev() {
+                if self.data(fs, k).is_some() {
+                    newer.insert(block, (k.off, k.flags & TAG_ESCAPED != 0));
+                    break;
+                }
+            }
+        }
+        if !newer.is_empty() {
+            fs.set_newer(newer);
+        }
+    }
+
     /// Checks the sum at the end of a descriptor block.
     fn tail_fits(&self, fs: &Fs, b: &[u8]) -> bool {
         let end = b.len() - 4;
@@ -508,11 +527,8 @@ mod tests {
         let mut m = Maker::new(128);
         let mut j = Journal::new(&mut m, 1000, 20, 0);
         j.commit(&mut m, &[(300, vec![1u8; BLOCK])]);
+        j.save_inode(&mut m);
         let at = m.place(8);
-        let map = m.data[at + 40..at + 100].to_vec();
-        m.data[1024 + 253] = 1;
-        m.data[1024 + 268..1024 + 328].copy_from_slice(&map);
-        m.data[1024 + 332..1024 + 336].copy_from_slice(&(20 * BLOCK as u32).to_le_bytes());
         m.data[at..at + 128].fill(0);
         assert_eq!(open(&m).1.len(), 1);
     }

@@ -176,6 +176,14 @@ impl<'a> Fs<'a> {
         }
     }
 
+    /// The blocks of the first copy of the group descriptors.
+    pub fn first_descriptors(&self) -> Vec<u64> {
+        let each = self.sb.block / self.sb.desc_size;
+        let count = (self.groups.len() as u64).div_ceil(each);
+        let head = 1024 / self.sb.block;
+        (0..count).map(|i| head + 1 + i).collect()
+    }
+
     /// The places of a block of group descriptors, in the order in which to try them.
     fn descriptor_blocks(&self, index: u64) -> Vec<u64> {
         let sb = &self.sb;

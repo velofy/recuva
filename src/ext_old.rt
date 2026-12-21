@@ -12,7 +12,7 @@ use crate::ext_fs::{bit, Fs};
 use crate::ext_inode::Inode;
 use crate::ext_jbd::Log;
 use crate::ext_map::{self, Budget, Index};
-use crate::ext_scan::{found, lost_folder, Link, Seen, State, NOW, ROOT};
+use crate::ext_scan::{found, lost_folder, Folder, Link, Seen, State, NOW, ROOT};
 use crate::kernel::{le16, u8_at};
 use crate::model::{Found, Health, Origin, Sink};
 use std::collections::{HashMap, HashSet};
@@ -117,7 +117,19 @@ impl Old {
             if let Some(i) = state.inode(ino) {
                 let who = if old.versions.contains_key(&ino) { Some(id(i)) } else { None };
                 if let Some(s) = old.name_of(ino, i.is_dir(), who) {
-                    state.add_link(s.link.clone());
+                    let link = s.link.clone();
+                    let mut parent = link.parent;
+                    state.add_link(link);
+                    // The folder itself may be gone, and its name still known.
+                    while parent != ROOT && !state.folders.contains_key(&parent) {
+                        let up = match old.name_of(parent, true, old.id_at(parent, NOW)) {
+                            Some(s) => Folder { parent: s.link.parent, name: s.link.name.clone() },
+                            None => break,
+                        };
+                        let next = up.parent;
+                        state.folders.insert(parent, up);
+                        parent = next;
+                    }
                 }
             }
         }
@@ -176,9 +188,11 @@ impl Old {
         }
     }
 
-    /// Keeps a name, if an old state of an inode may need it.
+    /// Keeps a name, if an old state of an inode may need it. Any folder may be needed for a
+    /// path.
     fn add_name(&mut self, s: Seen) {
-        if !self.versions.contains_key(&s.link.child) && !self.nameless.contains(&s.link.child) {
+        let ino = s.link.child;
+        if s.link.kind != KIND_DIR && !self.versions.contains_key(&ino) && !self.nameless.contains(&ino) {
             return;
         }
         let all = self.names.entry(s.link.child).or_default();
