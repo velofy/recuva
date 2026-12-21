@@ -1,5 +1,5 @@
 // The first screen: which disk to look at, and how.
-import { box, button, get, h, icon, post, say, size, span, tool } from './core.js';
+import { box, button, get, h, icon, post, say, size, span, tool, typeset } from './core.js';
 import { pick } from './files.js';
 import { results } from './results.js';
 import { show, state } from './shell.js';
@@ -14,26 +14,29 @@ function group(all) {
     const parts = inside(disk).map(part => {
       // On a Mac, a partition can hold a container, which holds the volumes that have names.
       const box = all.find(x => x.kind === 'container' && x.parent === part.path);
-      const vols = box ? inside(box).filter(v => !/s\d+s\d+$/.test(v.path)) : [part];
-      const named = vols.filter(v => !OWN.test(v.name) && !v.mount.startsWith('/System/'));
-      const first = named.find(v => v.mount) || named[0];
+      const held = box ? inside(box) : [part];
+      // A snapshot of a volume isn't another one. The system's Data volume is a part of the one before it.
+      const named = held.filter(v => !/s\d+s\d+$/.test(v.path) && !OWN.test(v.name) && v.mount !== '/System/Volumes/Data');
+      const first = named[0];
+      const mount = held.find(v => v.mount === '/') || named.find(v => v.mount && !v.mount.startsWith('/System/'));
       const bare = !box && !part.fs && !part.mount;
       return {
         path: (box || part).path,
         name: first && !bare ? named.map(v => v.name).join(', ') : `Partition ${part.path.match(/\d+$/)?.[0] || ''}`,
         fs: box ? 'APFS' : part.fs,
-        mount: first?.mount || '',
+        mount: mount?.mount || '',
         size: part.size,
         disk,
         small: box ? !first : bare && part.size < 8e9 && inside(disk).length > 1,
       };
     });
     return { disk, parts, whole: { path: disk.path, name: 'Whole disk', fs: disk.fs, mount: disk.mount, size: disk.size, disk, whole: true } };
-  }).sort((a, b) => b.disk.removable - a.disk.removable);
+  }).sort((a, b) => mounted(a.disk) - mounted(b.disk) || b.disk.removable - a.disk.removable);
 }
 
 const title = d => d.model || d.name;
-const what = d => `${d.removable ? 'External' : 'Internal'} ${d.ssd ? 'SSD' : 'disk'}`;
+const mounted = d => d.model === 'Disk Image';
+const what = d => (mounted(d) ? 'Open disk image' : `${d.removable ? 'External' : 'Internal'} ${d.ssd ? 'SSD' : 'disk'}`);
 
 /** How long reading all of it may take. It is a guess from the kind of drive. */
 function guess(s) {
