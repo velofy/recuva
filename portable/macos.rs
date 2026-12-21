@@ -76,6 +76,8 @@ pub fn devices() -> Vec<Device> {
                 let whole = value(&info, "WholeDisk") == "true";
                 let ssd = value(&info, "SolidState") == "true";
                 let parent = value(&info, "ParentWholeDisk");
+                // macOS shows an APFS container as a disk of its own. It is on a partition.
+                let store = if whole { value(&info, "APFSPhysicalStore") } else { String::new() };
                 Device {
                     path: format!("/dev/r{}", name),
                     name: match value(&info, "VolumeName") {
@@ -84,10 +86,18 @@ pub fn devices() -> Vec<Device> {
                     },
                     model: value(&info, "MediaName"),
                     size: value(&info, "Size").parse().unwrap_or(0),
-                    kind: if whole { "disk".into() } else { "partition".into() },
-                    fs: value(&info, "FilesystemName"),
+                    kind: match (whole, store.is_empty()) {
+                        (true, true) => "disk".into(),
+                        (true, false) => "container".into(),
+                        _ => "partition".into(),
+                    },
+                    fs: if store.is_empty() { value(&info, "FilesystemName") } else { "APFS".into() },
                     mount: value(&info, "MountPoint"),
-                    parent: if whole || parent.is_empty() { String::new() } else { format!("/dev/r{}", parent) },
+                    parent: match (whole, store.is_empty(), parent.is_empty()) {
+                        (true, false, _) => format!("/dev/r{store}"),
+                        (false, _, false) => format!("/dev/r{parent}"),
+                        _ => String::new(),
+                    },
                     removable: value(&info, "RemovableMediaOrExternalDevice") == "true"
                         || value(&info, "Internal") == "false",
                     ssd,

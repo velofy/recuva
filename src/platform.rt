@@ -11,7 +11,7 @@ pub struct Device {
     pub name: String,
     pub model: String,
     pub size: u64,
-    /// `disk`, `partition` or `image`.
+    /// `disk`, `partition`, or `container` for an APFS container, which macOS shows as a disk.
     pub kind: String,
     /// What the system says it holds, such as `ext4`, or an empty string.
     pub fs: String,
