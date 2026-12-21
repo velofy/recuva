@@ -1,7 +1,12 @@
 //! Builds NTFS structures for tests.
 
+use crate::disk::Memory;
 use crate::model::Run;
 use crate::ntfs_mft::Boot;
+use crate::ntfs_record::{reference, DATA, ROOT};
+
+/// When the test volumes were formatted.
+pub const MADE: i64 = 1_600_000_000;
 
 /// Unix seconds to 100 ns steps since 1601.
 fn stamp(t: i64) -> u64 {
@@ -179,4 +184,71 @@ pub fn boot(at: &Boot) -> Vec<u8> {
     b[0x44] = small(4096);
     put(&mut b, 510, &[0x55, 0xAA]);
     b
+}
+
+/// A disk with a volume on it.
+pub struct Disk {
+    pub data: Vec<u8>,
+    pub boot: Boot,
+}
+
+impl Disk {
+    /// 4 MB of 1 KB clusters, 1 MB into the disk, with records for 64 files.
+    pub fn small() -> Disk {
+        let boot =
+            Boot { base: 1 << 20, sector: 512, cluster: 1024, record: 1024, sectors: 8191, mft: 16, mirror: 2000 };
+        Disk::new((1 << 20) + (4 << 20), boot)
+    }
+
+    /// Writes the boot sector and its copy.
+    pub fn new(size: usize, at: Boot) -> Disk {
+        let mut out = Disk { data: vec![0u8; size], boot: at };
+        let b = boot(&at);
+        put(&mut out.data, at.base as usize, &b);
+        put(&mut out.data, (at.base + at.bytes()) as usize, &b);
+        out
+    }
+
+    pub fn put(&mut self, lcn: u64, bytes: &[u8]) {
+        put(&mut self.data, self.boot.place(lcn) as usize, bytes);
+    }
+
+    /// Writes a record into the file table, which is in one piece, and into its copy.
+    pub fn record(&mut self, number: u64, bytes: &[u8]) {
+        let at = number as usize * self.boot.record;
+        put(&mut self.data, self.boot.place(self.boot.mft) as usize + at, bytes);
+        if number < 4 {
+            put(&mut self.data, self.boot.place(self.boot.mirror) as usize + at, bytes);
+        }
+    }
+
+    /// Writes a file with one name. `flags` are the record's: 1 is in use, 2 is a directory.
+    pub fn file(&mut self, number: u64, seq: u16, flags: u16, parent: u64, title: &str, content: &[Vec<u8>]) {
+        let mut attrs = vec![standard(MADE + 100, MADE + 200), name(parent, title, 1, flags & 2 != 0)];
+        attrs.extend_from_slice(content);
+        let b = record(self.boot.record, number, seq, flags, 0, &attrs);
+        self.record(number, &b);
+    }
+
+    /// Writes the volume's own records, for a file table of 64.
+    pub fn system(&mut self, label: &str) {
+        let root = reference(ROOT, 5);
+        let cs = self.boot.cluster;
+        let size = 64 * self.boot.record as u64;
+        let table = stored(DATA, "", 0, 0, 0, &[Run::new(self.boot.mft, size / cs)], size, size, cs);
+        let copy = stored(DATA, "", 0, 0, 0, &[Run::new(self.boot.mirror, 4096 / cs)], 4096, 4096, cs);
+        for (n, title, extra) in
+            [(0, "$MFT", table), (1, "$MFTMirr", copy), (3, "$Volume", resident(0x60, "", &utf16(label)))]
+        {
+            let attrs = [standard(MADE, MADE), name(root, title, 3, false), extra];
+            let b = record(self.boot.record, n, n.max(1) as u16, 1, 0, &attrs);
+            self.record(n, &b);
+        }
+        let b = record(self.boot.record, ROOT, 5, 3, 0, &[standard(MADE, MADE), name(root, ".", 3, true)]);
+        self.record(ROOT, &b);
+    }
+
+    pub fn source(&self) -> Memory {
+        Memory { data: self.data.clone() }
+    }
 }
