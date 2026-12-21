@@ -7,6 +7,7 @@
 
 use crate::entropy::{self, Bits, Huffman};
 use crate::kernel::be16;
+use std::sync::Arc;
 
 /// Why the decoder stopped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,13 +67,13 @@ impl Frame {
 /// What a scan covers.
 #[derive(Clone, Copy, Debug)]
 pub struct Scan {
-    count: usize,
+    pub count: usize,
     /// Indexes of its components, with their DC and AC tables.
-    parts: [(usize, usize, usize); 4],
-    from: u32,
+    pub parts: [(usize, usize, usize); 4],
+    pub from: u32,
     to: u32,
     /// Whether earlier scans gave this band's high bits already.
-    refines: bool,
+    pub refines: bool,
     low: u32,
     /// Units in a row, and in all. A unit is an MCU, or a block if there is one component.
     pub across: usize,
@@ -93,7 +94,7 @@ pub struct State {
     restart: u8,
 }
 
-const BETWEEN: usize = usize::MAX;
+pub const BETWEEN: usize = usize::MAX;
 /// The most bytes that a unit can take, so that it is never cut by the end of the buffer.
 const MARGIN: usize = 8 * 1024;
 /// How far apart the states are kept.
@@ -114,8 +115,8 @@ pub struct Mark {
 struct Tables {
     /// The first quantizer of each table.
     quant: [i32; 4],
-    dc: [Option<Huffman>; 4],
-    ac: [Option<Huffman>; 4],
+    dc: [Option<Arc<Huffman>>; 4],
+    ac: [Option<Arc<Huffman>>; 4],
     every: u32,
 }
 
@@ -134,6 +135,19 @@ pub struct Decoder {
     undo_from: usize,
     /// Whether the undo list has to stay whole, since a trial has to be taken back.
     trying: bool,
+    /// Whether to keep the state in front of each unit in `before`.
+    tight: bool,
+    before: State,
+    before_undo: usize,
+    /// Whether a segment has changed the tables.
+    changed: bool,
+    /// Whether to refuse stray bytes in front of the EOI marker: the pieces of an image are
+    /// proved by how exactly it ends.
+    pub strict: bool,
+    /// Where the first marker behind SOI is.
+    start: usize,
+    /// Where the last segment that made sense starts.
+    pub segment_at: usize,
     /// Where the first scan's data starts, or 0.
     pub data_at: usize,
 }
@@ -153,11 +167,19 @@ impl Decoder {
             undo: Vec::new(),
             undo_from: 0,
             trying: false,
+            tight: false,
+            before: state,
+            before_undo: 0,
+            changed: false,
+            strict: false,
+            start: at,
+            segment_at: at,
             data_at: 0,
         }
     }
 
-    /// Goes on from the current state. `whole` says that `buf` won't grow any more.
+    /// Goes on from the current state. `whole` says that `buf` won't grow any more. After
+    /// `Bad`, the state's unit is the one that couldn't be read.
     pub fn run(&mut self, buf: &[u8], whole: bool) -> Stop {
         loop {
             let stop = if self.state.unit == BETWEEN { self.segment(buf, whole) } else { self.units(buf, whole) };
@@ -171,6 +193,10 @@ impl Decoder {
     fn segment(&mut self, buf: &[u8], whole: bool) -> Option<Stop> {
         let mut at = self.state.bits.at;
         let start = at;
+        if self.tight {
+            self.before = self.state;
+            self.before_undo = self.undo.len();
+        }
         if at + 4 > buf.len() && !whole {
             return Some(Stop::More);
         }
@@ -208,6 +234,7 @@ impl Decoder {
             Some(b) => b,
             None => return Some(if whole { Stop::Bad(buf.len()) } else { Stop::More }),
         };
+        self.changed |= matches!(marker, 0xC4 | 0xDB | 0xDD);
         let fine = match marker {
             0xC4 => self.read_huffman(body),
             0xC8 | 0xCC => true,
@@ -223,6 +250,7 @@ impl Decoder {
         if !fine {
             return Some(Stop::Bad(at));
         }
+        self.segment_at = at;
         self.state.bits = Bits::new(end);
         None
     }
@@ -233,6 +261,88 @@ impl Decoder {
             Some(f) => f.planes.iter().all(|p| p.done),
             None => false,
         }
+    }
+
+    /// The number of the current scan, counted from 0.
+    pub fn scan_number(&self) -> usize {
+        self.history.len().saturating_sub(1)
+    }
+
+    /// The quantizer of a component's mean.
+    pub fn quantizer(&self, which: usize) -> i32 {
+        match &self.frame {
+            Some(f) => self.tables.quant[f.planes[which].quant & 3],
+            None => 1,
+        }
+    }
+
+    /// How much the units from `from` to `to` differ in brightness from the ones above them, as a
+    /// sum of steps. Units of the first row have nothing above them, and don't count. Returns
+    /// the sum and how many units it has.
+    pub fn roughness(&self, from: usize, to: usize) -> (u64, u64) {
+        let (scan, frame) = match (&self.scan, &self.frame) {
+            (Some(s), Some(f)) if s.from == 0 => (s, f),
+            _ => return (0, 0),
+        };
+        let from = from.max(scan.across);
+        let to = to.min(scan.units);
+        let mut sum = 0u64;
+        for i in 0..scan.count {
+            let which = scan.parts[i & 3].0;
+            let p = &frame.planes[which];
+            let (h, v) = if scan.count == 1 { (1, 1) } else { (p.h, p.v) };
+            let mut part = 0u64;
+            for unit in from..to {
+                let start = unit / scan.across * v * p.across + unit % scan.across * h;
+                for x in start..start + h {
+                    if let (Some(a), Some(b)) = (p.mean.get(x), p.mean.get(x - p.across)) {
+                        part += (*a as i32 - *b as i32).unsigned_abs() as u64;
+                    }
+                }
+            }
+            sum += part * self.quantizer(which) as u64 / h as u64;
+        }
+        (sum / 8, to.saturating_sub(from) as u64)
+    }
+
+    /// How much the coefficients that a progressive scan adds to each block are like those of the
+    /// block above it, for units from `from` to `to`.
+    pub fn kinship(&self, from: usize, to: usize) -> Kinship {
+        let (scan, frame) = match (&self.scan, &self.frame) {
+            (Some(s), Some(f)) if s.from > 0 => (s, f),
+            _ => return Kinship { from, sums: Vec::new() },
+        };
+        let row = scan.across;
+        let from = from.max(row);
+        let start = from - row;
+        let mut new = vec![0u8; to.min(scan.units).saturating_sub(start)];
+        let which = scan.parts[0].0;
+        let p = &frame.planes[which];
+        let mask = entropy::band(scan.from, scan.to);
+        for (plane, block, old) in self.undo[self.undo_from.min(self.undo.len())..].iter().rev() {
+            if *plane as usize != which {
+                continue;
+            }
+            let unit = *block as usize / p.across * row + *block as usize % p.across;
+            if unit < start {
+                break;
+            }
+            if unit - start < new.len() {
+                new[unit - start] = (p.seen[*block as usize] & !*old & mask).count_ones() as u8;
+            }
+        }
+        let away = row / 3;
+        let mut sums = vec![(0u32, 0u32)];
+        let (mut near, mut far) = (0u32, 0u32);
+        for i in row..new.len() {
+            // A block in the row above, a third of the row to the right, or around its end.
+            let turn = if (start + i) % row + away < row { row } else { 2 * row };
+            let other = (i + away).saturating_sub(turn);
+            near += new[i].abs_diff(new[i - row]) as u32;
+            far += new[i].abs_diff(new[other]) as u32;
+            sums.push((near, far));
+        }
+        Kinship { from, sums }
     }
 
     /// Whether at least one row of units was read, so that there is something to show.
@@ -256,10 +366,10 @@ impl Decoder {
             if kind & 0x0F > 3 || kind >> 4 > 1 {
                 return false;
             }
-            let table = Huffman::new(counts, symbols);
-            if table.is_none() {
-                return false;
-            }
+            let table = match Huffman::new(counts, symbols) {
+                Some(t) => Some(Arc::new(t)),
+                None => return false,
+            };
             let slot = (kind & 3) as usize;
             if kind >> 4 == 0 {
                 self.tables.dc[slot] = table;
@@ -454,6 +564,10 @@ impl Decoder {
         let every = self.tables.every;
         let mut s = self.state;
         loop {
+            if self.tight && s.bits.real() {
+                self.before = s;
+                self.before_undo = self.undo.len();
+            }
             if !whole && s.bits.at + MARGIN > buf.len() {
                 self.state = s;
                 return Some(Stop::More);
@@ -464,10 +578,13 @@ impl Decoder {
             if every > 0 && s.left == 0 {
                 match restart(&mut s, buf) {
                     Some(()) => s.left = every,
-                    None => return Some(Stop::Bad(s.bits.at)),
+                    None => {
+                        self.state = s;
+                        return Some(Stop::Bad(s.bits.at));
+                    }
                 }
             }
-            if s.bits.at >= self.next_mark {
+            if s.bits.at >= self.next_mark && s.bits.real() {
                 self.marks.push(Mark { state: s, scan: number, undo: self.undo.len() });
                 self.next_mark = ((s.bits.at + EARLY) / APART + 1) * APART - EARLY;
             }
@@ -487,6 +604,7 @@ impl Decoder {
                 }
             };
             if !fine || s.bits.overrun() {
+                self.state = s;
                 return Some(Stop::Bad(s.bits.at));
             }
             s.unit += n;
@@ -497,8 +615,8 @@ impl Decoder {
             Some(at) if buf.get(at) == Some(&0xFF) => at,
             // Some cameras leave a few bytes in front of the EOI marker.
             _ => match stray_end(buf, near) {
-                Some(at) => at,
-                None => return Some(Stop::Bad(near)),
+                Some(at) if !self.strict => at,
+                _ => return Some(Stop::Bad(near)),
             },
         };
         self.state = State { bits: Bits::new(at), unit: BETWEEN, ..s };
@@ -521,30 +639,159 @@ impl Decoder {
         Some(if whole { Stop::Bad(at) } else { Stop::More })
     }
 
+    /// Goes back to the last mark in front of a byte, and decodes up to the last unit that
+    /// ends in front of it. If the marks don't reach back that far, it starts over. Returns
+    /// false if no scan starts in front of the byte.
+    pub fn stand_before(&mut self, buf: &[u8], at: usize) -> bool {
+        match self.marks.iter().rev().find(|m| m.state.bits.at <= at) {
+            Some(m) => {
+                let mark = *m;
+                self.back_to(&mark);
+            }
+            None if self.data_at > 0 && self.data_at < at => {
+                let strict = self.strict;
+                *self = Decoder::new(self.start);
+                self.strict = strict;
+            }
+            None => return false,
+        }
+        self.tight = true;
+        self.run(&buf[..at.min(buf.len())], true);
+        self.tight = false;
+        let undo = self.before_undo;
+        self.take_back(undo);
+        self.state = self.before;
+        true
+    }
+
+    /// Goes on from the current state in another buffer, and then forgets that it did. The
+    /// buffer starts with the byte that the state would read next. `each` is asked after
+    /// every piece whether to go on, and gives more bytes.
+    pub fn try_on(&mut self, buf: &mut Vec<u8>, more: &mut dyn FnMut(&Decoder, &mut Vec<u8>) -> bool) -> Trial {
+        let state = self.state;
+        let (scan, undo, history, marks) = (self.scan, self.undo.len(), self.history.len(), self.marks.len());
+        // Between scans, segments may have changed the tables since the last scan.
+        let tables = if state.unit == BETWEEN { Some(self.tables.clone()) } else { None };
+        self.trying = true;
+        self.changed = false;
+        self.state.bits.at = 0;
+        self.next_mark = usize::MAX;
+        let stop = loop {
+            let stop = self.run(buf, false);
+            if stop != Stop::More {
+                break stop;
+            }
+            let had = buf.len();
+            if !more(self, buf) {
+                break Stop::More;
+            }
+            if buf.len() == had {
+                break self.run(buf, true);
+            }
+        };
+        let unit = if self.history.len() > history { usize::MAX } else { self.state.unit };
+        let at = self.state.bits.at;
+        self.trying = false;
+        self.scan = scan;
+        let rough = match scan {
+            Some(s) if state.unit != BETWEEN => self.roughness(state.unit, unit.min(state.unit + s.across)),
+            _ => (0, 0),
+        };
+        let kin = match scan {
+            Some(s) if state.unit != BETWEEN && s.from > 0 => {
+                let to = unit.min(state.unit.saturating_add(s.across * 24));
+                self.kinship(state.unit, to).between(state.unit, to)
+            }
+            _ => None,
+        };
+        let scans = self.history.len() - history;
+        let trial = Trial { stop, at, unit, scans, rough, kin };
+        self.take_back(undo);
+        if self.history.len() > history || self.changed {
+            self.history.truncate(history);
+            self.restore_tables();
+        }
+        if let Some(t) = tables {
+            self.tables = t;
+        }
+        self.scan = scan;
+        self.state = state;
+        self.marks.truncate(marks);
+        trial
+    }
+
     /// Goes back to a mark. The marks after it are dropped.
     pub fn back_to(&mut self, mark: &Mark) {
-        let frame = match &mut self.frame {
-            Some(f) => f,
-            None => return,
-        };
-        while self.undo.len() > mark.undo {
-            if let Some((plane, block, old)) = self.undo.pop() {
-                frame.planes[plane as usize].seen[block as usize] = old;
+        self.take_back(mark.undo);
+        self.history.truncate(mark.scan + 1);
+        self.restore_tables();
+        self.state = mark.state;
+        self.marks.retain(|m| m.state.bits.at < mark.state.bits.at);
+        self.next_mark = mark.state.bits.at;
+        self.undo_from = self.undo_from.min(self.undo.len());
+    }
+
+    /// Drops the marks behind a byte, since what comes there has changed.
+    pub fn forget_behind(&mut self, at: usize) {
+        self.marks.retain(|m| m.state.bits.at <= at);
+        self.next_mark = self.next_mark.min(at);
+    }
+
+    /// Undoes changes of `seen`, down to a length of the undo list.
+    fn take_back(&mut self, to: usize) {
+        if let Some(frame) = &mut self.frame {
+            while self.undo.len() > to {
+                if let Some((plane, block, old)) = self.undo.pop() {
+                    frame.planes[plane as usize].seen[block as usize] = old;
+                }
             }
         }
-        self.history.truncate(mark.scan + 1);
-        if let Some((tables, scan, had)) = self.history.last() {
+    }
+
+    /// Sets the tables and the scan that the last scan of the history started with.
+    fn restore_tables(&mut self) {
+        if let (Some(frame), Some((tables, scan, had))) = (&mut self.frame, self.history.last()) {
             self.tables = tables.clone();
             self.scan = Some(*scan);
             for (i, p) in frame.planes.iter_mut().enumerate() {
                 p.done = *had >> i & 1 == 1;
             }
         }
-        self.state = mark.state;
-        self.marks.retain(|m| m.state.bits.at < mark.state.bits.at);
-        self.next_mark = mark.state.bits.at;
-        self.undo_from = self.undo_from.min(self.undo.len());
     }
+}
+
+/// Sums of the differences between each block's count of new coefficients and that of the block
+/// above it, and that of a block of the same row that is far from it.
+pub struct Kinship {
+    from: usize,
+    sums: Vec<(u32, u32)>,
+}
+
+impl Kinship {
+    /// The first sum over the second for a range of units. In a picture that goes on it is
+    /// below 1, since blocks are like their neighbours. In noise it is 1.
+    pub fn between(&self, from: usize, to: usize) -> Option<f64> {
+        let last = self.sums.len().checked_sub(1)?;
+        let a = self.sums[from.saturating_sub(self.from).min(last)];
+        let b = self.sums[to.saturating_sub(self.from).min(last)];
+        if b.1 < a.1 + 200 { None } else { Some((b.0 - a.0) as f64 / (b.1 - a.1) as f64) }
+    }
+}
+
+/// How far a trial came.
+#[derive(Clone, Copy, Debug)]
+pub struct Trial {
+    pub stop: Stop,
+    /// The byte of the trial's buffer that it stopped at.
+    pub at: usize,
+    /// The unit that it stopped at, or `usize::MAX` if it went on into another scan.
+    pub unit: usize,
+    /// How many more scans it has started.
+    pub scans: usize,
+    /// The roughness of its first rows of units.
+    pub rough: (u64, u64),
+    /// The kinship of its first rows.
+    pub kin: Option<f64>,
 }
 
 /// How far before a stretch's end its last mark is taken, at least.
