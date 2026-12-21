@@ -191,6 +191,8 @@ mod sha256;
 mod sqlite;
 #[path = "../src/tape.rt"]
 mod tape;
+#[path = "../src/tar.rt"]
+mod tar;
 #[path = "../src/text.rt"]
 mod text;
 #[path = "../src/view.rt"]

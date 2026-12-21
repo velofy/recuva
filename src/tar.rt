@@ -1,0 +1,132 @@
+//! TAR archives (POSIX ustar, and the GNU and pax forms): headers of 512 bytes with a checksum.
+
+use crate::carve::Carved;
+use crate::disk::{read_vec, Source};
+use crate::join::{follow, made, Rules, Step, Walk};
+use crate::kernel::be64;
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+
+pub fn starts(b: &[u8]) -> bool {
+    b.get(257..262) == Some(b"ustar") && size(b).is_some()
+}
+
+/// A number in octal digits.
+fn octal(b: &[u8]) -> Option<u64> {
+    let mut n = 0u64;
+    let mut any = false;
+    for x in b.iter() {
+        match x {
+            b'0'..=b'7' => {
+                n = n.checked_mul(8)?.checked_add((x - b'0') as u64)?;
+                any = true;
+            }
+            b' ' | 0 if any => break,
+            b' ' => {}
+            _ => return None,
+        }
+    }
+    if any { Some(n) } else { None }
+}
+
+/// The size of a member's content, if this is a header whose checksum fits.
+fn size(b: &[u8]) -> Option<u64> {
+    let b = b.get(..512)?;
+    let mut sum = 8 * 32u64;
+    for (i, x) in b.iter().enumerate() {
+        if !(148..156).contains(&i) {
+            sum += *x as u64;
+        }
+    }
+    if octal(&b[148..156]) != Some(sum) {
+        return None;
+    }
+    // Sizes of 8 GB and more are in binary, with the first bit set.
+    if b[124] == 0x80 { Some(be64(b, 128)) } else { octal(&b[124..136]) }
+}
+
+#[derive(Clone)]
+struct Members {
+    at: u64,
+    count: u64,
+}
+
+impl Walk for Members {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        let b = w.at(self.at, 1024);
+        if self.count > 0 && b.iter().all(|x| *x == 0) {
+            // Two empty blocks end it, and most programs fill up 10240 bytes with more of them.
+            self.at += 1024;
+            let full = self.at.next_multiple_of(10240);
+            let rest = w.tape.vec(self.at, (full - self.at) as usize);
+            if rest.len() as u64 == full - self.at && rest.iter().all(|x| *x == 0) {
+                self.at = full;
+            }
+            return Step::End;
+        }
+        let next = match size(b) {
+            Some(n) => self.at.saturating_add(512).saturating_add(n.saturating_add(511) / 512 * 512),
+            None => return Step::Bad,
+        };
+        if next > w.len() {
+            return Step::Bad;
+        }
+        self.at = next;
+        self.count += 1;
+        Step::More
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    // Every member starts a sector. If one before this leads here, this isn't the first.
+    let back = off.min(1 << 20);
+    let before = read_vec(src, off - back, back as usize);
+    for (i, b) in before.chunks_exact(512).enumerate() {
+        if b[257..262] == *b"ustar" && size(b).is_some_and(|n| (i as u64 + 1) * 512 + n.next_multiple_of(512) == back) {
+            return None;
+        }
+    }
+    let mut w = Window::new(Tape::new(src, off, end));
+    let mut walk = Members { at: 0, count: 0 };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 128 << 20, steps: 1, weak: false });
+    if walk.count == 0 {
+        return None;
+    }
+    made(&w, walk.at, path, used, "tar", String::new(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    #[test]
+    fn members_and_padding() {
+        let mut file: Vec<u8> = Vec::new();
+        for i in 0..6u8 {
+            let mut head = vec![0u8; 512];
+            head[0] = b'a' + i;
+            head[124..135].copy_from_slice(b"00000011610");
+            head[148..156].fill(b' ');
+            head[257..263].copy_from_slice(b"ustar\0");
+            let sum: u32 = head.iter().map(|x| *x as u32).sum();
+            head[148..155].copy_from_slice(format!("{:06o}\0", sum).as_bytes());
+            file.extend(head);
+            file.resize(file.len() + 5000, b'x');
+            file.resize(file.len().next_multiple_of(512), 0);
+        }
+        file.resize((file.len() + 1024).next_multiple_of(10240), 0);
+        let mut data = file.clone();
+        data.resize(65536, 0x99);
+        assert!(starts(&data));
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((c.runs[0], c.size, c.health), (Run::new(0, file.len() as u64), file.len() as u64, Health::Good));
+        // The second member is not another archive.
+        assert!(carve(&src, 5632, src.size(), &Ranges::new()).is_none());
+    }
+}
