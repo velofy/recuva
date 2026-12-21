@@ -7,6 +7,14 @@ use crate::ranges::Ranges;
 const FIRST: u64 = 64 * 1024;
 const MOST: u64 = 1024 * 1024;
 
+/// The part of a reel that a splice took off.
+pub struct Rest {
+    at: usize,
+    bytes: Vec<u8>,
+    runs: Vec<Run>,
+    next: u64,
+}
+
 pub struct Reel<'a> {
     pub src: &'a dyn Source,
     pub used: &'a Ranges,
@@ -70,12 +78,41 @@ impl<'a> Reel<'a> {
         self.next + left
     }
 
-    /// Drops the bytes from `at` on, and goes on at another place of the disk.
-    pub fn splice(&mut self, at: usize, next: u64) {
+    /// Whether one of the first `len` bytes came from a place of the disk.
+    pub fn holds(&self, len: usize, place: u64) -> bool {
+        let mut left = len as u64;
+        for run in self.runs.iter() {
+            if place >= run.off && place < run.off + run.len.min(left) {
+                return true;
+            }
+            left -= run.len.min(left);
+        }
+        false
+    }
+
+    /// Drops the bytes from `at` on, and goes on at another place of the disk. Returns what
+    /// was dropped, for `put_back`.
+    pub fn splice(&mut self, at: usize, next: u64) -> Rest {
+        let at = at.min(self.buf.len());
+        let old = Rest { at, bytes: self.buf[at..].to_vec(), runs: std::mem::take(&mut self.runs), next: self.next };
         self.buf.truncate(at);
-        self.runs = self.runs(self.buf.len() as u64);
+        let mut left = at as u64;
+        for run in old.runs.iter() {
+            let len = run.len.min(left);
+            push_run(&mut self.runs, Run::new(run.off, len));
+            left -= len;
+        }
         self.next = next;
         self.step = FIRST;
+        old
+    }
+
+    /// Undoes a splice.
+    pub fn put_back(&mut self, old: Rest) {
+        self.buf.truncate(old.at);
+        self.buf.extend_from_slice(&old.bytes);
+        self.runs = old.runs;
+        self.next = old.next;
     }
 
     /// Where the first `size` bytes are on the disk.
@@ -113,9 +150,13 @@ mod tests {
         assert_eq!(reel.place(80895), 81919);
         assert_eq!(reel.place(80896), 86016);
         assert_eq!(reel.runs(81000), vec![Run::new(1024, 80896), Run::new(86016, 104)]);
-        // A splice into the middle forgets what came after it.
-        reel.splice(4096, 0);
+        // A splice into the middle takes off what came after it, until it is put back.
+        let (len, last) = (reel.buf.len(), reel.buf[reel.buf.len() - 1]);
+        let old = reel.splice(4096, 0);
         assert_eq!(reel.runs(1 << 20), vec![Run::new(1024, 4096)]);
         assert!(reel.more() && reel.buf[4096] == 0);
+        reel.put_back(old);
+        assert_eq!((reel.buf.len(), reel.buf[len - 1]), (len, last));
+        assert_eq!(reel.runs(81000), vec![Run::new(1024, 80896), Run::new(86016, 104)]);
     }
 }
