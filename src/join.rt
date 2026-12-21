@@ -356,18 +356,14 @@ pub fn settle(w: &mut Window, path: &mut Path, from: u64, size: u64, rules: &Rul
         return;
     }
     let mut buf = vec![0u8; 4096];
-    w.tape.read(first - 4096, &mut buf);
-    let own = [spread(&buf)];
-    let mut at = first;
-    let mut foreign = false;
-    while at < last && !foreign {
-        w.tape.read(at, &mut buf);
-        foreign = strange(&buf, w.tape.place(at), &own, rules.used) >= SURE;
-        at += 4096;
+    let mut own: Vec<[i64; 16]> = Vec::new();
+    for i in 0..3 {
+        w.tape.read(first - 4096 + i * 4096, &mut buf);
+        own.push(spread(&buf));
     }
     let tail = (size - last) as usize;
     let mut gaps = Gaps::new(&w.tape, first, last, 4096, rules.reach, rules.used);
-    while foreign && let Some(gap) = gaps.next(rules.used) {
+    while let Some(gap) = gaps.next(rules.used) {
         w.tape.cut(last, gap).read(last, &mut buf);
         let filled = tail.next_multiple_of(512);
         let ends = buf[tail..filled].iter().all(|x| *x == 0) && buf[tail.saturating_sub(8)..tail].iter().any(|x| *x != 0);

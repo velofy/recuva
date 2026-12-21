@@ -1,0 +1,124 @@
+//! Apple's sound files: AIFF, and CAF for sizes of 64 bits.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, over, settle, title, Rules, Step, Walk};
+use crate::kernel::{be32, be64};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::utf8;
+
+pub fn starts(b: &[u8]) -> bool {
+    if b.starts_with(b"FORM") {
+        return matches!(&b[8..12], b"AIFF" | b"AIFC") && be32(b, 4) > 46 && known(&b[12..16]);
+    }
+    b.starts_with(b"caff\0\x01\0\0desc") && be64(b, 12) == 32
+}
+
+/// The chunks that these files have.
+fn known(id: &[u8]) -> bool {
+    matches!(
+        id,
+        b"COMM" | b"SSND" | b"MARK" | b"INST" | b"MIDI" | b"AESD" | b"APPL" | b"COMT" | b"NAME" | b"AUTH" | b"(c) " | b"ANNO" | b"FVER" | b"ID3 " | b"CHAN" | b"FLLR" | b"PEAK"
+    ) || matches!(
+        id,
+        b"desc" | b"data" | b"pakt" | b"chan" | b"kuki" | b"info" | b"free" | b"uuid" | b"strg" | b"mark" | b"regn" | b"umid" | b"ovvw" | b"peak" | b"inst" | b"midi" | b"edct" | b"wave" | b"COM2"
+    )
+}
+
+#[derive(Clone)]
+struct Chunks {
+    at: u64,
+    /// Where an AIFF file ends. A CAF file doesn't say, which gives 0.
+    end: u64,
+    sound: bool,
+    name: (u64, u32),
+}
+
+impl Walk for Chunks {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        if self.end > 0 && self.at >= self.end {
+            self.at = self.end;
+            return Step::End;
+        }
+        let b = w.at(self.at, 12).to_vec();
+        let wide = self.end == 0;
+        let (head, size) = if wide { (12, be64(&b, 4)) } else { (8, be32(&b, 4) as u64) };
+        let next = self.at.saturating_add(head).saturating_add(size).saturating_add(if wide { 0 } else { size % 2 });
+        let limit = if wide { w.len() } else { self.end + 1 };
+        if !known(&b[..4]) || next > limit {
+            return if wide && self.sound { over(w, self.at) } else { Step::Bad };
+        }
+        if &b[..4] == b"NAME" {
+            self.name = (self.at + 8, size.min(200) as u32);
+        }
+        self.sound |= matches!(&b[..4], b"SSND" | b"data");
+        self.at = next;
+        Step::More
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let b = w.at(0, 12).to_vec();
+    let caf = b.starts_with(b"caff");
+    let size = if caf { 0 } else { be32(&b, 4) as u64 + 8 };
+    if size > w.len() {
+        return None;
+    }
+    let mut walk = Chunks { at: if caf { 8 } else { 12 }, end: size, sound: false, name: (0, 0) };
+    let rules = Rules { used, reach: 256 << 20, steps: 1 };
+    let mut path = follow(&mut w, &mut walk, &rules);
+    if !walk.sound {
+        return None;
+    }
+    // The sound itself has no marks. If nothing fits after it, it may be the file's last part.
+    let size = if caf { walk.at } else { size };
+    if path.joins == 0 {
+        path.whole |= caf;
+        settle(&mut w, &mut path, 4096, size, &rules);
+    }
+    let name = title(&utf8(w.at(walk.name.0, walk.name.1 as usize)));
+    let ext = if caf {
+        "caf"
+    } else if &b[8..12] == b"AIFC" {
+        "aifc"
+    } else {
+        "aiff"
+    };
+    made(&w, size, path, used, ext, name, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    #[test]
+    fn aiff_and_caf() {
+        let mut aiff = b"FORM\0\0\0\0AIFFCOMM\0\0\0\x12".to_vec();
+        aiff.resize(38, 1);
+        aiff.extend_from_slice(b"NAME\0\0\0\x05Gulls\0SSND\0\0\x4E\x20");
+        aiff.resize(aiff.len() + 20_000, 0x31);
+        let size = aiff.len() as u32 - 8;
+        aiff[4..8].copy_from_slice(&size.to_be_bytes());
+        let mut caf = b"caff\0\x01\0\0desc\0\0\0\0\0\0\0\x20".to_vec();
+        caf.resize(52, 0x40);
+        caf.extend_from_slice(b"data\0\0\0\0\0\0\x4E\x20");
+        caf.resize(caf.len() + 20_000, 0x31);
+        for (file, ext, name) in [(aiff, "aiff", "Gulls"), (caf, "caf", "")] {
+            assert!(starts(&file));
+            let mut data = file.clone();
+            data.resize(65536, 0);
+            let src = Memory { data };
+            let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+            assert_eq!((c.ext, c.name.as_str()), (ext, name));
+            assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+            assert_eq!(c.runs, vec![Run::new(0, file.len() as u64)]);
+        }
+    }
+}

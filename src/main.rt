@@ -60,6 +60,7 @@ mod hfs_node;
 mod hfs_old;
 mod hfs_records;
 mod http;
+mod iff;
 mod image;
 mod inflate;
 mod join;

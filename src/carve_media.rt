@@ -8,6 +8,7 @@ use crate::ebml;
 use crate::flac;
 use crate::flv;
 use crate::frames;
+use crate::iff;
 use crate::kernel::be32;
 use crate::movie;
 use crate::mpeg;
@@ -37,6 +38,8 @@ pub enum Kind {
     Flac,
     /// Ogg, Opus.
     Ogg,
+    /// AIFF and CAF.
+    Iff,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -55,6 +58,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         b'I' if frames::tag_size(sector).is_some() => Some(Kind::Frames),
         b'f' if flac::starts(sector) => Some(Kind::Flac),
         b'O' if ogg::starts(sector) => Some(Kind::Ogg),
+        b'F' | b'c' if iff::starts(sector) => Some(Kind::Iff),
         _ => mpeg::packets(sector).map(|size| Kind::Packets(size as u16)),
     }
 }
@@ -71,6 +75,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Frames => frames::carve(src, off, end, used),
         Kind::Flac => flac::carve(src, off, end, used),
         Kind::Ogg => ogg::carve(src, off, end, used),
+        Kind::Iff => iff::carve(src, off, end, used),
     }
 }
 
@@ -97,6 +102,8 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
         }
         "flac" => Some(head.starts_with(b"fLaC") || head.starts_with(b"ID3")),
         "ogg" | "opus" | "oga" | "ogv" | "spx" => Some(head.starts_with(b"OggS")),
+        "aif" | "aiff" | "aifc" => Some(head.starts_with(b"FORM")),
+        "caf" => Some(head.starts_with(b"caff")),
         _ => None,
     }
 }
