@@ -5,12 +5,16 @@
 //! request needs from then on. Requests with a foreign `Host` or `Origin` are refused, which
 //! stops other sites, also those that point their name at 127.0.0.1.
 
+use crate::carve;
 use crate::cli::{device_json, VERSION};
+use crate::content;
+use crate::disk::Source;
 use crate::http::{self, Body, Handler, Reply, Request};
 use crate::json;
 use crate::platform;
 use crate::scan::{self, Session, Stage};
-use crate::model::Found;
+use crate::model::{Codec, Found, Health, Origin};
+use crate::text::show_size;
 use crate::view::{natural, Index, Query, Sort, View, GROUPS, HEALTHS, ORIGINS};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +143,13 @@ impl Open {
                 let find = r.arg("find").parse::<u32>().ok();
                 Reply::json(page(&index, &view, r.num("from"), r.num("rows"), find))
             }
+            "file" => {
+                let index = self.index();
+                match index.files.get(r.num("id") as usize) {
+                    Some(f) => Reply::json(details(&index, &self.session, f)),
+                    None => Reply::error(404, "There is no such file."),
+                }
+            }
             "tree" => {
                 let mut index = self.index();
                 let view = index.view(&query(r), self.session.finished());
@@ -158,7 +169,7 @@ impl Open {
         json::put_num(&mut out, "scan", self.id);
         json::put_str(&mut out, "source", &s.path);
         json::put_str(&mut out, "name", &self.name);
-        json::put_num(&mut out, "size", crate::disk::Source::size(&*s.disk));
+        json::put_num(&mut out, "size", s.disk.size());
         json::put_bool(&mut out, "deep", s.options.deep);
         json::put_str(&mut out, "stage", stage.name());
         json::put_num(&mut out, "done", done);
@@ -341,6 +352,107 @@ fn page(index: &Index, view: &View, from: u64, rows: u64, find: Option<u32>) -> 
             out.push(',');
         }
         row(&mut out, &index.files[*id as usize], index.is_picked(*id));
+    }
+    out.push_str("]}");
+    out
+}
+
+/// How the interface shows a file with this extension, and the type to serve it with. The
+/// type never lets content run: HTML is text here, and what isn't known is a download.
+fn kind(ext: &str) -> (&'static str, &'static str) {
+    match ext {
+        "jpg" | "jpeg" | "jpe" => ("image", "image/jpeg"),
+        "png" => ("image", "image/png"),
+        "gif" => ("image", "image/gif"),
+        "bmp" => ("image", "image/bmp"),
+        "webp" => ("image", "image/webp"),
+        "avif" => ("image", "image/avif"),
+        "ico" => ("image", "image/x-icon"),
+        "svg" => ("image", "image/svg+xml"),
+        // Browsers differ on these. If one can't show the file, the preview inside it helps.
+        "heic" | "heif" => ("photo", "image/heic"),
+        "tif" | "tiff" => ("photo", "image/tiff"),
+        "jp2" => ("photo", "image/jp2"),
+        "jxl" => ("photo", "image/jxl"),
+        // No browser shows these. Their preview is all there is.
+        "cr2" | "cr3" | "crw" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "dng" | "orf" | "raf" | "rw2" | "pef"
+        | "srw" | "x3f" | "3fr" | "erf" | "psd" => ("raw", "application/octet-stream"),
+        "mp4" | "m4v" | "mov" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mkv" => ("video", "video/x-matroska"),
+        "3gp" | "3g2" => ("video", "video/3gpp"),
+        "avi" | "wmv" | "flv" | "mpg" | "mpeg" | "mts" | "m2ts" | "vob" | "mxf" => ("video", "application/octet-stream"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "flac" => ("audio", "audio/flac"),
+        "m4a" => ("audio", "audio/mp4"),
+        "aac" => ("audio", "audio/aac"),
+        "ogg" | "opus" => ("audio", "audio/ogg"),
+        "aif" | "aiff" | "aifc" => ("audio", "audio/aiff"),
+        "caf" => ("audio", "audio/x-caf"),
+        "wma" | "amr" | "ape" => ("audio", "application/octet-stream"),
+        "pdf" => ("pdf", "application/pdf"),
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" | "pages" | "numbers" | "key" | "zip" | "jar"
+        | "apk" | "ipa" => ("zip", "application/octet-stream"),
+        "txt" | "md" | "csv" | "tsv" | "log" | "eml" | "vcf" | "ics" | "tex" | "rtf" | "sql" | "ini" | "toml" | "yaml"
+        | "yml" | "json" | "xml" | "html" | "htm" | "css" | "js" | "jsx" | "tsx" | "c" | "h" | "cc" | "cpp" | "hpp"
+        | "rs" | "rt" | "go" | "py" | "java" | "kt" | "swift" | "rb" | "php" | "cs" | "sh" | "ipynb" | "plist" => {
+            ("text", "text/plain; charset=utf-8")
+        }
+        _ => ("bytes", "application/octet-stream"),
+    }
+}
+
+/// Why a file has its health, in a sentence.
+fn reason(src: &dyn Source, f: &Found) -> String {
+    let mapped = f.runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
+    let mut head = vec![0u8; 4096.min(f.size as usize)];
+    content::read(src, f, 0, &mut head);
+    let fits = carve::agrees(&f.ext, &head);
+    let text = match (f.health, f.origin) {
+        (_, Origin::Live) => "The file system still lists it.",
+        (Health::Good, Origin::Carved) => "Its content was read to the end, and it is complete.",
+        (Health::Good, _) if !f.inline.is_empty() => "Its content is inside its record.",
+        (Health::Good, _) if fits == Some(true) => "No other file uses its space, and its content is what its name says.",
+        (Health::Good, _) => "No other file uses its space.",
+        (Health::Partial, Origin::Carved) => "Its start was found, but its content breaks off or has gaps.",
+        (Health::Partial, _) if f.codec == Codec::Plain && f.inline.is_empty() && mapped < f.size => {
+            return format!("Only {} of its {} could be found.", show_size(mapped), show_size(f.size));
+        }
+        (Health::Partial, _) => "Other files now use part of its space.",
+        (Health::Poor, _) if f.runs.is_empty() => "Its record doesn't say where its content was.",
+        (Health::Poor, _) if head.iter().all(|x| *x == 0) => {
+            "Its space reads as zeros. Most SSDs clear the space of a deleted file."
+        }
+        (Health::Poor, _) if fits == Some(false) => "Its space now has something else in it.",
+        (Health::Poor, _) => "Other files now use its space.",
+        (Health::Unknown, _) => "It wasn't checked.",
+    };
+    text.to_string()
+}
+
+/// The most fragments that a file's details list.
+const PIECES: usize = 200;
+
+/// All that is known about a file.
+fn details(index: &Index, session: &Session, f: &Found) -> String {
+    let mut out = String::from("{");
+    json::key(&mut out, "file");
+    row(&mut out, f, index.is_picked(f.id));
+    let (how, _) = kind(&f.ext);
+    json::put_str(&mut out, "show", how);
+    json::put_str(&mut out, "why", &reason(&*session.disk, f));
+    json::put_int(&mut out, "created", f.created);
+    json::put_str(&mut out, "fs", f.fs.name());
+    // The first part of its place in the tree, which is a volume or the rebuilt files.
+    let place = index.path_of(index.folder_of(f.id));
+    json::put_str(&mut out, "volume", place.first().map(|s| s.as_str()).unwrap_or(""));
+    json::put_num(&mut out, "folder", index.folder_of(f.id) as u64);
+    json::put_num(&mut out, "fragments", f.runs.iter().filter(|r| !r.is_hole()).count() as u64);
+    json::key(&mut out, "runs");
+    out.push('[');
+    for (i, r) in f.runs.iter().filter(|r| !r.is_hole()).take(PIECES).enumerate() {
+        out.push_str(&format!("{}[{},{}]", if i > 0 { "," } else { "" }, r.off, r.len));
     }
     out.push_str("]}");
     out
@@ -548,7 +660,7 @@ impl App {
         }
         let options = scan::Options { deep, everywhere, threads: 0 };
         let session = Arc::new(Session::new(source, options)?);
-        let size = crate::disk::Source::size(&*session.disk);
+        let size = session.disk.size();
         let file = match source.rfind(|c| c == '/' || c == '\\') {
             Some(at) => &source[at + 1..],
             None => source,
@@ -704,7 +816,7 @@ mod tests {
 
     /// A scan of nothing, that found three files.
     fn found() -> Open {
-        use crate::model::{FsKind, Health, Origin, Run, Volume};
+        use crate::model::{FsKind, Run, Volume};
         let path = std::env::temp_dir().join("recuva-api-found.bin");
         std::fs::write(&path, vec![b'x'; 4096]).unwrap();
         let options = scan::Options { deep: false, everywhere: false, threads: 1 };
@@ -760,5 +872,22 @@ mod tests {
         let want = "{\"0\":[{\"id\":1,\"name\":\"CARD\",\"place\":\"volume\",\"count\":2,\"more\":true}],\"1\":[{\"id\":2,\"name\":\"DCIM\",\"place\":\"folder\",\"count\":2,\"more\":false}],\"2\":[]}";
         assert_eq!(got, want);
         assert_eq!(text(&open.ask("tree", &with(&[("open", "0"), ("group", "video")]))), "{\"0\":[]}");
+    }
+
+    #[test]
+    fn a_file() {
+        let open = found();
+        let v = json::parse(&text(&open.ask("file", &with(&[("id", "1")])))).unwrap();
+        assert_eq!(v.get("file").get("name").as_str(), "a.jpg");
+        assert_eq!((v.get("volume").as_str(), v.get("show").as_str()), ("CARD", "image"));
+        assert_eq!((v.get("fragments").as_u64(), v.get("folder").as_u64()), (1, 2));
+        assert_eq!(v.get("why").as_str(), "No other file uses its space.");
+        assert_eq!(open.ask("file", &with(&[("id", "9")])).status, 404);
+        let mut f = (*open.index().files[0]).clone();
+        f.health = Health::Partial;
+        f.size = 2000;
+        assert_eq!(reason(&*open.session.disk, &f), "Only 100 B of its 2.0 KB could be found.");
+        f.health = Health::Poor;
+        assert_eq!(reason(&*open.session.disk, &f), "Other files now use its space.");
     }
 }
