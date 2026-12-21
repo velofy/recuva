@@ -4,6 +4,7 @@ use crate::disk::Source;
 use crate::model::{ext_of, push_run, Codec, Found, FsKind, Health, Origin, Run, Sink};
 use crate::ntfs_bin::Bin;
 use crate::ntfs_claims::overtaken;
+use crate::ntfs_journal;
 use crate::ntfs_mft::{place_runs, Boot};
 use crate::ntfs_parts::{gather, join};
 use crate::ntfs_record::{number_of, reference, Name, Record, Stream, COMPRESSED, DATA, ENCRYPTED, ROOT};
@@ -163,6 +164,10 @@ pub fn report(
     let records = gather(src, boot, records);
     for r in records.iter() {
         tree.add(r);
+    }
+    if tree.mend(&records, &mut |_| None) > 0 {
+        let journal = ntfs_journal::folders(src, boot, &records);
+        tree.mend(&records, &mut |at| journal.get(&at).cloned());
     }
     tree.bin = Bin::read(src, boot, &records);
     let grades = overtaken(boot, &records, old);

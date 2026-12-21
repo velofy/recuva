@@ -72,6 +72,7 @@ mod ntfs_bin;
 mod ntfs_claims;
 mod ntfs_folders;
 mod ntfs_guests;
+mod ntfs_journal;
 mod ntfs_lost;
 #[cfg(test)]
 mod ntfs_make;
