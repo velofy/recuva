@@ -1,0 +1,62 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test
+      - run: cargo build --release
+      - run: ./target/release/recuva version
+        shell: bash
+      - run: ./target/release/recuva devices
+        shell: bash
+
+  prove:
+    name: prove with Rattle
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/rattle
+          key: rattle-71fce15c5c67b74e
+      - name: Get Rattle
+        run: test -x ~/rattle/rattle-x86_64-linux/bin/rattle || tools/setup-rattle.sh ~/rattle
+      - name: Prove the program memory safe
+        run: RATTLE_DIR=~/rattle tools/rattle.sh prove
+      - run: build/recuva-linux-x86_64 version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recuva-linux-x86_64-proved
+          path: build/recuva-linux-x86_64
+
+  images:
+    name: recover from real images
+    needs: prove
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: recuva-linux-x86_64-proved
+          path: build
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends e2fsprogs dosfstools ntfs-3g exfatprogs mtools ffmpeg
+      - run: chmod +x build/recuva-linux-x86_64 && tests/images/smoke.sh build/recuva-linux-x86_64
