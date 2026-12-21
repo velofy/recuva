@@ -204,6 +204,32 @@ pub struct Stream {
     pub sound: bool,
 }
 
+/// An entry of an attribute list: which record has an attribute, or a part of one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub kind: u32,
+    pub named: bool,
+    pub vcn: u64,
+    /// The reference of the record.
+    pub holder: u64,
+}
+
+/// Reads the value of an `$ATTRIBUTE_LIST`. Stops at the first entry that makes no sense.
+pub fn entries(v: &[u8]) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 0x1A <= v.len() {
+        let kind = le32(v, at);
+        let len = le16(v, at + 4) as usize;
+        if !(STANDARD..=0x1000).contains(&kind) || kind % 16 != 0 || len < 0x1A || len % 8 != 0 || len > v.len() - at {
+            break;
+        }
+        out.push(Entry { kind, named: v[at + 6] != 0, vcn: le64(v, at + 8), holder: le64(v, at + 0x10) });
+        at += len;
+    }
+    out
+}
+
 /// What a file record says.
 #[derive(Clone, Debug)]
 pub struct Record {
