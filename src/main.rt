@@ -20,6 +20,7 @@ mod ext;
 mod fat;
 mod fat_boot;
 mod fat_space;
+mod fat_table;
 mod hfs;
 mod http;
 mod image;

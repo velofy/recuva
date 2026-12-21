@@ -36,6 +36,8 @@ mod fat;
 mod fat_boot;
 #[path = "../src/fat_space.rt"]
 mod fat_space;
+#[path = "../src/fat_table.rt"]
+mod fat_table;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/http.rt"]
