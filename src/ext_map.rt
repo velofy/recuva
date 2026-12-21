@@ -147,12 +147,23 @@ pub fn layout(fs: &Fs, from: &dyn Index, inode: &Inode, strict: bool, budget: &m
         return Layout { runs: Vec::new(), whole: true };
     }
     let seed = node_seed(fs, inode);
-    let mut w =
-        Walk { fs, from, seed, strict, total, next: 0, runs: Vec::new(), whole: true, seen: HashSet::new(), mapped: 0, more: false };
+    let mut w = Walk {
+        fs,
+        from,
+        seed,
+        strict,
+        total,
+        next: 0,
+        runs: Vec::new(),
+        whole: true,
+        seen: HashSet::new(),
+        mapped: 0,
+        more: false,
+    };
     if inode.flags & FLAG_EXTENTS != 0 {
-        if total > 1 << 32 {
-            return Layout { runs: Vec::new(), whole: false };
-        }
+        // The map can't reach further. Then the size is wrong, and not the map.
+        w.whole = total <= 1 << 32;
+        w.total = total.min(1 << 32);
         let depth = le16(&inode.map, 6);
         if node_fits(&inode.map, depth) && depth <= 5 {
             w.extents(&inode.map, depth, budget);
@@ -172,6 +183,19 @@ pub fn layout(fs: &Fs, from: &dyn Index, inode: &Inode, strict: bool, budget: &m
         w.whole = w.whole && inode.data_blocks(fs).map_or(false, |n| found >= n);
     }
     Layout { runs: w.runs, whole: w.whole }
+}
+
+/// Where the last run that isn't a hole ends in the file.
+pub fn last_byte(runs: &[Run]) -> u64 {
+    let mut at = 0u64;
+    let mut last = 0u64;
+    for r in runs.iter() {
+        at = at.saturating_add(r.len);
+        if !r.is_hole() {
+            last = at;
+        }
+    }
+    last
 }
 
 /// Whether bytes start with an extent tree node of this depth that fits them.
@@ -262,8 +286,7 @@ impl<'a> Walk<'a> {
         let reach = 12 + each + each * each + each * each * each;
         if self.total > reach {
             self.whole = false;
-            self.next = self.total;
-            return;
+            self.total = reach;
         }
         for i in 0..12usize {
             self.pointer(le32(&inode.map, i * 4) as u64, 0, budget);
@@ -411,7 +434,8 @@ mod tests {
         assert!(!l.whole);
         assert_eq!(blocks(&l), vec![(100, 1), (0, 1), (101, 1)]);
         // Larger than three levels can reach.
-        assert!(!run(Maker::new(128), &file(1 << 50, &[100])).whole);
+        let l = run(Maker::new(128), &file(1 << 50, &[100]));
+        assert!(!l.whole && last_byte(&l.runs) == 1024);
     }
 
     fn header(entries: u32) -> u32 {

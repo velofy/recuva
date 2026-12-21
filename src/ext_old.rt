@@ -381,6 +381,9 @@ impl Old {
                 };
                 let mut f = found(name, path, &v.inode, Origin::Deleted);
                 f.runs = l.runs;
+                if !l.whole && f.inline.is_empty() {
+                    f.size = f.size.min(ext_map::last_byte(&f.runs));
+                }
                 if mended {
                     f.size = ending(fs, &f);
                     sizes += 1;
