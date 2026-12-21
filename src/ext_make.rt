@@ -74,3 +74,20 @@ impl Maker {
         }
     }
 }
+
+/// A directory block with these entries: inode, type and name. The last one takes the rest.
+pub fn dirents(list: &[(u32, u8, &str)]) -> Vec<u8> {
+    let mut b = vec![0u8; BLOCK];
+    let mut at = 0usize;
+    for (i, (ino, kind, name)) in list.iter().enumerate() {
+        let need = (8 + name.len()).div_ceil(4) * 4;
+        let len = if i + 1 == list.len() { BLOCK - at } else { need };
+        put32(&mut b, at, *ino);
+        put16(&mut b, at + 4, len as u16);
+        b[at + 6] = name.len() as u8;
+        b[at + 7] = *kind;
+        b[at + 8..at + 8 + name.len()].copy_from_slice(name.as_bytes());
+        at += len;
+    }
+    b
+}
