@@ -194,6 +194,8 @@ mod recover;
 mod reel;
 #[path = "../src/scan.rt"]
 mod scan;
+#[path = "../src/join.rt"]
+mod join;
 #[path = "../src/seam.rt"]
 mod seam;
 #[path = "../src/sha256.rt"]

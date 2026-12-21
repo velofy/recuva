@@ -1,0 +1,480 @@
+//! Following a file from element to element, and over the gaps of one that was stored in pieces.
+//!
+//! Most formats are a chain: each element says where the next one starts. Where the chain
+//! breaks at a cluster's edge, the file goes on somewhere further, and only the right place
+//! continues the chain.
+
+use crate::carve::{self, Carved};
+use crate::model::Health;
+use crate::ranges::Ranges;
+use crate::tape::{whole_blocks, Tape, Window};
+use crate::text::{plausible, safe_name};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// The element fits, and there may be another.
+    More,
+    /// The file ends where the walk is now.
+    End,
+    /// There is no element here, and the file could end here: this is a sector's end.
+    Maybe,
+    /// There is no element here. The one before may have been cut short.
+    Bad,
+    /// The element's header fits, but its content fails its own check. The walk is after it.
+    Torn,
+}
+
+/// A walk over a file's elements. A copy of it is a place to go back to, so it has to be small.
+pub trait Walk: Clone {
+    /// Where the next element starts.
+    fn at(&self) -> u64;
+    fn step(&mut self, w: &mut Window) -> Step;
+    /// Whether what comes next, after a gap, belongs to this file and not to one like it.
+    fn same(&self, _w: &mut Window) -> bool {
+        true
+    }
+    /// About how many bytes it takes to check the elements up to `to`.
+    fn cost(&self, to: u64) -> u64 {
+        to - self.at()
+    }
+}
+
+pub struct Rules<'r> {
+    pub used: &'r Ranges,
+    /// How far on the next piece may be.
+    pub reach: u64,
+    /// How many elements have to fit after a gap.
+    pub steps: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Path {
+    /// The walk got to the file's end.
+    pub whole: bool,
+    /// A piece's last block couldn't be proved, only guessed.
+    pub guessed: bool,
+    pub joins: u32,
+    /// Where the element ends that the walk couldn't get over, if its header fits, or 0.
+    pub torn: u64,
+}
+
+const MAX_JOINS: u32 = 64;
+/// How many bytes a search for one piece may check.
+const BUDGET: u64 = 512 * 1024 * 1024;
+
+/// Walks to the file's end. Leaves the window's tape with the gaps cut out, and the walk
+/// after the last element that fits.
+pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
+    let mut path = Path::default();
+    let mut last = walk.clone();
+    loop {
+        let here = walk.clone();
+        let step = walk.step(w);
+        if step == Step::More {
+            last = here;
+            continue;
+        }
+        if step == Step::End {
+            path.whole = true;
+            return path;
+        }
+        let torn = step == Step::Torn;
+        let near = Rules { used: rules.used, reach: rules.reach.min(64 << 20), steps: rules.steps };
+        let rules = if step == Step::Maybe { &near } else { rules };
+        let from = if torn { here.clone() } else { last.clone() };
+        let to = if torn { walk.clone() } else { here.clone() };
+        if path.joins < MAX_JOINS {
+            if let Some((tape, sure)) = rejoin(w, &from, &to, torn, rules) {
+                w.set(tape);
+                path.joins += 1;
+                path.guessed |= !sure;
+                *walk = from.clone();
+                last = from;
+                continue;
+            }
+        }
+        if torn {
+            path.torn = walk.at();
+        }
+        path.whole = step == Step::Maybe;
+        *walk = here;
+        return path;
+    }
+}
+
+/// What it means that a format without an end mark has no element at `at`. Systems fill a file's
+/// last sector with zeros.
+pub fn over(w: &mut Window, at: u64) -> Step {
+    if !w.ends_at(at) {
+        return Step::Bad;
+    }
+    if at % 512 != 0 || w.at(at, 512).iter().all(|x| *x == 0) { Step::End } else { Step::Maybe }
+}
+
+/// Finds where the file goes on, when it stops somewhere from `from` to `to`.
+fn rejoin<'a, W: Walk>(w: &Window<'a>, from: &W, to: &W, torn: bool, rules: &Rules) -> Option<(Tape<'a>, bool)> {
+    let next = next_piece(w, from, to, torn, rules)?;
+    if next.places.len() == 1 {
+        return Some((w.tape.cut(next.places[0], next.gap), true));
+    }
+    let (at, sure) = choose(&w.tape, &next.places, next.gap, next.unit, rules.used);
+    Some((w.tape.cut(at, next.gap), sure))
+}
+
+/// Where a file goes on: the size of the gap, and every place where it could start.
+pub struct Next {
+    pub gap: u64,
+    pub places: Vec<u64>,
+    pub unit: u64,
+}
+
+pub fn next_piece<W: Walk>(w: &Window, from: &W, to: &W, torn: bool, rules: &Rules) -> Option<Next> {
+    let (a, b) = (from.at(), to.at());
+    let mut budget = BUDGET;
+    for unit in [4096u64, 512] {
+        let last = b - b % unit;
+        if last < a || last == 0 {
+            continue;
+        }
+        let reach = if unit == 4096 { rules.reach } else { rules.reach.min(16 * 1024 * 1024) };
+        let mut gaps = Gaps::new(&w.tape, a, last, unit, reach, rules.used);
+        while let Some(gap) = gaps.next(rules.used) {
+            let mut probe = Window::narrow(w.tape.cut(last, gap));
+            match steady(&mut probe, to, rules.steps) {
+                Some(true) => {}
+                Some(false) if torn => {}
+                _ => continue,
+            }
+            if !to.same(&mut probe) {
+                continue;
+            }
+            let mut places: Vec<u64> = Vec::new();
+            let mut at = whole_blocks(a.max(unit), 0, unit);
+            while at <= last {
+                let mut try_it = Window::narrow(w.tape.cut(at, gap));
+                if steady(&mut try_it, from, rules.steps + 1).is_some() {
+                    places.push(at);
+                }
+                budget = budget.saturating_sub(from.cost(b));
+                at += unit;
+            }
+            if !places.is_empty() {
+                return Some(Next { gap, places, unit });
+            }
+            if budget == 0 {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Whether the next elements fit. `Some(false)` if the file ends before there is one.
+fn steady<W: Walk>(w: &mut Window, walk: &W, steps: u32) -> Option<bool> {
+    let mut walk = walk.clone();
+    for i in 0..steps {
+        match walk.step(w) {
+            Step::More => {}
+            Step::End | Step::Maybe => return Some(i > 0),
+            _ => return None,
+        }
+    }
+    Some(true)
+}
+
+/// The gaps to try after a break, likely ones first: a live file that is in the way, then
+/// each number of blocks up to the reach. Skips places that live files use.
+pub struct Gaps {
+    here: u64,
+    size: u64,
+    unit: u64,
+    reach: u64,
+    first: u64,
+    at: u64,
+}
+
+impl Gaps {
+    /// For a file that stops from `a` to `last`, two offsets on the tape.
+    pub fn new(tape: &Tape, a: u64, last: u64, unit: u64, reach: u64, used: &Ranges) -> Gaps {
+        let here = tape.place(last);
+        let live = used.next_used(tape.place(a));
+        let first = if live <= here {
+            whole_blocks(used.next_free(live), live, unit) - live
+        } else {
+            0
+        };
+        Gaps { here, size: tape.place(0).max(here).saturating_add(tape.len().saturating_sub(last)), unit, reach, first, at: 0 }
+    }
+
+    pub fn next(&mut self, used: &Ranges) -> Option<u64> {
+        if self.first > 0 {
+            let gap = self.first;
+            self.first = 0;
+            return Some(gap);
+        }
+        self.at += self.unit;
+        let place = self.here.saturating_add(self.at);
+        let free = used.next_free(place);
+        if free > place {
+            self.at = whole_blocks(free, self.here, self.unit) - self.here;
+        }
+        if self.at > self.reach || self.here.saturating_add(self.at) >= self.size {
+            return None;
+        }
+        Some(self.at)
+    }
+}
+
+/// How the high halves of a block's bytes are spread, in thousandths.
+fn spread(block: &[u8]) -> [i64; 16] {
+    let mut n = [0i64; 16];
+    for x in block.iter() {
+        n[(*x >> 4) as usize] += 1;
+    }
+    let all = block.len().max(1) as i64;
+    for x in n.iter_mut() {
+        *x = *x * 1000 / all;
+    }
+    n
+}
+
+/// A block that surely isn't the file's own scores at least this much.
+const SURE: i64 = 3000;
+
+/// How little a block looks like the file's own: 0 is alike.
+fn strange(block: &[u8], place: u64, own: &[[i64; 16]], used: &Ranges) -> i64 {
+    if used.contains(place) {
+        return 1_000_000;
+    }
+    if block.iter().all(|x| *x == 0) {
+        return SURE + 1000;
+    }
+    let mut look = block.to_vec();
+    look.resize(4096, 0);
+    if carve::detect(&look).is_some() {
+        return SURE + 5000;
+    }
+    // The last block of a file, with the zeros that fill it up.
+    if block.len() >= 512 && block[block.len() - 16..].iter().all(|x| *x == 0) {
+        return SURE;
+    }
+    let mine = spread(block);
+    let mut best = 2000i64;
+    for other in own.iter() {
+        let mut sum = 0i64;
+        for (x, y) in mine.iter().zip(other.iter()) {
+            sum += (*x - *y).abs();
+        }
+        best = best.min(sum);
+    }
+    if best < 200 { 0 } else { best }
+}
+
+/// Picks one of several places where the file could stop, when its structure fits all of them:
+/// the one that leaves the least strange blocks in the file. Says whether a live file proves it.
+pub fn choose(tape: &Tape, splits: &[u64], gap: u64, unit: u64, used: &Ranges) -> (u64, bool) {
+    let first = splits[0];
+    let last = splits[splits.len() - 1];
+    let mut buf = vec![0u8; unit as usize];
+    let mut own: Vec<[i64; 16]> = Vec::new();
+    if first >= unit {
+        tape.read(first - unit, &mut buf);
+        own.push(spread(&buf));
+    }
+    let after = tape.cut(last, gap);
+    after.read(last, &mut buf);
+    own.push(spread(&buf));
+
+    // Each block between two splits is either the one before the gap or the one after it.
+    let mut left: Vec<i64> = Vec::new();
+    let mut right: Vec<i64> = Vec::new();
+    for pair in splits.windows(2) {
+        let (mut l, mut r) = (0i64, 0i64);
+        let mut at = pair[0];
+        while at < pair[1] {
+            tape.read(at, &mut buf);
+            l += strange(&buf, tape.place(at), &own, used);
+            let other = tape.cut(at, gap);
+            other.read(at, &mut buf);
+            r += strange(&buf, other.place(at), &own, used);
+            at += unit;
+        }
+        left.push(l);
+        right.push(r);
+    }
+    let mut cost: i64 = right.iter().sum();
+    let mut best = (cost, 0usize, 0usize);
+    for i in 0..left.len() {
+        cost += left[i] - right[i];
+        if cost < best.0 {
+            best = (cost, i + 1, i + 1);
+        } else if cost == best.0 && best.2 == i {
+            best.2 = i + 1;
+        }
+    }
+    // Of places that are as good, the ones next to a strange block are likelier.
+    let after_strange = best.1 == 0 || right[best.1 - 1] >= SURE;
+    let before_strange = best.2 < left.len() && left[best.2] >= SURE;
+    let i = if before_strange && !after_strange { best.2 } else { best.1 };
+    let at = splits[i];
+    let live = used.contains(tape.place(at)) && !used.contains(tape.place(at.saturating_sub(1)));
+    (at, live)
+}
+
+/// For a file of a known size whose content has no marks from `from` on. If its last byte isn't
+/// followed by the zeros that fill a sector, the file is in two pieces: looks for a block that
+/// ends where the file does, and cuts out what isn't the file's own.
+pub fn settle(w: &mut Window, path: &mut Path, from: u64, size: u64, rules: &Rules) {
+    if !path.whole || w.ends_at(size) {
+        return;
+    }
+    path.whole = false;
+    let last = size - size % 4096;
+    let first = whole_blocks(from.max(4096), 0, 4096);
+    if last < first || size % 512 == 0 || (last - first) / 4096 > 262_144 {
+        return;
+    }
+    let mut buf = vec![0u8; 4096];
+    w.tape.read(first - 4096, &mut buf);
+    let own = [spread(&buf)];
+    let mut at = first;
+    let mut foreign = false;
+    while at < last && !foreign {
+        w.tape.read(at, &mut buf);
+        foreign = strange(&buf, w.tape.place(at), &own, rules.used) >= SURE;
+        at += 4096;
+    }
+    let tail = (size - last) as usize;
+    let mut gaps = Gaps::new(&w.tape, first, last, 4096, rules.reach, rules.used);
+    while foreign && let Some(gap) = gaps.next(rules.used) {
+        w.tape.cut(last, gap).read(last, &mut buf);
+        let filled = tail.next_multiple_of(512);
+        let ends = buf[tail..filled].iter().all(|x| *x == 0) && buf[tail.saturating_sub(8)..tail].iter().any(|x| *x != 0);
+        if !ends || strange(&buf[..tail], 0, &own, &Ranges::new()) >= 1200 {
+            continue;
+        }
+        let places: Vec<u64> = (0..=(last - first) / 4096).map(|i| first + i * 4096).collect();
+        let (at, sure) = choose(&w.tape, &places, gap, 4096, rules.used);
+        w.set(w.tape.cut(at, gap));
+        path.whole = true;
+        path.guessed |= !sure;
+        path.joins += 1;
+        return;
+    }
+}
+
+/// The result of a walk: the first `size` bytes of the tape, as a file.
+pub fn made(w: &Window, size: u64, path: Path, used: &Ranges, ext: &'static str, name: String, created: i64) -> Option<Carved> {
+    if size == 0 || size > w.len() {
+        return None;
+    }
+    let runs = w.tape.runs(0, size);
+    let shared = runs.iter().any(|r| used.covered(r.off, r.len) > 0);
+    let health = if path.whole && !path.guessed && !shared { Health::Good } else { Health::Partial };
+    Some(Carved { ext, name, size, runs, health, created })
+}
+
+/// A file name from a title in the content: one line, not too long, or an empty string.
+pub fn title(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.trim_matches('\0').split_whitespace() {
+        if out.len() + word.len() > 100 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    let out = out.replace('/', "-");
+    if plausible(&out) && out.chars().any(|c| c.is_alphanumeric()) { safe_name(&out) } else { String::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::Run;
+
+    /// Records of a mark, a number, a length and that many bytes.
+    #[derive(Clone)]
+    struct Records {
+        at: u64,
+        number: u8,
+    }
+
+    impl Walk for Records {
+        fn at(&self) -> u64 {
+            self.at
+        }
+        fn step(&mut self, w: &mut Window) -> Step {
+            let head = w.at(self.at, 4).to_vec();
+            if head[0] == 0 && self.number > 0 {
+                return Step::End;
+            }
+            if head[0] != 0xA5 || head[1] != self.number {
+                return Step::Bad;
+            }
+            self.number = self.number.wrapping_add(1);
+            self.at += 4 + head[2] as u64 * 256 + head[3] as u64;
+            Step::More
+        }
+    }
+
+    fn records(count: u8, len: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..count {
+            out.extend_from_slice(&[0xA5, i, (len / 256) as u8, (len % 256) as u8]);
+            out.resize(out.len() + len, 0xC7);
+        }
+        out
+    }
+
+    fn walk(disk: Vec<u8>, used: &Ranges) -> (Path, Vec<Run>) {
+        let src = Memory { data: disk };
+        let mut w = Window::new(Tape::new(&src, 0, src.data.len() as u64));
+        let mut walk = Records { at: 0, number: 0 };
+        let path = follow(&mut w, &mut walk, &Rules { used, reach: 1 << 20, steps: 3 });
+        (path, w.tape.runs(0, walk.at))
+    }
+
+    #[test]
+    fn finds_the_next_piece() {
+        let file = records(100, 300);
+        let mut disk = file[..8192].to_vec();
+        disk.extend_from_slice(&[0x33; 12288]);
+        disk.extend_from_slice(&file[8192..]);
+        disk.resize(65536, 0);
+        let (path, runs) = walk(disk, &Ranges::new());
+        assert!(path.whole && path.joins == 1 && !path.guessed);
+        assert_eq!(runs, vec![Run::new(0, 8192), Run::new(20480, file.len() as u64 - 8192)]);
+    }
+
+    #[test]
+    fn picks_the_block_where_the_data_changes() {
+        // Each record covers five blocks, so the structure can't say where the file stops.
+        let file = records(6, 20000);
+        let mut disk = file[..49152].to_vec();
+        disk.extend_from_slice(&[0x33; 8192]);
+        disk.extend_from_slice(&file[49152..]);
+        disk.resize(200_000, 0);
+        let (path, runs) = walk(disk.clone(), &Ranges::new());
+        assert!(path.whole && path.guessed);
+        assert_eq!(runs, vec![Run::new(0, 49152), Run::new(57344, file.len() as u64 - 49152)]);
+        // A live file in the gap proves the place.
+        let (path, again) = walk(disk, &Ranges::build(vec![(49152, 5000)]));
+        assert!(path.whole && !path.guessed);
+        assert_eq!(runs, again);
+    }
+
+    #[test]
+    fn a_broken_file_stops_at_the_break() {
+        let mut disk = records(100, 300);
+        for x in disk[9000..].iter_mut() {
+            *x = 0x33;
+        }
+        let (path, runs) = walk(disk, &Ranges::new());
+        assert!(!path.whole && path.joins == 0);
+        assert_eq!(runs, vec![Run::new(0, 304 * 30)]);
+    }
+}
