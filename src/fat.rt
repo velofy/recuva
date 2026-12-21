@@ -173,7 +173,7 @@ pub mod tests {
             let one = noise(1, 1500);
             let two = noise(2, 700);
             let mut root = short(b"MY CARD    ", 0x08, 0, 0);
-            root.extend(long("Ein schönes Bild.jpeg", short(b"EINSCH~1JPE", 0x20, 10, 1500)));
+            root.extend(long("Ein schöner Text.data", short(b"EINSCH~1DAT", 0x20, 10, 1500)));
             root.extend(short(b"DCIM       ", 0x10, 20, 0));
             card.root(&root);
             card.fill(&[10, 11, 15], &one);
@@ -181,7 +181,7 @@ pub mod tests {
             let mut sub = dots(20, 0);
             // A folder that contains itself.
             sub.extend(short(b"LOOP       ", 0x10, 20, 0));
-            sub.extend(short(b"IMG_0001JPG", 0x20, 30, 700));
+            sub.extend(short(b"IMG_0001BIN", 0x20, 30, 700));
             card.fill(&[20], &sub);
             card.link(&[20]);
             card.fill(&[30, 31], &two);
@@ -189,8 +189,8 @@ pub mod tests {
             let (vol, files, src) = card.scan();
             assert_eq!((vol.fs, vol.label.as_str()), (fs, "MY CARD"));
             assert_eq!(files.len(), 2);
-            assert_eq!((files[0].path.as_str(), files[0].name.as_str()), ("", "Ein schönes Bild.jpeg"));
-            assert_eq!((files[1].path.as_str(), files[1].name.as_str()), ("DCIM", "IMG_0001.JPG"));
+            assert_eq!((files[0].path.as_str(), files[0].name.as_str()), ("", "Ein schöner Text.data"));
+            assert_eq!((files[1].path.as_str(), files[1].name.as_str()), ("DCIM", "IMG_0001.BIN"));
             assert!(files.iter().all(|f| f.origin == Origin::Live));
             assert!(read(&src, &files[0]) == one && read(&src, &files[1]) == two);
         }
@@ -233,7 +233,7 @@ pub mod tests {
         let mut sub = dots(100, 0);
         let mut contents = Vec::new();
         for i in 0..20u32 {
-            let name = format!("IMG_{:04}JPG", i);
+            let name = format!("IMG_{:04}BIN", i);
             sub.extend(short(name.as_bytes(), 0x20, 200 + i * 3 + (i / 14), 1200));
             contents.push(noise(i + 1, 1200));
             let at = 200 + i * 3 + (i / 14);
@@ -243,14 +243,14 @@ pub mod tests {
         delete(&mut sub[64..]);
         card.fill(&[100, 200 + 14 * 3], &sub);
         let mut deeper = dots(300, 100);
-        deeper.extend(short(b"LAST    JPG", 0x20, 301, 100));
+        deeper.extend(short(b"LAST    BIN", 0x20, 301, 100));
         card.fill(&[300], &deeper);
         card.fill(&[301], &noise(77, 100));
         let (_, files, src) = card.scan();
         assert_eq!(files.len(), 21);
         for f in files.iter() {
             assert!(f.origin == Origin::Deleted && f.health == Health::Unknown);
-            if f.name == "LAST.JPG" {
+            if f.name == "LAST.BIN" {
                 assert_eq!(f.path, "_RIP/_AY 2");
                 assert!(read(&src, f) == noise(77, 100));
             } else {
@@ -298,5 +298,52 @@ pub mod tests {
         // What is left of it is at its old place in the file.
         let under = files.iter().find(|f| f.name == "_NDER.BIN").unwrap();
         assert_eq!(under.runs, vec![crate::model::Run::new(card.g.grid.offset(90), 2000)]);
+    }
+
+    /// Clears the upper halves of the first clusters, as Windows does at deletion.
+    fn delete_as_windows(entries: &mut [u8]) {
+        delete(entries);
+        for e in entries.chunks_exact_mut(32).filter(|e| e[11] != 0x0F) {
+            e[20] = 0;
+            e[21] = 0;
+        }
+    }
+
+    #[test]
+    fn upper_halves_that_windows_cleared() {
+        let mut card = Card::new(32, 1, 300_000);
+        let mut root = short(b"LIVE    BIN", 0x20, 140_000, 5000);
+        let mut old = short(b"NEXT    BIN", 0x20, 140_010, 3000);
+        old.extend(short(b"AFTER   BIN", 0x20, 140_020, 3000));
+        old.extend(short(b"FOLDER     ", 0x10, 210_000, 0));
+        // Its nearest place is in use now. Only one other place has something.
+        old.extend(short(b"FAR     BIN", 0x20, 40_000, 700));
+        let mut sub = dots(210_000, 0);
+        let mut inner = short(b"INNER   BIN", 0x20, 210_100, 900);
+        delete_as_windows(&mut inner);
+        sub.extend(inner);
+        delete_as_windows(&mut old);
+        root.extend(old);
+        root.extend(short(b"OTHER   BIN", 0x20, 40_000 + 3 * 65536, 100));
+        card.root(&root);
+        card.link(&(140_000..140_010).collect::<Vec<u32>>());
+        card.link(&[40_000 + 3 * 65536]);
+        let clusters = |start: u32, n: u32| (start..start + n).collect::<Vec<u32>>();
+        card.fill(&clusters(140_010, 6), &noise(1, 3000));
+        card.fill(&clusters(140_020, 6), &noise(2, 3000));
+        card.fill(&[210_000], &sub);
+        card.fill(&clusters(210_100, 2), &noise(3, 900));
+        card.fill(&clusters(40_000, 2), &noise(4, 700));
+        // Something else that has the same lower half.
+        card.fill(&clusters(140_010 - 65536, 6), &noise(9, 3000));
+        let (_, files, src) = card.scan();
+        let mut found = 0;
+        for (name, seed, len) in [("_EXT.BIN", 1, 3000), ("_FTER.BIN", 2, 3000), ("_NNER.BIN", 3, 900), ("_AR.BIN", 4, 700)] {
+            let f = files.iter().find(|f| f.name == name).unwrap();
+            assert!(read(&src, f) == noise(seed, len), "{}", name);
+            assert_eq!(f.health, Health::Unknown);
+            found += 1;
+        }
+        assert_eq!(found, 4);
     }
 }

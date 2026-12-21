@@ -26,6 +26,8 @@ pub struct Entry {
     pub born: i64,
     /// Whether the first letter of the name is lost, and an underscore stands for it.
     pub cut: bool,
+    /// Whether the first cluster is what the entry says, or was checked.
+    pub sure: bool,
 }
 
 impl Entry {
@@ -69,6 +71,7 @@ pub fn parse(raw: &[u8], wide: bool) -> Vec<Entry> {
             modified,
             born: if birth == 0 { modified * 100 } else { birth },
             cut,
+            sure: true,
         });
     }
     restore_letters(&mut out);
