@@ -5,12 +5,15 @@
 //! request needs from then on. Requests with a foreign `Host` or `Origin` are refused, which
 //! stops other sites, also those that point their name at 127.0.0.1.
 
-use crate::cli::VERSION;
+use crate::cli::{device_json, VERSION};
 use crate::http::{self, Body, Handler, Reply, Request};
 use crate::json;
 use crate::platform;
+use crate::scan::{self, Session, Stage};
+use crate::view::{Index, GROUPS};
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const PAGE: &str = include_str!("ui/index.html");
 const STYLE: &str = include_str!("ui/app.css");
@@ -27,6 +30,25 @@ struct App {
     /// What the opened address carries, and what the cookie carries.
     token: String,
     cookie: String,
+    open: Mutex<Option<Arc<Open>>>,
+    scans: AtomicU64,
+}
+
+/// A scan, and what the interface keeps about it.
+struct Open {
+    id: u64,
+    /// What the person calls the source.
+    name: String,
+    session: Arc<Session>,
+    index: Mutex<Index>,
+    meter: Mutex<Meter>,
+}
+
+/// Measures the speed over the last seconds.
+struct Meter {
+    stage: Stage,
+    /// Milliseconds, bytes read, and progress in the stage.
+    samples: Vec<(u64, u64, u64)>,
 }
 
 /// How to start the interface.
@@ -67,10 +89,128 @@ fn same(a: &str, b: &str) -> bool {
     x == 0
 }
 
+impl Meter {
+    /// Adds a sample. Gives the bytes a second, and the seconds that the stage has left if
+    /// that can be told.
+    fn read(&mut self, stage: Stage, now: (u64, u64, u64), total: u64) -> (u64, Option<u64>) {
+        if self.stage != stage {
+            self.stage = stage;
+            self.samples.clear();
+        }
+        let last = self.samples.last().map(|s| s.0);
+        if last.is_none() || last.unwrap_or(0) + 400 <= now.0 {
+            self.samples.push(now);
+        }
+        if self.samples.len() > 20 {
+            self.samples.remove(0);
+        }
+        let first = self.samples[0];
+        let millis = now.0.saturating_sub(first.0);
+        if millis < 400 {
+            return (0, None);
+        }
+        let speed = now.1.saturating_sub(first.1).saturating_mul(1000) / millis;
+        let done = now.2.saturating_sub(first.2);
+        if done == 0 || total <= now.2 || millis < 1500 {
+            return (speed, None);
+        }
+        (speed, Some(((total - now.2) as u128 * millis as u128 / done as u128 / 1000) as u64))
+    }
+}
+
+impl Open {
+    /// The index, with what the scan has found up to now.
+    fn index(&self) -> MutexGuard<'_, Index> {
+        let mut index = self.index.lock().unwrap();
+        if index.len() < self.session.count() {
+            let volumes = self.session.volumes();
+            let new = self.session.since(index.len());
+            index.add(new, &volumes);
+        }
+        index
+    }
+
+    fn status(&self) -> String {
+        let s = &self.session;
+        let stage = s.stage();
+        let (done, total) = s.progress();
+        let read = s.disk.bytes_read();
+        let (speed, left) = self.meter.lock().unwrap().read(stage, (s.millis(), read, done), total);
+        let mut out = String::from("{");
+        json::put_num(&mut out, "scan", self.id);
+        json::put_str(&mut out, "source", &s.path);
+        json::put_str(&mut out, "name", &self.name);
+        json::put_num(&mut out, "size", crate::disk::Source::size(&*s.disk));
+        json::put_bool(&mut out, "deep", s.options.deep);
+        json::put_str(&mut out, "stage", stage.name());
+        json::put_num(&mut out, "done", done);
+        json::put_num(&mut out, "total", total);
+        json::put_num(&mut out, "millis", s.millis());
+        json::put_num(&mut out, "read", read);
+        json::put_num(&mut out, "speed", speed);
+        if let Some(n) = left {
+            json::put_num(&mut out, "left", n);
+        }
+        json::put_bool(&mut out, "paused", s.paused());
+        json::put_bool(&mut out, "finished", s.finished());
+        json::key(&mut out, "notes");
+        out.push('[');
+        for (i, n) in s.notes().iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json::string(&mut out, n);
+        }
+        out.push(']');
+        json::key(&mut out, "volumes");
+        out.push('[');
+        for (i, v) in s.volumes().iter().enumerate() {
+            out.push_str(if i > 0 { ",{" } else { "{" });
+            json::put_str(&mut out, "fs", v.fs.name());
+            json::put_str(&mut out, "label", &v.label);
+            json::put_num(&mut out, "offset", v.base);
+            json::put_num(&mut out, "size", v.len);
+            json::put_bool(&mut out, "lost", v.lost);
+            out.push('}');
+        }
+        out.push(']');
+        let index = self.index();
+        json::put_num(&mut out, "files", index.len() as u64);
+        json::key(&mut out, "groups");
+        out.push('{');
+        for (i, g) in GROUPS.iter().enumerate() {
+            json::put_num(&mut out, g.name(), index.totals[i].0);
+        }
+        out.push('}');
+        json::key(&mut out, "map");
+        out.push('[');
+        for (i, n) in index.map.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("{}", n));
+        }
+        out.push(']');
+        json::put_num(&mut out, "picked", index.picked);
+        json::put_num(&mut out, "pickedBytes", index.picked_bytes);
+        out.push('}');
+        out
+    }
+}
+
 /// Serves the interface until the process ends.
 pub fn serve(options: &Options) -> Result<(), String> {
     let (listener, port) = http::listen(options.port)?;
-    let app = Arc::new(App { port, token: secret()?, cookie: secret()? });
+    let app = Arc::new(App {
+        port,
+        token: secret()?,
+        cookie: secret()?,
+        open: Mutex::new(None),
+        scans: AtomicU64::new(0),
+    });
+    if !options.source.is_empty() {
+        app.start(&options.source, "", true, false)?;
+    }
     let address = format!("http://127.0.0.1:{}/?token={}", port, app.token);
     if options.child {
         println!("{}", address);
@@ -168,17 +308,32 @@ impl App {
     fn ask(&self, name: &str, _r: &Request) -> Reply {
         match name {
             "state" => self.state(),
+            "devices" => devices(),
+            "status" => match self.current() {
+                Some(open) => Reply::json(open.status()),
+                None => Reply::json("{\"scan\":0}".to_string()),
+            },
             _ => Reply::error(404, "There is no such request."),
         }
     }
 
     /// Requests that change something.
     fn change(&self, name: &str, r: &Request) -> Reply {
-        let _body = match json::parse(&String::from_utf8_lossy(&r.body)) {
+        let body = match json::parse(&String::from_utf8_lossy(&r.body)) {
             Some(v) => v,
             None => return Reply::error(400, "The request isn't JSON."),
         };
         match name {
+            "scan" => match self.start(
+                body.get("source").as_str(),
+                body.get("name").as_str(),
+                body.get("deep").as_bool(),
+                body.get("everywhere").as_bool(),
+            ) {
+                Ok(open) => Reply::json(open.status()),
+                Err(text) => Reply::error(409, &text),
+            },
+            "scan/pause" | "scan/resume" | "scan/stop" | "scan/close" => self.steer(name),
             "quit" => {
                 // The reply has to leave first.
                 std::thread::spawn(|| {
@@ -189,6 +344,55 @@ impl App {
             }
             _ => Reply::error(404, "There is no such request."),
         }
+    }
+
+    fn current(&self) -> Option<Arc<Open>> {
+        self.open.lock().unwrap().clone()
+    }
+
+    /// Starts a scan, in place of the one before.
+    fn start(&self, source: &str, name: &str, deep: bool, everywhere: bool) -> Result<Arc<Open>, String> {
+        if source.is_empty() {
+            return Err("Choose what to scan first.".to_string());
+        }
+        let options = scan::Options { deep, everywhere, threads: 0 };
+        let session = Arc::new(Session::new(source, options)?);
+        let size = crate::disk::Source::size(&*session.disk);
+        let file = match source.rfind(|c| c == '/' || c == '\\') {
+            Some(at) => &source[at + 1..],
+            None => source,
+        };
+        let open = Arc::new(Open {
+            id: self.scans.fetch_add(1, Ordering::SeqCst) + 1,
+            name: if name.is_empty() { file.to_string() } else { name.to_string() },
+            session: session.clone(),
+            index: Mutex::new(Index::new(size)),
+            meter: Mutex::new(Meter { stage: Stage::Waiting, samples: Vec::new() }),
+        });
+        let old = std::mem::replace(&mut *self.open.lock().unwrap(), Some(open.clone()));
+        if let Some(old) = old {
+            old.session.stop();
+        }
+        std::thread::spawn(move || scan::run(&session));
+        Ok(open)
+    }
+
+    fn steer(&self, name: &str) -> Reply {
+        let open = match self.current() {
+            Some(o) => o,
+            None => return Reply::error(409, "No scan is open."),
+        };
+        match name {
+            "scan/pause" => open.session.set_paused(true),
+            "scan/resume" => open.session.set_paused(false),
+            "scan/stop" => open.session.stop(),
+            _ => {
+                open.session.stop();
+                *self.open.lock().unwrap() = None;
+                return Reply::json("{\"scan\":0}".to_string());
+            }
+        }
+        Reply::json(open.status())
     }
 
     fn state(&self) -> Reply {
@@ -202,12 +406,30 @@ impl App {
     }
 }
 
+fn devices() -> Reply {
+    let mut out = String::from("[");
+    for (i, d) in platform::devices().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&device_json(d));
+    }
+    out.push(']');
+    Reply::json(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn app() -> App {
-        App { port: 80, token: "a".repeat(64), cookie: "b".repeat(64) }
+        App {
+            port: 80,
+            token: "a".repeat(64),
+            cookie: "b".repeat(64),
+            open: Mutex::new(None),
+            scans: AtomicU64::new(0),
+        }
     }
 
     fn get(path: &str, headers: &[(&str, &str)]) -> Request {
@@ -259,5 +481,33 @@ mod tests {
         let set = reply.headers.iter().find(|h| h.0 == "Set-Cookie").unwrap();
         assert!(set.1.contains("HttpOnly; SameSite=Strict") && !set.1.contains(&a.token));
         assert_ne!(secret().unwrap(), secret().unwrap());
+    }
+
+    #[test]
+    fn the_time_that_is_left() {
+        let mut m = Meter { stage: Stage::Waiting, samples: Vec::new() };
+        assert_eq!(m.read(Stage::Sweep, (0, 0, 0), 1000), (0, None));
+        assert_eq!(m.read(Stage::Sweep, (1000, 500, 100), 1000), (500, None));
+        assert_eq!(m.read(Stage::Sweep, (2000, 1000, 200), 1000), (500, Some(8)));
+        // Another stage counts other things.
+        assert_eq!(m.read(Stage::Rebuild, (3000, 1500, 1), 10), (0, None));
+    }
+
+    #[test]
+    fn a_scan() {
+        let a = app();
+        let path = std::env::temp_dir().join("recuva-api-test.bin");
+        std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+        assert!(a.start("/no/such/file", "", true, false).is_err());
+        let open = a.start(&path.to_string_lossy(), "", true, false).unwrap();
+        while !open.session.finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let v = json::parse(&open.status()).unwrap();
+        assert_eq!((v.get("name").as_str(), v.get("stage").as_str()), ("recuva-api-test.bin", "done"));
+        assert_eq!((v.get("size").as_u64(), v.get("scan").as_u64()), (1 << 20, 1));
+        a.steer("scan/close");
+        assert!(a.current().is_none());
+        std::fs::remove_file(&path).unwrap();
     }
 }
