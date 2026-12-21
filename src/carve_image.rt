@@ -1,5 +1,6 @@
 //! Recognizing and rebuilding photos and pictures. See `carve.rt`.
 
+use crate::bmff;
 use crate::carve::Carved;
 use crate::disk::Source;
 use crate::gif;
@@ -21,6 +22,8 @@ pub enum Kind {
     Ico,
     Icns,
     Qoi,
+    /// HEIC, HEIF, AVIF and CR3.
+    Heif,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -34,6 +37,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         b'B' if pictures::is_bmp(sector) => Some(Kind::Bmp),
         b'R' if pictures::is_webp(sector) => Some(Kind::Webp),
         0 if pictures::is_ico(sector) => Some(Kind::Ico),
+        0 if bmff::brand(sector).is_some() => Some(Kind::Heif),
         b'i' if pictures::is_icns(sector) => Some(Kind::Icns),
         b'q' if pictures::is_qoi(sector) => Some(Kind::Qoi),
         _ => None,
@@ -51,6 +55,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Ico => laid(pictures::ico),
         Kind::Icns => laid(pictures::icns),
         Kind::Qoi => laid(pictures::qoi),
+        Kind::Heif => laid(bmff::walk),
     }
 }
 
@@ -84,7 +89,8 @@ pub fn thumbnail(ext: &str, read: &dyn Fn(u64, &mut [u8]) -> usize, size: u64) -
 pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
     let known = matches!(
         ext,
-        "jpg" | "jpeg" | "jpe" | "png" | "apng" | "gif" | "bmp" | "webp" | "ico" | "icns" | "qoi"
+        "jpg" | "jpeg" | "jpe" | "png" | "apng" | "gif" | "bmp" | "webp" | "ico" | "icns" | "qoi" | "heic"
+            | "heif" | "hif" | "avif" | "cr3"
     );
     if known { Some(detect(head).is_some()) } else { None }
 }
