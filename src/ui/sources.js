@@ -1,6 +1,7 @@
 // The first screen: which disk to look at, and how.
 import { box, button, get, h, icon, post, say, size, span, tool } from './core.js';
 import { pick } from './files.js';
+import { results } from './results.js';
 import { show, state } from './shell.js';
 
 // Volumes that a Mac makes for itself. Nobody keeps files in them.
@@ -44,11 +45,13 @@ export async function sources() {
   let chosen = null;
   let deep = true;
   let everywhere = false;
-  let opened = new Set();
+  const opened = new Set();
+  const images = [];
   const list = h('div', { class: 'list' });
   const setup = h('aside', { id: 'setup', 'aria-label': 'Scan' });
   show(h('div', { id: 'sources' }, list, setup));
 
+  const back = h('div', { class: 'notice', hidden: true });
   const rights = !state.elevated && h('div', { class: 'notice' }, icon('lock'), h('div', null,
     h('b', null, 'Recuva can’t read disks yet. '), state.hint, ' Until then you can open a disk image.'));
 
@@ -66,7 +69,10 @@ export async function sources() {
 
   async function image() {
     const file = await pick();
-    if (file) choose({ ...file, image: true, disk: { model: 'Disk image', ssd: false, trim: false } });
+    if (!file) return;
+    const s = { ...file, image: true, disk: { model: 'Disk image', ssd: false, trim: false } };
+    if (!images.some(i => i.path === s.path)) images.push(s);
+    choose(s);
   }
 
   function source(s) {
@@ -99,6 +105,10 @@ export async function sources() {
         { class: 'fold', onclick() { opened.add(d.path); draw(); } }, 'right'));
   }
 
+  const opens = () => images.length > 0 && h('section', { class: 'disk', 'aria-label': 'Disk images' },
+    h('header', null, icon('image-file'), h('div', { class: 'grow' }, h('h2', null, 'Disk images'))),
+    images.map(source));
+
   function mode(isDeep, name, line, more) {
     return h('div', { class: 'mode' },
       box('radio', { name: 'mode', id: `mode-${isDeep}`, checked: deep === isDeep, onchange() { deep = isDeep; drawSetup(); } }),
@@ -121,7 +131,6 @@ export async function sources() {
         try {
           const name = s.whole ? title(s.disk) : s.name;
           await post('scan', { source: s.path, name, deep, everywhere: deep && everywhere });
-          const { results } = await import('./results.js');
           results();
         } catch (e) {
           problem.replaceChildren(icon('warn'), h('div', null, e.message));
@@ -154,7 +163,7 @@ export async function sources() {
   function draw() {
     const focus = document.activeElement?.closest('.source') && chosen?.path;
     const top = list.scrollTop;
-    list.replaceChildren(head, rights || '', ...(groups
+    list.replaceChildren(head, back, rights || '', opens() || '', ...(groups
       ? groups.length ? groups.map(disk) : [h('div', { class: 'empty' }, icon('disk'), h('h2', null, 'No disks found'), h('p', null, 'Connect the disk and look again, or open an image of it.'))]
       : [h('div', { class: 'empty' }, h('p', null, 'Looking for disks…'))]));
     list.scrollTop = top;
@@ -167,6 +176,11 @@ export async function sources() {
     groups = group(await get('devices'));
     say(`${groups.length} disks`);
     draw();
+  }
+  const last = await get('status');
+  if (last.scan) {
+    back.replaceChildren(icon('search'), h('div', { class: 'grow' }, h('b', null, last.name), last.finished ? ' was scanned. Its results are still here.' : ' is still being scanned.'), button('Show results', { onclick: results }));
+    back.hidden = false;
   }
   await load();
 }
