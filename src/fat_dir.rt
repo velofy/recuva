@@ -79,7 +79,7 @@ pub fn parse(raw: &[u8], wide: bool) -> Vec<Entry> {
 }
 
 /// What the names of a camera's files have in common: `MG_` and `JPG` in `IMG_0001.JPG`.
-fn pattern(name: &str) -> Option<String> {
+pub fn pattern(name: &str) -> Option<String> {
     let dot = name.rfind('.')?;
     let from = name.char_indices().nth(1)?.0;
     let to = name.char_indices().nth(4)?.0;
@@ -173,6 +173,15 @@ pub fn continues(raw: &[u8]) -> bool {
         count += 1;
     }
     count > 0
+}
+
+/// Whether a sector can be in the middle of a folder. This is for every sector of a disk,
+/// so the first entry has to look right before the others are read.
+pub fn goes_on(sector: &[u8]) -> bool {
+    let attr = u8_at(sector, 11);
+    let long = attr & 0x3F == LONG && u8_at(sector, 12) == 0 && le16(sector, 26) == 0;
+    let short = attr & 0xC8 == 0 && u8_at(sector, 12) & !0x18 == 0 && attr != 0;
+    (long || short) && u8_at(sector, 0) != 0 && sector.len() >= 512 && continues(&sector[..512])
 }
 
 /// Whether an entry is `.` or `..`.

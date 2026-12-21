@@ -4,6 +4,7 @@
 //! folders are still there. Each starts with its own cluster number and its parent's, so
 //! the tree can be put together again.
 
+use crate::carve;
 use crate::disk::{read_vec, Source};
 use crate::fat_boot::{self, Geometry};
 use crate::fat_dir;
@@ -45,25 +46,38 @@ impl<'a> Sink for Silent<'a> {
     }
 }
 
+/// The folders that one geometry explains.
+struct Group {
+    g: Geometry,
+    /// Whether its boot sector is there.
+    known: bool,
+    starts: Vec<Start>,
+    /// Clusters in which a folder goes on.
+    more: Vec<u32>,
+}
+
 pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
     let mut starts: Vec<Start> = Vec::new();
+    // Where folders go on. A folder of several sectors has many of these.
+    let mut more: Vec<u64> = Vec::new();
     for (hint, off) in hints.iter() {
-        if *hint == Hint::FatDir && starts.len() < MOST {
+        if *hint == Hint::FatDir {
             let raw = read_vec(src, *off, 2 * fat_dir::ENTRY);
-            if let Some((own, up)) = fat_dir::folder_start(&raw, true) {
-                starts.push(Start { off: *off, own, up });
+            match fat_dir::folder_start(&raw, true) {
+                Some((own, up)) if starts.len() < MOST => starts.push(Start { off: *off, own, up }),
+                None if more.len() < 8 * MOST => more.push(*off),
+                _ => {}
             }
         }
     }
-    if starts.is_empty() {
+    if starts.is_empty() && more.is_empty() {
         return;
     }
     // The clusters that files have now, as ranges of the source.
     let mut used: Vec<(u64, u64)> = Vec::new();
+    let mut left = starts.clone();
+    let mut groups: Vec<Group> = Vec::new();
     for vol in vols.iter() {
-        if sink.stopped() {
-            return;
-        }
         if !matches!(vol.fs, FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32) {
             continue;
         }
@@ -73,32 +87,118 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
             used.push((g.base, g.grid.data.saturating_sub(g.base)));
             Table::new(src, &g).used(sink).ranges(&g.grid, &mut used);
         }
-        let mine: Vec<Start> = starts.iter().filter(|s| fits(s, &g)).copied().collect();
-        if mine.is_empty() {
-            continue;
-        }
-        starts.retain(|s| !fits(s, &g));
-        // What the volume's own records lead to is known already.
-        let mut tree = Tree::new(src, &g, sink);
-        let mut silent = Silent { inner: sink };
-        tree.live(&mut silent);
-        tree.collect(&mut silent);
-        let left: Vec<Start> = mine.into_iter().filter(|s| !tree.read(s.own)).collect();
-        if !left.is_empty() {
-            rebuild(&mut tree, &left, sink);
-        }
+        groups.push(group(&mut left, g, true));
     }
     let used = Ranges::build(used);
-    while let Some(grid) = infer_grid(&starts, src.size()) {
+    while let Some(grid) = infer_grid(&left, src.size()) {
         if sink.stopped() {
             return;
         }
-        let g = Geometry::of_grid(grid);
-        let mine: Vec<Start> = starts.iter().filter(|s| fits(s, &g)).copied().collect();
-        starts.retain(|s| !fits(s, &g));
-        let mut tree = Tree::old(src, &g, Bits::from_ranges(&grid, &used));
-        rebuild(&mut tree, &mine, sink);
+        groups.push(group(&mut left, Geometry::of_grid(grid), false));
     }
+    for s in left.clone().iter().take(256) {
+        if let Some(grid) = infer_from_one(src, s) {
+            groups.push(group(&mut left, Geometry::of_grid(grid), false));
+        }
+    }
+    share(src, &starts, &more, &mut groups);
+    for group in groups.into_iter() {
+        if group.starts.is_empty() && group.more.is_empty() {
+            continue;
+        }
+        let mut tree = if group.known {
+            // What the volume's own records lead to is known already.
+            let mut tree = Tree::new(src, &group.g, sink);
+            let mut silent = Silent { inner: sink };
+            tree.live(&mut silent);
+            tree.collect(&mut silent);
+            tree
+        } else {
+            Tree::old(src, &group.g, Bits::from_ranges(&group.g.grid, &used))
+        };
+        let lost: Vec<Start> = group.starts.into_iter().filter(|s| !tree.read(s.own)).collect();
+        let rests: Vec<u32> = group.more.into_iter().filter(|c| !tree.used().get(*c)).collect();
+        if !lost.is_empty() || !rests.is_empty() {
+            tree.set_more(rests);
+            rebuild(&mut tree, &lost, sink);
+        }
+    }
+}
+
+/// Takes the folders that fit a geometry out of `left`.
+fn group(left: &mut Vec<Start>, g: Geometry, known: bool) -> Group {
+    let starts: Vec<Start> = left.iter().filter(|s| fits(s, &g)).copied().collect();
+    left.retain(|s| !fits(s, &g));
+    Group { g, known, starts, more: Vec::new() }
+}
+
+/// Gives each part of a folder that has no start to the geometry that it belongs to.
+fn share(src: &dyn Source, starts: &[Start], more: &[u64], groups: &mut [Group]) {
+    let homes: HashMap<u64, usize> = {
+        let mut out = HashMap::new();
+        for (i, group) in groups.iter().enumerate() {
+            for s in group.starts.iter() {
+                out.insert(s.off, i);
+            }
+        }
+        out
+    };
+    let tops: HashSet<u64> = starts.iter().map(|s| s.off).collect();
+    let mut before: Option<(u64, Option<usize>)> = None;
+    for off in more.iter() {
+        // The sectors behind a folder's first one are the same folder's.
+        let near = off.saturating_sub(512);
+        let home = match before {
+            Some((at, home)) if at == near => home,
+            _ if tops.contains(&near) => homes.get(&near).copied(),
+            _ => likeliest(src, *off, groups),
+        };
+        before = Some((*off, home));
+        if let Some(i) = home {
+            if let Some(cluster) = cluster_at(*off, &groups[i].g.grid) {
+                groups[i].more.push(cluster);
+            }
+        }
+    }
+}
+
+/// The geometry in which the files of a folder's part start where files start. If that
+/// doesn't tell, the one that has the most folders.
+fn likeliest(src: &dyn Source, off: u64, groups: &[Group]) -> Option<usize> {
+    let mut best: Option<(u32, usize, usize)> = None;
+    for (i, group) in groups.iter().enumerate() {
+        if cluster_at(off, &group.g.grid).is_none() {
+            continue;
+        }
+        let score = hits(src, off, &group.g.grid);
+        if best.is_none_or(|b| (score, group.starts.len()) > (b.0, b.1)) {
+            best = Some((score, group.starts.len(), i));
+        }
+    }
+    best.map(|b| b.2)
+}
+
+/// How many of the entries at `off` lead to the start of a file or a folder.
+fn hits(src: &dyn Source, off: u64, grid: &Grid) -> u32 {
+    let raw = read_vec(src, off, 512);
+    let mut score = 0u32;
+    for e in fat_dir::parse(&raw, true).iter().filter(|e| grid.has(e.cluster)) {
+        let head = read_vec(src, grid.offset(e.cluster), 4096);
+        let right = if e.dir {
+            fat_dir::folder_start(&head, true).is_some_and(|s| s.0 == e.cluster)
+        } else {
+            carve::detect(&head).is_some()
+        };
+        score += right as u32;
+    }
+    score
+}
+
+/// The cluster that starts at an offset.
+fn cluster_at(off: u64, grid: &Grid) -> Option<u32> {
+    let at = off.checked_sub(grid.data)?;
+    let index = at / grid.cluster;
+    if at % grid.cluster == 0 && index < grid.count as u64 { Some(index as u32 + 2) } else { None }
 }
 
 /// Works out where the clusters of a volume were whose boot sector is gone. Two folders
@@ -132,8 +232,30 @@ fn infer_grid(starts: &[Start], size: u64) -> Option<Grid> {
         }
     }
     let ((cluster, data), _) = best?;
-    let count = (size.saturating_sub(data) / cluster).min(0x0FFF_FFF5) as u32;
-    Some(Grid { data, cluster, count })
+    Some(grid_from(data, cluster, size))
+}
+
+/// The clusters from `data` to the end of the source.
+fn grid_from(data: u64, cluster: u64, size: u64) -> Grid {
+    Grid { data, cluster, count: (size.saturating_sub(data) / cluster).min(0x0FFF_FFF5) as u32 }
+}
+
+/// Does the same with one folder. The right size of a cluster is the one with which its
+/// files start where files start.
+fn infer_from_one(src: &dyn Source, s: &Start) -> Option<Grid> {
+    let mut best: Option<(u32, Grid)> = None;
+    let mut cluster = 512u64;
+    while cluster <= 256 * 1024 {
+        if let Some(data) = s.off.checked_sub((s.own as u64).saturating_sub(2).saturating_mul(cluster)) {
+            let grid = grid_from(data, cluster, src.size());
+            let score = hits(src, s.off, &grid);
+            if score >= 2 && best.is_none_or(|b| score > b.0) {
+                best = Some((score, grid));
+            }
+        }
+        cluster *= 2;
+    }
+    best.map(|b| b.1)
 }
 
 /// Whether a folder is where its own number says, in a volume.
@@ -176,6 +298,7 @@ fn rebuild(tree: &mut Tree, starts: &[Start], sink: &mut dyn Sink) {
             tree.collect(sink);
         }
     }
+    tree.add_rests(sink);
     tree.lost(sink);
 }
 
@@ -280,6 +403,42 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_goes_on_far_away() {
+        let mut card = Card::new(16, 1, 9000);
+        let mut folder = dots(50, 0);
+        for i in 0..14u32 {
+            folder.extend(short(format!("IMG_{:04}BIN", i).as_bytes(), 0x20, 100 + i, 400));
+        }
+        // The rest of it isn't behind the last file, because that was deleted early.
+        let mut rest = Vec::new();
+        for i in 14..20u32 {
+            rest.extend(short(format!("IMG_{:04}BIN", i).as_bytes(), 0x20, 100 + i, 400));
+        }
+        let other = short(b"LETTER  BIN", 0x20, 300, 400);
+        card.fill(&[50], &folder);
+        card.fill(&[7000], &rest);
+        card.fill(&[6000], &other);
+        for i in 0..20u32 {
+            card.fill(&[100 + i], &noise(i, 400));
+        }
+        card.fill(&[300], &noise(99, 400));
+        let src = Memory { data: card.disk.clone() };
+        let vol = probe(&src, 0, src.size()).unwrap();
+        let mut sink = Kept { files: Vec::new() };
+        harvest(&src, &sweep(&card.disk), &[vol], &mut sink);
+        assert_eq!(sink.files.len(), 21);
+        for f in sink.files.iter() {
+            if f.name == "LETTER.BIN" {
+                assert_eq!(f.path, "Lost folder 6000");
+            } else {
+                assert_eq!(f.path, "Lost folder 50");
+                let i: u32 = f.name[4..8].parse().unwrap();
+                assert!(read(&src, f) == noise(i, 400));
+            }
+        }
+    }
+
+    #[test]
     fn a_camera_folder_gets_its_name_back() {
         assert!(camera_folder("100CANON") && camera_folder("999_ABC1") && camera_folder("101msdcf"));
         assert!(!camera_folder("099CANON") && !camera_folder("100CANO") && !camera_folder("100 ANON"));
@@ -296,7 +455,7 @@ mod tests {
         let vol = probe(&src, 0, src.size()).unwrap();
         let mut sink = Kept { files: Vec::new() };
         let hints = sweep(&card.disk);
-        assert_eq!(hints.iter().filter(|h| h.0 == Hint::FatDir).count(), 3);
+        assert_eq!(hints.iter().filter(|h| h.0 == Hint::FatDir).count(), 4);
         assert_eq!(hints.iter().filter(|h| h.0 == Hint::Boot).count(), 2);
         harvest(&src, &hints, &[vol], &mut sink);
         assert!(sink.files.is_empty());

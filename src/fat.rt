@@ -56,6 +56,7 @@ pub fn sniff(sector: &[u8]) -> Option<Hint> {
     match sector.first() {
         Some(b'.') if fat_dir::folder_start(sector, true).is_some() => Some(Hint::FatDir),
         Some(0xEB | 0xE9) if fat_boot::looks_like(sector) => Some(Hint::Boot),
+        _ if fat_dir::goes_on(sector) => Some(Hint::FatDir),
         _ => None,
     }
 }
