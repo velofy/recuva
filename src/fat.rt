@@ -260,4 +260,43 @@ pub mod tests {
             }
         }
     }
+
+    /// Sets both times of an entry to `t` steps of two seconds after noon.
+    pub fn at_time(mut e: Vec<u8>, t: u16) -> Vec<u8> {
+        let from = e.len() - 32;
+        for at in [14, 22] {
+            crate::fat_boot::tests::put16(&mut e, from + at, (12 << 11) | t);
+        }
+        e
+    }
+
+    #[test]
+    fn the_youngest_file_has_the_content() {
+        let mut card = Card::new(16, 1, 9000);
+        // One after the other had cluster 60 or a cluster behind it, and all are deleted.
+        let mut old = at_time(short(b"FIRST   BIN", 0x20, 60, 2000), 1);
+        old.extend(at_time(short(b"SECOND  BIN", 0x20, 60, 2000), 2));
+        old.extend(at_time(short(b"BEFORE  BIN", 0x20, 58, 2000), 1));
+        old.extend(at_time(short(b"INSIDE  BIN", 0x20, 62, 600), 1));
+        // Renamed: two entries for one file.
+        old.extend(at_time(short(b"OLDNAME BIN", 0x20, 80, 600), 1));
+        old.extend(at_time(short(b"NEWNAME BIN", 0x20, 80, 600), 1));
+        // A live file took the clusters behind the start of this one.
+        old.extend(at_time(short(b"UNDER   BIN", 0x20, 90, 2000), 1));
+        delete(&mut old);
+        old.extend(at_time(short(b"LIVE    BIN", 0x20, 92, 600), 5));
+        card.root(&old);
+        card.link(&[92, 93]);
+        let (_, files, _) = card.scan();
+        let health = |name: &str| files.iter().find(|f| f.name == name).unwrap().health;
+        assert_eq!(health("_ECOND.BIN"), Health::Unknown);
+        assert_eq!(health("_IRST.BIN"), Health::Poor);
+        assert_eq!(health("_EFORE.BIN"), Health::Partial);
+        assert_eq!(health("_NSIDE.BIN"), Health::Poor);
+        assert_eq!((health("_LDNAME.BIN"), health("_EWNAME.BIN")), (Health::Unknown, Health::Unknown));
+        assert_eq!(health("_NDER.BIN"), Health::Partial);
+        // What is left of it is at its old place in the file.
+        let under = files.iter().find(|f| f.name == "_NDER.BIN").unwrap();
+        assert_eq!(under.runs, vec![crate::model::Run::new(card.g.offset(90), 2000)]);
+    }
 }

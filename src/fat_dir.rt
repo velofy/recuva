@@ -21,8 +21,19 @@ pub struct Entry {
     pub size: u32,
     pub created: i64,
     pub modified: i64,
+    /// When it was made, in hundredths of a second since 1970. If that isn't known, when
+    /// it was changed.
+    pub born: i64,
     /// Whether the first letter of the name is lost, and an underscore stands for it.
     pub cut: bool,
+}
+
+impl Entry {
+    /// When the file got its clusters, or was written last, in hundredths of a second.
+    /// A copy keeps the time of the last change, so that one alone doesn't tell.
+    pub fn written(&self) -> i64 {
+        self.born.max(self.modified * 100)
+    }
 }
 
 /// Reads the entries of a directory. `wide` says that cluster numbers have an upper half.
@@ -46,14 +57,17 @@ pub fn parse(raw: &[u8], wide: bool) -> Vec<Entry> {
             Some(long) => long,
             None => short_name(e),
         };
+        let modified = text::dos_time(le16(e, 24), le16(e, 22));
+        let birth = born(e);
         out.push(Entry {
             name,
             deleted,
             dir: e[11] & DIRECTORY != 0,
             cluster: cluster(e, wide),
             size: le32(e, 28),
-            created: created(e),
-            modified: text::dos_time(le16(e, 24), le16(e, 22)),
+            created: birth / 100,
+            modified,
+            born: if birth == 0 { modified * 100 } else { birth },
             cut,
         });
     }
@@ -119,14 +133,11 @@ pub fn cluster(e: &[u8], wide: bool) -> u32 {
     high << 16 | le16(e, 26) as u32
 }
 
-/// When the folder that starts with `raw` was made.
-pub fn born(raw: &[u8]) -> i64 {
-    created(raw)
-}
-
-fn created(e: &[u8]) -> i64 {
+/// When a file was made, in hundredths of a second since 1970, or 0. For a folder, its
+/// first entry says the same.
+pub fn born(e: &[u8]) -> i64 {
     let t = text::dos_time(le16(e, 16), le16(e, 14));
-    if t == 0 { 0 } else { t + (u8_at(e, 13) / 100) as i64 }
+    if t == 0 { 0 } else { t * 100 + u8_at(e, 13) as i64 }
 }
 
 /// If `raw` is the start of a folder, its own cluster and its parent's, which is 0 for
