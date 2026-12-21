@@ -289,6 +289,25 @@ pub struct Record {
     pub streams: Vec<Stream>,
 }
 
+/// Whether a sector starts a file record.
+pub fn is_record(b: &[u8]) -> bool {
+    let list = le16(b, 4) as usize;
+    let count = le16(b, 6) as usize;
+    let first = le16(b, 0x14) as usize;
+    let used = le32(b, 0x18) as usize;
+    let size = le32(b, 0x1C) as usize;
+    b.len() >= STRIDE
+        && &b[..4] == b"FILE"
+        && (0x28..=0x40).contains(&list)
+        && size.is_power_of_two()
+        && (STRIDE..=65536).contains(&size)
+        && count == size / STRIDE + 1
+        && first % 8 == 0
+        && first >= list + count * 2
+        && first <= used
+        && used <= size
+}
+
 /// Reads a file record. Undoes the update sequence in `b`. `at` is its place on the source.
 pub fn parse(b: &mut [u8], at: u64) -> Option<Record> {
     if b.len() < 0x30 || (&b[..4] != b"FILE" && &b[..4] != b"BAAD") {

@@ -3,6 +3,7 @@
 use crate::disk::{read_vec, Source};
 use crate::model::{FsKind, Hint, Hints, Sink, Volume};
 use crate::ntfs_mft::{self as mft, Boot, Mft};
+use crate::ntfs_names;
 use crate::ntfs_record as record;
 use crate::ntfs_tree::{report, Tree};
 use crate::text;
@@ -103,8 +104,10 @@ pub fn sniff(b: &[u8]) -> Option<Hint> {
     if b.len() < 512 {
         return None;
     }
-    match (b[0], b[3]) {
-        (0xEB, b'N') if mft::boot(b, 0).is_some() => Some(Hint::Boot),
+    match b[0] {
+        b'F' if record::is_record(b) => Some(Hint::MftRecord),
+        b'I' if ntfs_names::is_block(b) => Some(Hint::NtfsIndex),
+        0xEB if mft::boot(b, 0).is_some() => Some(Hint::Boot),
         _ => None,
     }
 }
@@ -157,5 +160,19 @@ mod tests {
         let vol = probe(&src, copy, 512).unwrap();
         assert_eq!(vol.base, base);
         assert!(reopen(&src, &vol).is_some());
+    }
+
+    #[test]
+    fn sniffs_its_structures() {
+        let v = make::Disk::small();
+        assert_eq!(sniff(&v.data[1 << 20..][..4096]), Some(Hint::Boot));
+        for size in [1024, 4096] {
+            assert_eq!(sniff(&make::record(size, 3, 1, 1, 0, &[make::standard(1, 2)])), Some(Hint::MftRecord));
+        }
+        assert_eq!(sniff(&make::index_block(5, 0, &[], &[])), Some(Hint::NtfsIndex));
+        let mut text = b"FILE formats and their INDX, by example. ".repeat(100);
+        assert_eq!(sniff(&text), None);
+        text.drain(..23);
+        assert_eq!((&text[..4], sniff(&text)), (&b"INDX"[..], None));
     }
 }
