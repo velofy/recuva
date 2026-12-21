@@ -119,9 +119,46 @@ pub fn cluster(e: &[u8], wide: bool) -> u32 {
     high << 16 | le16(e, 26) as u32
 }
 
+/// When the folder that starts with `raw` was made.
+pub fn born(raw: &[u8]) -> i64 {
+    created(raw)
+}
+
 fn created(e: &[u8]) -> i64 {
     let t = text::dos_time(le16(e, 16), le16(e, 14));
     if t == 0 { 0 } else { t + (u8_at(e, 13) / 100) as i64 }
+}
+
+/// If `raw` is the start of a folder, its own cluster and its parent's, which is 0 for
+/// the root directory.
+pub fn folder_start(raw: &[u8], wide: bool) -> Option<(u32, u32)> {
+    if raw.len() < 2 * ENTRY || !raw.starts_with(b".          ") || !raw[ENTRY..].starts_with(b"..         ") {
+        return None;
+    }
+    let (own, up) = (&raw[..ENTRY], &raw[ENTRY..2 * ENTRY]);
+    if own[11] & 0xD8 != DIRECTORY || up[11] & 0xD8 != DIRECTORY || le32(own, 28) != 0 || le32(up, 28) != 0 {
+        return None;
+    }
+    Some((cluster(own, wide), cluster(up, wide)))
+}
+
+/// Whether a cluster goes on with a folder's entries: each one up to the end mark is an
+/// entry in which every field makes sense.
+pub fn continues(raw: &[u8]) -> bool {
+    let mut count = 0usize;
+    for e in raw.chunks_exact(ENTRY) {
+        if e[0] == 0 {
+            break;
+        }
+        let number = e[0] & 0x3F;
+        let long = e[11] & 0x3F == LONG && e[12] == 0 && le16(e, 26) == 0;
+        let fine = if long { e[0] == DELETED || (1..=20).contains(&number) } else { strict(e) && e[11] & LABEL == 0 };
+        if !fine {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
 }
 
 /// Whether an entry is `.` or `..`.
@@ -450,5 +487,21 @@ pub mod tests {
         raw.extend(short(b"ASC_0003NEF", 0x20, 9, 1));
         let names: Vec<String> = parse(&raw, true).iter().map(|e| e.name.clone()).collect();
         assert_eq!(names[..3], ["IMG_0001.JPG", "Plain.jpg", "_SC_0001.NEF"]);
+    }
+
+    #[test]
+    fn folders_are_told_from_other_content() {
+        let mut raw = short(b".          ", 0x10, 0x20005, 0);
+        raw.extend(short(b"..         ", 0x10, 7, 0));
+        assert_eq!(folder_start(&raw, true), Some((0x20005, 7)));
+        assert_eq!(folder_start(&raw, false), Some((5, 7)));
+        assert!(!continues(&raw));
+        let mut more = long("a file with a long name.txt", short(b"AFILEW~1TXT", 0x20, 5, 5));
+        more.extend(vec![0u8; 64]);
+        assert!(continues(&more) && folder_start(&more, true).is_none());
+        delete(&mut more[..128]);
+        assert!(continues(&more));
+        more[96 + 24] = 0;
+        assert!(!continues(&more) && !continues(&[0u8; 512]) && !continues(&[0x41u8; 512]));
     }
 }

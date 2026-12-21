@@ -7,7 +7,7 @@ use crate::fat_space::{infer, Bits};
 use crate::fat_table::{Pieces, Table};
 use crate::kernel::fit;
 use crate::model::{push_run, Found, Health, Origin, Run, Sink};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 /// The most that a folder can take: 65536 entries.
 const FOLDER: u64 = 2 * 1024 * 1024;
@@ -132,16 +132,96 @@ impl<'a> Tree<'a> {
         file.runs = self.runs(&pieces, u64::MAX);
         file
     }
+    /// Reads a cluster, if a folder starts there.
+    fn start(&self, cluster: u32) -> Option<Vec<u8>> {
+        let raw = read_vec(self.src, self.g.offset(cluster), self.g.cluster as usize);
+        match fat_dir::folder_start(&raw, self.g.wide()) {
+            Some((own, _)) if own == cluster => Some(raw),
+            _ => None,
+        }
+    }
+
+    /// Goes on with a folder whose chain is gone. `raw` has its first cluster.
+    ///
+    /// A folder gets another cluster when it is full. That is the next free one, so it is
+    /// either right behind the folder, or behind the file that was the last one to fit.
+    fn rest(&self, start: u32, raw: &mut Vec<u8>) {
+        let size = self.g.cluster as usize;
+        let mut last = start;
+        while raw.len() < FOLDER as usize && raw[raw.len() - fat_dir::ENTRY] != 0 {
+            let mut places = vec![last.saturating_add(1)];
+            let recent = fat_dir::parse(&raw[raw.len() - size..], self.g.wide());
+            for e in recent.iter().rev().filter(|e| !e.dir && e.size > 0).take(8) {
+                places.push(e.cluster.saturating_add(self.g.clusters(e.size as u64)));
+            }
+            let mut found = false;
+            for place in places {
+                let Some(next) = self.used.next_free(place) else { continue };
+                let more = read_vec(self.src, self.g.offset(next), size);
+                if next != last && fat_dir::continues(&more) {
+                    raw.extend(more);
+                    last = next;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return;
+            }
+        }
+    }
+
+    /// Reads the deleted folders, and returns the deleted files of the whole volume.
+    fn deleted_folders(&mut self, sink: &mut dyn Sink) -> Vec<Gone> {
+        let mut files: Vec<Gone> = Vec::new();
+        let mut todo: VecDeque<Gone> = std::mem::take(&mut self.gone).into();
+        // Another folder may have taken a folder's place, and then been deleted too. The
+        // one that is there has its time of birth in its own entry, so it goes first.
+        let mut late: Vec<Gone> = Vec::new();
+        let mut done = 0usize;
+        while !sink.stopped() {
+            let (old, first) = match todo.pop_front() {
+                Some(old) => (old, true),
+                None => match late.pop() {
+                    Some(old) => (old, false),
+                    None => break,
+                },
+            };
+            if !old.entry.dir {
+                files.push(old);
+                continue;
+            }
+            let cluster = old.entry.cluster;
+            if !self.g.has(cluster) || self.seen.contains(&cluster) || old.path.len() >= DEEP * 4 {
+                continue;
+            }
+            let Some(mut raw) = self.start(cluster) else { continue };
+            if first && fat_dir::born(&raw) != old.entry.created {
+                late.push(old);
+                continue;
+            }
+            tick(sink, done, done + todo.len());
+            done += 1;
+            self.seen.insert(cluster);
+            self.rest(cluster, &mut raw);
+            let path = join(&old.path, &old.entry.name);
+            for entry in fat_dir::parse(&raw, self.g.wide()) {
+                todo.push_back(Gone { entry, path: path.clone() });
+            }
+        }
+        files
+    }
+
     /// Reports the deleted files.
     pub fn deleted(&mut self, sink: &mut dyn Sink) {
-        let gone = std::mem::take(&mut self.gone);
+        let gone = self.deleted_folders(sink);
         let total = gone.len();
         for (i, old) in gone.into_iter().enumerate() {
             if sink.stopped() {
                 return;
             }
             tick(sink, i, total);
-            if !old.entry.dir && old.entry.size > 0 && self.g.has(old.entry.cluster) {
+            if old.entry.size > 0 && self.g.has(old.entry.cluster) {
                 sink.emit(self.deleted_file(old));
             }
         }
