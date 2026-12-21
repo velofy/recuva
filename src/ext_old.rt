@@ -95,7 +95,7 @@ impl Old {
             old.read_fast(fs, state, log);
         }
         for mut i in std::mem::take(&mut state.gone) {
-            if i.ino < 11 {
+            if fs.sb.owns(i.ino) {
                 continue;
             }
             let known = old.versions.contains_key(&i.ino);
@@ -170,8 +170,7 @@ impl Old {
                 }
                 for (i, all) in slots.into_iter().enumerate() {
                     let ino = (first + b * each + i as u64) as u32;
-                    // The numbers below 11 are the volume's own, such as the journal.
-                    if ino < 11 && ino != ROOT {
+                    if fs.sb.owns(ino) && ino != ROOT {
                         continue;
                     }
                     let live = state.inode(ino);
@@ -197,7 +196,7 @@ impl Old {
     fn read_fast(&mut self, fs: &Fs, state: &State, log: &Log) {
         for (sequence, inode) in log.fast.inodes.iter() {
             let ino = inode.ino;
-            if !inode.is_file() || ino < 11 || ino > fs.sb.inodes || state.inode(ino).map(id) == Some(id(inode)) {
+            if !inode.is_file() || fs.sb.owns(ino) || ino > fs.sb.inodes || state.inode(ino).map(id) == Some(id(inode)) {
                 continue;
             }
             let when = log.when(*sequence);

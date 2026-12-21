@@ -49,6 +49,8 @@ pub struct Super {
     pub label: String,
     /// The inode of the journal, or 0.
     pub journal: u32,
+    /// The inodes of project quotas and of the list of orphans, or 0. No folder has them.
+    pub hidden: [u32; 2],
     /// The superblock's own copy of the journal inode's block map and size, if it has one.
     pub journal_map: Vec<u8>,
     /// The two groups with backups, for a volume with `sparse_super2`.
@@ -146,12 +148,18 @@ impl Super {
             uuid,
             label: text::utf8(&name[..end]),
             journal: if compat & COMPAT_JOURNAL != 0 { le32(b, 224) } else { 0 },
+            hidden: [le32(b, 620), le32(b, 640)],
             journal_map,
             backups: [le32(b, 588), le32(b, 592)],
             seed: if incompat & INCOMPAT_CSUM_SEED != 0 { Some(le32(b, 624)) } else { None },
             made: le32(b, 264),
             written: le32(b, 48),
         })
+    }
+
+    /// Whether an inode is the volume's own. The numbers below 11 are, such as the journal.
+    pub fn owns(&self, ino: u32) -> bool {
+        ino < 11 || self.hidden.contains(&ino)
     }
 
     /// The size of the volume in bytes.
