@@ -13,11 +13,13 @@ pub struct Shape {
     /// Whether the content proves that every byte is the file's, up to the end.
     pub proved: bool,
     pub taken: Option<Taken>,
+    /// Where the file has other pictures inside, such as previews.
+    pub inside: Vec<u64>,
 }
 
 impl Shape {
     pub fn new(ext: &'static str, size: u64) -> Shape {
-        Shape { ext, size, fits: true, proved: false, taken: None }
+        Shape { ext, size, fits: true, proved: false, taken: None, inside: Vec::new() }
     }
 }
 

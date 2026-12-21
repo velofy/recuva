@@ -10,6 +10,7 @@ use crate::photo;
 use crate::pictures::{self, Shape};
 use crate::png;
 use crate::ranges::Ranges;
+use crate::raw;
 use crate::tiff::Read;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,6 +25,9 @@ pub enum Kind {
     Qoi,
     /// HEIC, HEIF, AVIF and CR3.
     Heif,
+    /// TIFF, and the raw files that are built like one.
+    Tiff,
+    Raf,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -39,6 +43,8 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         0 if pictures::is_ico(sector) => Some(Kind::Ico),
         0 if bmff::brand(sector).is_some() => Some(Kind::Heif),
         b'i' if pictures::is_icns(sector) => Some(Kind::Icns),
+        b'I' | b'M' if raw::is_tiff(sector) => Some(Kind::Tiff),
+        b'F' if raw::is_raf(sector) => Some(Kind::Raf),
         b'q' if pictures::is_qoi(sector) => Some(Kind::Qoi),
         _ => None,
     }
@@ -56,6 +62,8 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Icns => laid(pictures::icns),
         Kind::Qoi => laid(pictures::qoi),
         Kind::Heif => laid(bmff::walk),
+        Kind::Tiff => laid(raw::tiff),
+        Kind::Raf => laid(raw::raf),
     }
 }
 
@@ -69,7 +77,9 @@ fn lay(src: &dyn Source, off: u64, end: u64, used: &Ranges, walk: fn(Read, u64) 
     if size == 0 {
         return None;
     }
-    let fine = shape.fits && shape.size <= layout.size() && (shape.proved || layout.straight(size));
+    let fine = shape.fits
+        && shape.size <= layout.size()
+        && (shape.proved || layout.straight(size));
     let (name, created) = match shape.taken {
         Some(t) => (t.name, t.time),
         None => (String::new(), 0),
@@ -90,7 +100,31 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
     let known = matches!(
         ext,
         "jpg" | "jpeg" | "jpe" | "png" | "apng" | "gif" | "bmp" | "webp" | "ico" | "icns" | "qoi" | "heic"
-            | "heif" | "hif" | "avif" | "cr3"
+            | "heif" | "hif" | "avif" | "cr3" | "tif" | "tiff" | "cr2" | "nef" | "nrw" | "arw" | "sr2" | "srf" | "dng"
+            | "orf" | "rw2" | "pef" | "srw" | "3fr" | "erf" | "raf"
     );
     if known { Some(detect(head).is_some()) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{agrees, detect};
+    use crate::jpeg::tests::{SEQUENTIAL, hex};
+    use crate::join::tests::next;
+
+    #[test]
+    fn noise_is_no_picture() {
+        let mut x = 1u32;
+        let mut b: Vec<u8> = (0..4096).map(|_| next(&mut x) as u8).collect();
+        for i in 0..60_000usize {
+            // Any first two bytes, so that every test behind them runs.
+            b[0] = (i >> 8) as u8;
+            b[1] = i as u8;
+            b[2 + i % 60] = next(&mut x) as u8;
+            assert_eq!(detect(&b), None);
+        }
+        assert_eq!(agrees("jpg", &hex(SEQUENTIAL)), Some(true));
+        assert_eq!(agrees("png", &b), Some(false));
+        assert_eq!(agrees("txt", &b), None);
+    }
 }
