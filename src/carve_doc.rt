@@ -5,6 +5,7 @@ use crate::disk::Source;
 use crate::gzip;
 use crate::ranges::Ranges;
 use crate::sqlite;
+use crate::tar;
 use crate::zipfile;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,6 +16,8 @@ pub enum Kind {
     Zip,
     /// SQLite databases.
     Sqlite,
+    /// TAR.
+    Tar,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -26,6 +29,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         0x1F if gzip::starts(sector) => Some(Kind::Gzip),
         b'P' if zipfile::starts(sector) => Some(Kind::Zip),
         b'S' if sqlite::starts(sector) => Some(Kind::Sqlite),
+        b' '..=b'~' if tar::starts(sector) => Some(Kind::Tar),
         _ => None,
     }
 }
@@ -35,6 +39,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Gzip => gzip::carve(src, off, end, used),
         Kind::Zip => zipfile::carve(src, off, end, used),
         Kind::Sqlite => sqlite::carve(src, off, end, used),
+        Kind::Tar => tar::carve(src, off, end, used),
     }
 }
 
@@ -46,6 +51,7 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
         }
         "pages" | "numbers" => Some(head.starts_with(b"PK")),
         "sqlite" | "sqlite3" | "db3" => Some(head.starts_with(b"SQLite format 3")),
+        "tar" => Some(tar::starts(head) || head.iter().take(100).any(|x| *x != 0)),
         _ => None,
     }
 }

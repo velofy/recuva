@@ -94,6 +94,7 @@ mod seam;
 mod sha256;
 mod sqlite;
 mod tape;
+mod tar;
 mod text;
 mod view;
 mod volume;
