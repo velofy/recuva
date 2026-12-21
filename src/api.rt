@@ -50,6 +50,8 @@ const LOCKED: &str = "<!doctype html><meta charset=utf-8><title>Recuva</title><p
 
 struct App {
     port: u16,
+    /// Whether a program shows the interface in a window of its own.
+    child: bool,
     /// What the opened address carries, and what the cookie carries.
     token: String,
     cookie: String,
@@ -909,6 +911,7 @@ pub fn serve(options: &Options) -> Result<(), String> {
     let (listener, port) = http::listen(options.port)?;
     let app = Arc::new(App {
         port,
+        child: options.child,
         token: secret()?,
         cookie: secret()?,
         open: Mutex::new(None),
@@ -1159,6 +1162,7 @@ impl App {
         json::put_str(&mut out, "version", VERSION);
         json::put_str(&mut out, "system", platform::system());
         json::put_bool(&mut out, "elevated", platform::elevated());
+        json::put_bool(&mut out, "child", self.child);
         json::put_str(&mut out, "hint", platform::elevation_hint());
         out.push('}');
         Reply::json(out)
@@ -1184,6 +1188,7 @@ mod tests {
     fn app() -> App {
         App {
             port: 80,
+            child: false,
             token: "a".repeat(64),
             cookie: "b".repeat(64),
             open: Mutex::new(None),
