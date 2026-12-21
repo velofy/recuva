@@ -1,0 +1,327 @@
+//! TIFF directories: the inside of TIFF images, of most cameras' raw files, and of EXIF data.
+
+use crate::kernel::{be16, be32, be64, le16, le32, le64};
+use crate::text::days;
+
+/// Reads bytes of a file. Returns how many are inside it, and gives zeros for the rest.
+pub type Read<'a> = &'a dyn Fn(u64, &mut [u8]) -> usize;
+
+pub fn bytes(read: Read, at: u64, len: usize) -> Vec<u8> {
+    let mut b = vec![0u8; len];
+    read(at, &mut b);
+    b
+}
+
+/// A TIFF structure, which can start inside of a file.
+#[derive(Clone, Copy)]
+pub struct Tiff<'a> {
+    read: Read<'a>,
+    /// Where it starts in the file. Its offsets count from here.
+    pub base: u64,
+    /// Whether numbers have their high byte first.
+    pub big: bool,
+    /// Whether offsets have 8 bytes (BigTIFF).
+    wide: bool,
+    /// The two bytes behind the byte order: 42 in a TIFF, and other values in some raw files.
+    pub magic: u16,
+    pub first: u64,
+}
+
+/// One field of a directory.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    pub tag: u16,
+    pub kind: u16,
+    pub count: u64,
+    /// Where its values are in the file, and how many bytes they take.
+    pub at: u64,
+    pub len: u64,
+}
+
+pub struct Directory {
+    pub entries: Vec<Entry>,
+    /// The next directory's offset, or 0.
+    pub next: u64,
+    /// The byte behind the table, in the file.
+    pub end: u64,
+}
+
+impl Directory {
+    pub fn get(&self, tag: u16) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.tag == tag)
+    }
+}
+
+/// How many bytes a value of each type has.
+fn width(kind: u16) -> u64 {
+    match kind {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 | 13 => 4,
+        5 | 10 | 12 | 16 | 17 | 18 => 8,
+        _ => 0,
+    }
+}
+
+impl<'a> Tiff<'a> {
+    pub fn open(read: Read<'a>, base: u64) -> Option<Tiff<'a>> {
+        let b = bytes(read, base, 16);
+        let big = match &b[..2] {
+            b"II" => false,
+            b"MM" => true,
+            _ => return None,
+        };
+        let magic = if big { be16(&b, 2) } else { le16(&b, 2) };
+        let wide = magic == 43;
+        let first = match (wide, big) {
+            (false, false) => le32(&b, 4) as u64,
+            (false, true) => be32(&b, 4) as u64,
+            (true, false) => le64(&b, 8),
+            (true, true) => be64(&b, 8),
+        };
+        Some(Tiff { read, base, big, wide, magic, first })
+    }
+
+    /// The same structure with offsets that count from another byte of the file.
+    pub fn at(&self, base: u64) -> Tiff<'a> {
+        Tiff { base, ..*self }
+    }
+
+    fn n16(&self, b: &[u8], o: usize) -> u64 {
+        if self.big { be16(b, o) as u64 } else { le16(b, o) as u64 }
+    }
+    fn n32(&self, b: &[u8], o: usize) -> u64 {
+        if self.big { be32(b, o) as u64 } else { le32(b, o) as u64 }
+    }
+    fn n64(&self, b: &[u8], o: usize) -> u64 {
+        if self.big { be64(b, o) } else { le64(b, o) }
+    }
+
+    /// Reads the directory at an offset. `None` if it can't be one: a table has sorted tags in
+    /// any real file, but some cameras' aren't, so only the types and the count are checked.
+    pub fn directory(&self, offset: u64) -> Option<Directory> {
+        let at = self.base.checked_add(offset)?;
+        if offset < 8 || at > 1 << 60 {
+            return None;
+        }
+        let (head, step, room) = if self.wide { (8u64, 20usize, 8u64) } else { (2, 12, 4) };
+        let b = bytes(self.read, at, 8);
+        let count = if self.wide { self.n64(&b, 0) } else { self.n16(&b, 0) };
+        if count == 0 || count > 2048 {
+            return None;
+        }
+        let table = bytes(self.read, at.checked_add(head)?, count as usize * step + 8);
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut odd = 0u64;
+        for i in 0..count as usize {
+            let e = &table[i * step..];
+            let kind = self.n16(e, 2) as u16;
+            let n = if self.wide { self.n64(e, 4) } else { self.n32(e, 4) };
+            let one = width(kind);
+            if one == 0 {
+                odd += 1;
+                continue;
+            }
+            let len = n.saturating_mul(one);
+            let field = if self.wide { 12 } else { 8 };
+            let place = if len <= room {
+                at + head + (i * step + field) as u64
+            } else {
+                let o = if self.wide { self.n64(e, field) } else { self.n32(e, field) };
+                self.base.saturating_add(o)
+            };
+            entries.push(Entry { tag: self.n16(e, 0) as u16, kind, count: n, at: place, len });
+        }
+        if odd > count / 4 {
+            return None;
+        }
+        let end = at + head + count * step as u64;
+        let tail = &table[count as usize * step..];
+        let next = if self.wide { self.n64(tail, 0) } else { self.n32(tail, 0) };
+        Some(Directory { entries, next, end: end + room })
+    }
+
+    /// The first `most` values of a field, as whole numbers.
+    pub fn numbers(&self, e: &Entry, most: usize) -> Vec<u64> {
+        let one = width(e.kind) as usize;
+        let n = e.count.min(most as u64) as usize;
+        let b = bytes(self.read, e.at, n * one);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(match one {
+                1 => b[i] as u64,
+                2 => self.n16(&b, i * 2),
+                4 => self.n32(&b, i * 4),
+                _ if e.kind == 5 || e.kind == 10 => self.n32(&b, i * 8),
+                _ => self.n64(&b, i * 8),
+            });
+        }
+        out
+    }
+
+    pub fn number(&self, d: &Directory, tag: u16) -> Option<u64> {
+        self.numbers(d.get(tag)?, 1).first().copied()
+    }
+
+    /// A text field, without the zeros and spaces at its end.
+    pub fn text(&self, d: &Directory, tag: u16) -> String {
+        match d.get(tag) {
+            Some(e) if e.len <= 256 => {
+                let b = bytes(self.read, e.at, e.len as usize);
+                let end = b.iter().position(|x| *x == 0).unwrap_or(b.len());
+                String::from_utf8_lossy(&b[..end]).trim().to_string()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// When the picture was taken, from the first directory and its EXIF directory.
+    pub fn taken(&self) -> Option<Taken> {
+        let main = self.directory(self.first)?;
+        if let Some(exif) = self.number(&main, 0x8769).and_then(|at| self.directory(at)) {
+            for (tag, zone) in [(0x9003u16, 0x9011u16), (0x9004, 0x9012)] {
+                if let Some(t) = Taken::read(&self.text(&exif, tag), &self.text(&exif, zone)) {
+                    return Some(t);
+                }
+            }
+        }
+        Taken::read(&self.text(&main, 0x0132), "")
+    }
+}
+
+/// The time when a picture was taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Taken {
+    /// Seconds since 1970. Without a time zone in the file, as if the clock showed UTC.
+    pub time: i64,
+    /// What the camera's clock showed, as a file name.
+    pub name: String,
+}
+
+impl Taken {
+    /// Reads `2024:06:01 12:30:05` and a zone such as `+05:30`, if it isn't empty.
+    pub fn read(clock: &str, zone: &str) -> Option<Taken> {
+        let b = clock.as_bytes();
+        if b.len() < 19 {
+            return None;
+        }
+        let number = |from: usize, len: usize| -> Option<i64> {
+            let mut n = 0i64;
+            for x in b[from..from + len].iter() {
+                if !x.is_ascii_digit() {
+                    return None;
+                }
+                n = n * 10 + (*x - b'0') as i64;
+            }
+            Some(n)
+        };
+        let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
+        let (hour, minute, second) = (number(11, 2)?, number(14, 2)?, number(17, 2)?);
+        let fine = (1970..2100).contains(&year)
+            && (1..=12).contains(&month)
+            && (1..=31).contains(&day)
+            && hour < 24
+            && minute < 60
+            && second < 61;
+        if !fine {
+            return None;
+        }
+        let mut time = days(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
+        let z = zone.as_bytes();
+        if z.len() == 6 && (z[0] == b'+' || z[0] == b'-') && z[3] == b':' {
+            let digit = |i: usize| (z[i].wrapping_sub(b'0')) as i64;
+            if (1..6).all(|i| i == 3 || z[i].is_ascii_digit()) {
+                let shift = (digit(1) * 10 + digit(2)) * 3600 + (digit(4) * 10 + digit(5)) * 60;
+                time -= if z[0] == b'+' { shift } else { -shift };
+            }
+        }
+        let name = format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", year, month, day, hour, minute, second);
+        Some(Taken { time, name })
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::{Taken, Tiff};
+
+    /// Lays out little-endian directories. Each field is a tag, a type, a count and its bytes.
+    pub fn build(dirs: &[Vec<(u16, u16, u32, Vec<u8>)>], links: bool) -> Vec<u8> {
+        let mut b = b"II*\0\x08\0\0\0".to_vec();
+        for (i, d) in dirs.iter().enumerate() {
+            let mut data = Vec::new();
+            let after = b.len() + 2 + d.len() * 12 + 4;
+            b.extend((d.len() as u16).to_le_bytes());
+            for (tag, kind, count, value) in d.iter() {
+                b.extend(tag.to_le_bytes());
+                b.extend(kind.to_le_bytes());
+                b.extend(count.to_le_bytes());
+                if value.len() <= 4 {
+                    let mut v = value.clone();
+                    v.resize(4, 0);
+                    b.extend(v);
+                } else {
+                    b.extend(((after + data.len()) as u32).to_le_bytes());
+                    data.extend(value);
+                    if data.len() % 2 == 1 {
+                        data.push(0);
+                    }
+                }
+            }
+            let next = if links && i + 1 < dirs.len() { (after + data.len()) as u32 } else { 0 };
+            b.extend(next.to_le_bytes());
+            b.extend(data);
+        }
+        b
+    }
+
+    pub fn reader(b: &[u8]) -> impl Fn(u64, &mut [u8]) -> usize {
+        move |at, out| {
+            let from = (at as usize).min(b.len());
+            let n = out.len().min(b.len() - from);
+            out[..n].copy_from_slice(&b[from..from + n]);
+            for x in out[n..].iter_mut() {
+                *x = 0;
+            }
+            n
+        }
+    }
+
+    #[test]
+    fn reads_the_date() {
+        let clock = b"2024:06:01 12:30:05\0".to_vec();
+        let mut dirs = vec![
+            vec![(0x010F, 2, 8, b"TestCam\0".to_vec()), (0x8769, 4, 1, vec![0; 4])],
+            vec![(0x9003, 2, 20, clock), (0x9011, 2, 7, b"+05:30\0".to_vec())],
+        ];
+        let at = build(&dirs[..1], false).len() as u32;
+        dirs[0][1].3 = at.to_le_bytes().to_vec();
+        let b = build(&dirs, false);
+        let read = reader(&b);
+        let t = Tiff::open(&read, 0).unwrap();
+        let main = t.directory(t.first).unwrap();
+        assert_eq!(t.text(&main, 0x010F), "TestCam");
+        let taken = t.taken().unwrap();
+        assert_eq!(taken.name, "2024-06-01 12.30.05");
+        assert_eq!(taken.time, 1717245005 - 19800);
+    }
+
+    #[test]
+    fn refuses_bad_dates_and_tables() {
+        assert_eq!(Taken::read("0000:00:00 00:00:00", ""), None);
+        assert_eq!(Taken::read("2024:13:01 00:00:00", ""), None);
+        assert_eq!(Taken::read("2024", ""), None);
+        let mut x = 1u32;
+        for _ in 0..2000 {
+            let mut b: Vec<u8> = (0..200)
+                .map(|_| {
+                    x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                    (x >> 16) as u8
+                })
+                .collect();
+            b[..8].copy_from_slice(if x & 1 == 0 { b"II*\0\x08\0\0\0" } else { b"MM\0+\0\x08\0\0" });
+            let read = reader(&b);
+            let t = Tiff::open(&read, 0).unwrap();
+            t.taken();
+        }
+    }
+}

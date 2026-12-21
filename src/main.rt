@@ -102,6 +102,7 @@ mod reel;
 mod scan;
 mod sha256;
 mod text;
+mod tiff;
 mod volume;
 
 fn main() {

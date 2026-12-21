@@ -9,6 +9,7 @@ use crate::kernel::be16;
 use crate::model::Health;
 use crate::ranges::Ranges;
 use crate::reel::Reel;
+use crate::tiff::{Read, Taken, Tiff, bytes};
 
 /// Recognizes the start of a JPEG: an SOI marker and segments that follow each other, as
 /// far as the sector shows them.
@@ -51,6 +52,63 @@ fn known_segment(b: &[u8]) -> bool {
     names.iter().any(|n| body.starts_with(n))
 }
 
+/// What the header of a JPEG says.
+struct Facts {
+    taken: Option<Taken>,
+    /// The offset and length of the small copy of the picture in the EXIF data.
+    thumbnail: Option<(u64, u64)>,
+}
+
+/// Reads the segments up to the picture's data.
+fn facts(b: &[u8]) -> Facts {
+    let mut out = Facts { taken: None, thumbnail: None };
+    let mut at = 2usize;
+    while at + 4 <= b.len() && b[at] == 0xFF && b[at + 1] != 0xDA {
+        let end = at + 2 + be16(b, at + 2) as usize;
+        let body = &b[at + 4..end.clamp(at + 4, b.len())];
+        if b[at + 1] == 0xE1 && body.starts_with(b"Exif\0\0") && out.taken.is_none() {
+            let read = |from: u64, buf: &mut [u8]| copy(body, from, buf);
+            if let Some(t) = Tiff::open(&read, 6) {
+                out.taken = t.taken();
+                out.thumbnail = small_copy(&t).map(|(from, len)| (from + at as u64 + 4, len));
+            }
+        }
+        at = end;
+    }
+    out
+}
+
+/// Reads from a slice as from a file.
+fn copy(b: &[u8], from: u64, buf: &mut [u8]) -> usize {
+    let from = from.min(b.len() as u64) as usize;
+    let n = buf.len().min(b.len() - from);
+    buf[..n].copy_from_slice(&b[from..from + n]);
+    for x in buf[n..].iter_mut() {
+        *x = 0;
+    }
+    n
+}
+
+/// The JPEG that the second directory points to.
+fn small_copy(t: &Tiff) -> Option<(u64, u64)> {
+    let main = t.directory(t.first)?;
+    let second = t.directory(main.next)?;
+    let from = t.base.checked_add(t.number(&second, 0x0201)?)?;
+    let len = t.number(&second, 0x0202)?;
+    if len > 0 { Some((from, len)) } else { None }
+}
+
+/// The offset and length of the thumbnail in a JPEG's EXIF data.
+pub fn thumbnail(read: Read, size: u64) -> Option<(u64, u64)> {
+    let head = bytes(read, 0, size.min(128 * 1024) as usize);
+    if !detect(&head) {
+        return None;
+    }
+    let (from, len) = facts(&head).thumbnail?;
+    let start = bytes(read, from, 3);
+    if from + len <= size && start == [0xFF, 0xD8, 0xFF] { Some((from, len)) } else { None }
+}
+
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     let mut reel = Reel::new(src, used, off, end);
     let mut decoder = Decoder::new(2);
@@ -79,16 +137,53 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
         }
         Stop::More => return None,
     };
-    Some(Carved { ext: "jpg", name: String::new(), size, runs: reel.runs(size), health, created: 0 })
+    let taken = facts(&reel.buf).taken;
+    let (name, created) = match taken {
+        Some(t) => (t.name, t.time),
+        None => (String::new(), 0),
+    };
+    Some(Carved { ext: "jpg", name, size, runs: reel.runs(size), health, created })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{carve, detect};
+    use super::{carve, detect, thumbnail};
     use crate::disk::Memory;
     use crate::jpeg::tests::{PROGRESSIVE, SEQUENTIAL, hex};
     use crate::model::{Health, Run};
     use crate::ranges::Ranges;
+    use crate::tiff::tests::{build, reader};
+
+    /// A photo with a date and a thumbnail in its header.
+    fn dated() -> Vec<u8> {
+        let small = hex(SEQUENTIAL);
+        let mut dirs = vec![
+            vec![(0x0132, 2, 20, b"2023:12:31 23:59:58\0".to_vec())],
+            vec![(0x0201, 4, 1, vec![0; 4]), (0x0202, 4, 1, (small.len() as u32).to_le_bytes().to_vec())],
+        ];
+        dirs[1][0].3 = (build(&dirs, true).len() as u32).to_le_bytes().to_vec();
+        let mut body = b"Exif\0\0".to_vec();
+        body.extend(build(&dirs, true));
+        body.extend(&small);
+        let photo = hex(PROGRESSIVE);
+        let mut b = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        b.extend((body.len() as u16 + 2).to_be_bytes());
+        b.extend(body);
+        b.extend(&photo[2..]);
+        b
+    }
+
+    #[test]
+    fn names_a_photo_by_its_date() {
+        let photo = dated();
+        let src = Memory { data: photo.clone() };
+        let file = carve(&src, 0, photo.len() as u64, &Ranges::new()).unwrap();
+        assert_eq!((file.name.as_str(), file.created), ("2023-12-31 23.59.58", 1704067198));
+        assert_eq!((file.size, file.health), (photo.len() as u64, Health::Good));
+        let small = hex(SEQUENTIAL);
+        let (from, len) = thumbnail(&reader(&photo), photo.len() as u64).unwrap();
+        assert_eq!(photo[from as usize..(from + len) as usize], small[..]);
+    }
 
     #[test]
     fn detects_segments_and_not_noise() {

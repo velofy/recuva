@@ -206,6 +206,8 @@ mod scan;
 mod sha256;
 #[path = "../src/text.rt"]
 mod text;
+#[path = "../src/tiff.rt"]
+mod tiff;
 #[path = "../src/volume.rt"]
 mod volume;
 
