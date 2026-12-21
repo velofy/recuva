@@ -35,7 +35,7 @@ MB = 1 << 20
 SECTOR = 512
 LINUX = ["ext2", "ext3", "ext4", "ntfs", "ntfs3", "fat16", "fat32", "exfat"]
 MAC = ["apfs", "hfs", "mac-fat32", "mac-exfat"]
-SCENARIOS = ["deleted"]
+SCENARIOS = ["deleted", "formatted", "wiped"]
 # Folders that are deleted whole. A third of the other files is deleted one by one.
 FOLDERS = ["Photos/2024/Goa trip", "Documents/Taxes", "Documents/日本語", "Music/Phone", "Projects/app/level1", "Library/sizes"]
 
@@ -53,6 +53,7 @@ def sh(*args, quiet=False):
 class LinuxVolume:
     """A file system on a loop device. The kernel frees the device by itself when it is unmounted."""
 
+    # Without a discard, which would empty the image as TRIM empties an SSD.
     MAKE = {
         "ext2": ["mkfs.ext2", "-q", "-F", "-E", "nodiscard", "-L"],
         "ext3": ["mkfs.ext3", "-q", "-F", "-E", "nodiscard", "-L"],
@@ -61,7 +62,7 @@ class LinuxVolume:
         "ntfs3": ["mkfs.ntfs", "-q", "-Q", "-F", "-L"],
         "fat16": ["mkfs.fat", "-F", "16", "-n"],
         "fat32": ["mkfs.fat", "-F", "32", "-n"],
-        "exfat": ["mkfs.exfat", "-q", "-L"],
+        "exfat": ["mkfs.exfat", "-q", "-K", "-L"],
     }
     MOUNT = {
         "ntfs": ["-t", "ntfs-3g"],
@@ -69,14 +70,15 @@ class LinuxVolume:
         "fat32": ["-t", "vfat", "-o", "utf8=1"],
     }
 
-    def __init__(self, image, system):
-        self.image, self.system = image, system
+    def __init__(self, image, system, offset=0, length=0):
+        self.image, self.system, self.offset = image, system, offset
+        self.part = ["-o", offset, "--sizelimit", length] if offset else []
         if system not in ("ntfs", "fat16", "fat32"):
             sh("modprobe", system, quiet=True)
 
     @contextlib.contextmanager
     def device(self):
-        dev = sh("losetup", "-f", "--show", self.image).decode().strip()
+        dev = sh("losetup", "-f", "--show", *self.part, self.image).decode().strip()
         try:
             yield dev
         finally:
@@ -84,8 +86,11 @@ class LinuxVolume:
             sh("losetup", "-d", dev, quiet=True)
 
     def format(self, label):
+        # A FAT or NTFS boot sector says where its partition starts.
+        start = {"fat16": "-h", "fat32": "-h", "ntfs": "-p", "ntfs3": "-p"}.get(self.system)
+        hidden = [start, self.offset // SECTOR] if self.offset and start else []
         with self.device() as dev:
-            sh(*self.MAKE[self.system], label, dev)
+            sh(*self.MAKE[self.system], label, *hidden, dev)
 
     @contextlib.contextmanager
     def mounted(self):
@@ -168,6 +173,86 @@ def deleted(disk):
         disk.delete(at)
 
 
+def formatted(disk):
+    """The volume was used, some files were deleted, and then it was formatted again in the quick way."""
+    deleted(disk)
+    disk.volume.format("EMPTY")
+    # A desktop mounts a new volume at once.
+    with disk.volume.mounted():
+        time.sleep(1)
+    for path in disk.state:
+        disk.state[path] = "formatted"
+
+
+def wiped(disk):
+    """Like `deleted`, on a disk whose partition table is gone. Nothing leads to the volume any more."""
+    deleted(disk)
+    wipe_table(disk.volume.image, disk.volume.system)
+    for path, state in disk.state.items():
+        if state == "live":
+            disk.state[path] = "lost"
+
+
+# ---- partition tables ----
+
+START = MB
+GPT_TYPE = {
+    "ext": "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    "apfs": "7C3457EF-0000-11AA-AA11-00306543ECAC",
+    "hfs": "48465300-0000-11AA-AA11-00306543ECAC",
+    "": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+}
+MBR_TYPE = {"fat16": 0x0E, "fat32": 0x0C, "ntfs": 0x07, "ntfs3": 0x07, "exfat": 0x07}
+
+
+def write_mbr(image, kind, size):
+    """One partition from 1 MB to the end, as on a USB stick or a card."""
+    entry = struct.pack("<BBBBBBBBII", 0, 0xFE, 0xFF, 0xFF, kind, 0xFE, 0xFF, 0xFF, START // SECTOR, (size - START) // SECTOR)
+    with open(image, "r+b") as f:
+        f.seek(446)
+        f.write(entry + bytes(48) + b"\x55\xaa")
+
+
+def write_gpt(image, kind, size):
+    """One partition from 1 MB to 1 MB before the end, with both copies of the table."""
+    last = size // SECTOR - 1
+    names = random.Random(f"{corpus.SEED}:{kind}")
+    guid = lambda: uuid.UUID(int=names.getrandbits(128), version=4).bytes_le
+    first, end = START // SECTOR, (size - START) // SECTOR - 1
+    entry = uuid.UUID(kind).bytes_le + guid() + struct.pack("<QQQ", first, end, 0) + "Data".encode("utf-16le").ljust(72, b"\0")
+    table = entry.ljust(128 * 128, b"\0")
+    disk_guid = guid()
+
+    def header(at, other, entries):
+        head = struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x10000, 92, 0, 0, at, other, 34, last - 33, disk_guid, entries, 128, 128, zlib.crc32(table))
+        return head[:16] + struct.pack("<I", zlib.crc32(head)) + head[20:]
+
+    with open(image, "r+b") as f:
+        f.seek(446)
+        f.write(struct.pack("<BBBBBBBBII", 0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF, 1, last) + bytes(48) + b"\x55\xaa")
+        f.write(header(1, last, 2).ljust(SECTOR, b"\0") + table)
+        f.seek((last - 32) * SECTOR)
+        f.write(table + header(last, 1, last - 32).ljust(SECTOR, b"\0"))
+
+
+def wipe_table(image, system):
+    """Zeroes the partition table: the first 34 sectors, and for GPT the copy in the last 33."""
+    with open(image, "r+b") as f:
+        f.write(bytes(34 * SECTOR))
+        if system not in MBR_TYPE:
+            f.seek(-33 * SECTOR, os.SEEK_END)
+            f.write(bytes(33 * SECTOR))
+
+
+def partition(image, system, size):
+    """Writes a table with one partition. Returns its kind, offset and length."""
+    if system in MBR_TYPE:
+        write_mbr(image, MBR_TYPE[system], size)
+        return "mbr", START, size - START
+    write_gpt(image, GPT_TYPE.get(system.rstrip("234"), GPT_TYPE[""]), size)
+    return "gpt", START, size - 2 * START
+
+
 # ---- making them ----
 
 
@@ -218,12 +303,13 @@ def make(system, scenario, out, files, root):
         image = Path(tmp, "disk.img")
         with open(image, "wb") as f:
             f.truncate(size)
-        volume = LinuxVolume(image, system)
+        table, offset, length = partition(image, system, size) if scenario == "wiped" else ("none", 0, size)
+        volume = LinuxVolume(image, system, offset, length)
         volume.format("RECUVATEST")
         disk = Disk(volume, files, root)
         globals()[scenario](disk)
         info = {"image": f"{system}-{scenario}.img", "system": system, "scenario": scenario, "size": size,
-                "table": "none", "offset": 0, "made_with": volume.made_with()}
+                "table": f"{table}, wiped" if scenario == "wiped" else table, "offset": offset, "made_with": volume.made_with()}
         finish(image, out, disk, info, files, root)
 
 
