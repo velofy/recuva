@@ -10,19 +10,26 @@ use crate::apfs_node::{self as node, header, Node};
 use crate::apfs_records::{Inode, Records, PRIVATE};
 use crate::disk::Source;
 use crate::model::{Found, Health, Origin, Sink};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How many versions of one file are worth reporting.
 const VERSIONS: usize = 8;
 const TRUNCATING: u64 = 0x80;
+/// The size of an area that `near` reads at once, and how many of them it may read.
+const AREA: usize = 1 << 20;
+const AREAS: usize = 256;
 
 /// A volume, and what is known of it from now and from before.
 pub struct Known {
     pub name: String,
     pub uuid: [u8; 16],
+    /// Whether the container still has it.
+    pub current: bool,
     /// What its current tree has. Empty if the volume is gone.
     pub live: Records,
     pub old: Records,
+    /// The transactions and addresses of the leaves that are known to be its own.
+    pub leaves: Vec<(u64, u64)>,
     /// The object ids that its nodes have had.
     oids: HashSet<u64>,
     /// When the inodes seen so far were created, which tells volumes apart.
@@ -34,8 +41,10 @@ impl Known {
         Known {
             name: name.to_string(),
             uuid,
+            current: false,
             live: Records::new(),
             old: Records::new(),
+            leaves: Vec::new(),
             oids: HashSet::new(),
             births: HashMap::new(),
         }
@@ -92,9 +101,151 @@ pub fn follow(src: &dyn Source, c: &Container, known: &mut Known, map: &Omap, se
             if head.oid == m.oid && head.xid == m.xid && is_leaf(&block) {
                 seen.insert(m.address);
                 known.add_old(&block);
+                known.leaves.push((m.xid, m.address));
             }
         }
     }
+}
+
+/// Leaves that no object map leads to any more.
+struct Stray {
+    address: u64,
+    oid: u64,
+    xid: u64,
+    /// Ids of the inodes in it, and when those were created.
+    births: Vec<(u64, u64)>,
+}
+
+/// How well a leaf fits a volume. An inode with the same id and the same creation time, to
+/// the nanosecond, is the same one. With another time it is from another volume.
+fn fit(known: &Known, stray: &Stray) -> i64 {
+    let mut out = 0i64;
+    for (id, born) in stray.births.iter() {
+        match known.births.get(id) {
+            Some(b) if b == born => out += 1,
+            Some(_) => out -= 1,
+            None => {}
+        }
+    }
+    out
+}
+
+/// Reads the leaves at `addresses` that weren't read before, newest first.
+fn strays(src: &dyn Source, c: &Container, addresses: &[u64], seen: &mut HashSet<u64>) -> Vec<Stray> {
+    let mut out: Vec<Stray> = Vec::new();
+    for address in addresses.iter() {
+        if seen.contains(address) {
+            continue;
+        }
+        if let Some(block) = c.place.object(src, *address) {
+            if is_leaf(&block) {
+                seen.insert(*address);
+                let mut r = Records::new();
+                r.add(&block);
+                let births: Vec<(u64, u64)> = r.inodes.iter().map(|i| (i.id, i.created)).collect();
+                out.push(Stray { address: *address, oid: header(&block).oid, xid: header(&block).xid, births });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.xid.cmp(&a.xid));
+    out
+}
+
+/// The volume of the leaf that was written at the same time as `s` and is nearest to it.
+fn beside(homes: &BTreeMap<(u64, u64), usize>, s: &Stray) -> Option<usize> {
+    let before = homes.range((s.xid, 0)..(s.xid, s.address)).next_back();
+    let after = homes.range((s.xid, s.address)..(s.xid, u64::MAX)).next();
+    match (before, after) {
+        (Some((a, i)), Some((b, j))) => Some(if s.address - a.1 <= b.1 - s.address { *i } else { *j }),
+        (Some((_, i)), None) | (None, Some((_, i))) => Some(*i),
+        (None, None) => None,
+    }
+}
+
+/// Gives each leaf at `addresses` to the volume that it came from. What fits none was
+/// written before the container was formatted, and goes to a volume that this adds.
+pub fn adopt(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses: &[u64], seen: &mut HashSet<u64>) {
+    let mut left = strays(src, c, addresses, seen);
+    let newest = c.checkpoints[0].xid;
+    let named = known.len();
+    let mut homes: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+    for (i, k) in known.iter().enumerate() {
+        for at in k.leaves.iter() {
+            homes.insert(*at, i);
+        }
+    }
+    // Each round is less sure than the last, and learns from what those have placed.
+    for round in 0..4 {
+        let mut rest: Vec<Stray> = Vec::new();
+        for s in left {
+            let scores: Vec<i64> = known.iter().map(|k| fit(k, &s)).collect();
+            let best = scores.iter().copied().max().unwrap_or(-1);
+            let place = if best > 0 {
+                scores.iter().position(|x| *x == best)
+            } else if round > 0 && (best < 0 || s.xid > newest) {
+                Some(named)
+            } else if round == 2 {
+                beside(&homes, &s).filter(|i| scores.get(*i) == Some(&0))
+            } else if round == 3 {
+                let owner = known[..named].iter().position(|k| k.oids.contains(&s.oid));
+                Some(owner.unwrap_or(if named == 1 { 0 } else { named }))
+            } else {
+                None
+            };
+            let i = match place {
+                Some(i) => i,
+                None => {
+                    rest.push(s);
+                    continue;
+                }
+            };
+            if i >= known.len() {
+                known.push(Known::new("Older volume", [0u8; 16]));
+            }
+            if let Some(block) = c.place.object(src, s.address) {
+                known[i].add_old(&block);
+                homes.insert((s.xid, s.address), i);
+            }
+        }
+        left = rest;
+    }
+}
+
+/// The leaves around the metadata that was already read. New nodes are written near each
+/// other, so this finds most of the recent ones without a look at the whole disk.
+pub fn near(src: &dyn Source, c: &Container, seen: &HashSet<u64>, sink: &dyn Sink) -> Vec<u64> {
+    let per = (AREA as u64 / c.place.block).max(1);
+    let mut areas: Vec<u64> = seen.iter().map(|a| a / per).collect();
+    let mut done: HashSet<u64> = HashSet::new();
+    let mut out: Vec<u64> = Vec::new();
+    let mut buf = vec![0u8; AREA];
+    while !areas.is_empty() {
+        areas.sort();
+        areas.dedup();
+        let mut next: Vec<u64> = Vec::new();
+        for area in areas.iter() {
+            if done.len() >= AREAS || sink.stopped() {
+                return out;
+            }
+            if *area * per >= c.place.blocks || !done.insert(*area) {
+                continue;
+            }
+            src.read_at(c.place.base.saturating_add(*area * AREA as u64), &mut buf);
+            let before = out.len();
+            for (i, block) in buf.chunks_exact(c.place.block as usize).enumerate() {
+                let address = *area * per + i as u64;
+                if address < c.place.blocks && !seen.contains(&address) && is_leaf(block) {
+                    out.push(address);
+                }
+            }
+            if out.len() > before {
+                next.push(*area + 1);
+                next.push(area.saturating_sub(1));
+            }
+        }
+        areas = next;
+    }
+    out
 }
 
 /// A file that the current tree doesn't have, before it is graded.
