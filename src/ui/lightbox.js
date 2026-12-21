@@ -117,7 +117,7 @@ export function lightbox(list, start) {
     next.onerror = () => {
       all.shift();
       if (all.length) next.src = all[0];
-      else if (mine === turn) stage.replaceChildren(cannot(f, how));
+      else if (mine === turn) { zooms.hidden = true; stage.replaceChildren(cannot(f, how)); }
     };
     next.src = all[0];
   }

@@ -590,6 +590,7 @@ fn query(r: &Request) -> Query {
             _ => Sort::Name,
         },
         down: r.arg("down") == "1",
+        system: r.arg("system") == "1",
     }
 }
 

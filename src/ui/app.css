@@ -467,6 +467,7 @@ dialog.lightbox { --surface: #17191c; --window: #131517; --sunken: #0f1113; --ho
 .lightbox .stage { overflow: hidden; display: flex; }
 .lightbox .stage:focus-visible { outline: none; }
 .lightbox .stage > * { flex: 1; min-width: 0; }
+.lightbox .stage > .empty { background: none; }
 .lightbox .stage.pictured > img { position: absolute; left: 50%; top: 50%; max-width: none; visibility: hidden; transform-origin: 50% 50%; }
 .lightbox .stage.pictured > img.ready { visibility: visible; }
 .lightbox .stage .quick { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }

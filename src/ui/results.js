@@ -19,7 +19,7 @@ const ORIGINS = [
   ['carved', ORIGIN.carved, 'Found by its content. Its name and folder are lost.'], ['live', ORIGIN.live, 'These files are still on the disk'],
 ];
 const SIZES = [['Any size', 0, 0], ['Under 100 KB', 0, 1e5], ['100 KB to 1 MB', 1e5, 1e6], ['1 to 10 MB', 1e6, 1e7], ['10 to 100 MB', 1e7, 1e8], ['100 MB to 1 GB', 1e8, 1e9], ['Over 1 GB', 1e9, 0]];
-const START = () => ({ group: '', folder: 0, health: new Set(['good', 'partial', 'unknown']), origin: new Set(['deleted', 'lost', 'carved']), ext: new Set(), q: '', min: 0, max: 0, after: '', before: '' });
+const START = () => ({ group: '', folder: 0, health: new Set(['good', 'partial', 'unknown']), origin: new Set(['deleted', 'lost', 'carved']), ext: new Set(), q: '', min: 0, max: 0, after: '', before: '', system: false });
 
 let running = null;
 
@@ -40,6 +40,7 @@ export async function results() {
   function params() {
     const p = new URLSearchParams({ scan: status.scan, health: [...f.health].join(), origin: [...f.origin].join(), sort: settings.sort });
     if (settings.down) p.set('down', 1);
+    if (f.system) p.set('system', 1);
     if (f.group) p.set('group', f.group);
     if (f.folder) p.set('folder', f.folder);
     if (f.ext.size) p.set('ext', [...f.ext].join());
@@ -158,7 +159,9 @@ export async function results() {
     return e;
   };
   const healths = HEALTHS.map(tick('health', 'healths', true));
-  const origins = ORIGINS.map(tick('origin', 'origins', false));
+  const systems = h('label', { class: 'pick', title: 'Files that macOS and Windows keep for themselves, such as ._photo.jpg and Thumbs.db' }, box('checkbox', { onchange() { f.system = this.checked; again(); } }), h('span', { class: 'grow' }, 'System files too'));
+  systems.draw = () => { systems.querySelector('input').checked = f.system; };
+  const origins = [...ORIGINS.map(tick('origin', 'origins', false)), systems];
 
   const folders = h('div', { class: 'tree', role: 'tree', 'aria-label': 'Folders', onkeydown: walk });
 
@@ -312,7 +315,7 @@ export async function results() {
     const none = answer && !answer.total;
     empty.hidden = !none;
     if (!none) return;
-    const hidden = status.files;
+    const hidden = Object.values(status.groups).reduce((a, b) => a + b, 0);
     if (!status.finished && !hidden) empty.replaceChildren(icon('search'), h('h2', null, 'Looking for files'), h('p', null, 'Files appear here as they are found. You can look at them and recover them while the scan runs.'));
     else if (hidden) empty.replaceChildren(icon('filter'), h('h2', null, 'No file fits these filters'), h('p', null, `${files(hidden)} were found in all.`), button('Clear the filters', { onclick: clear }));
     else empty.replaceChildren(icon('search'), h('h2', null, 'No files found'), h('p', null, status.deep ? 'The drive may have erased the space of its deleted files, or it was overwritten. A drive that makes noises or gives errors needs a recovery lab.' : 'A deep scan reads every sector, and can find what the file system has forgotten.'), !status.deep && button('Start a deep scan', { onclick: deeper }));
