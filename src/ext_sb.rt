@@ -1,6 +1,7 @@
 //! The superblock of ext2, ext3 and ext4: what it says about the volume, and where its
 //! copies are.
 
+use crate::disk::{read_vec, Source};
 use crate::kernel::{le16, le32, u8_at};
 use crate::text;
 
@@ -196,6 +197,34 @@ impl Super {
             && self.inodes_per_group == other.inodes_per_group
             && self.inode_size == other.inode_size
     }
+}
+
+/// Finds a copy of the superblock of the volume at `base`, where the first is damaged.
+///
+/// A group has as many blocks as fit one bitmap, so its size is a power of two. The
+/// exception is a block of 8K or more: a group can't have more than 65528 of those.
+pub fn backup(src: &dyn Source, base: u64, len: u64) -> Option<Super> {
+    let mut sizes: Vec<u64> = (18..42u32).map(|k| 1u64 << k).collect();
+    for log in 13..17u32 {
+        sizes.push(65528u64 << log);
+    }
+    for size in sizes {
+        for group in [1u64, 3, 5, 7, 9] {
+            // With blocks of 1K, the groups start at block 1.
+            for at in [size * group, size * group + 1024] {
+                if at >= len {
+                    break;
+                }
+                let off = base.saturating_add(at);
+                if let Some(sb) = Super::parse(&read_vec(src, off, 1024)) {
+                    if sb.base(off) == Some(base) {
+                        return Some(sb);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn power_of(mut n: u64, base: u64) -> bool {

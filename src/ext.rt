@@ -1,16 +1,38 @@
 //! ext2, ext3 and ext4, and what their journal remembers.
 
 use crate::disk::{read_vec, Source};
-use crate::ext_sb::Super;
+use crate::ext_sb::{self, Super};
+use crate::kernel::{le16, u8_at};
 use crate::model::{FsKind, Hint, Hints, Sink, Volume};
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
-pub fn probe(src: &dyn Source, base: u64, _len: u64) -> Option<Volume> {
-    let sb = Super::parse(&read_vec(src, base.saturating_add(1024), 1024))?;
-    if sb.group != 0 {
+///
+/// If a later group's copy of the superblock is where the first should be, the volume
+/// starts before `base`, and the result says where.
+pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
+    // Making an ext volume clears the boot sector. If there is one, a newer FAT volume
+    // is here, and the superblock is what is left of the old one.
+    if fat_boot(&read_vec(src, base, 512)) {
         return None;
     }
+    if let Some(sb) = Super::parse(&read_vec(src, base.saturating_add(1024), 1024)) {
+        return Some(volume(&sb, sb.base(base.saturating_add(1024))?));
+    }
+    let sb = ext_sb::backup(src, base, len)?;
     Some(volume(&sb, base))
+}
+
+/// Whether a sector is a FAT volume's first.
+fn fat_boot(b: &[u8]) -> bool {
+    let sector = le16(b, 11);
+    let cluster = u8_at(b, 13);
+    let jump = u8_at(b, 0) == 0xEB || u8_at(b, 0) == 0xE9;
+    jump && le16(b, 510) == 0xAA55
+        && matches!(sector, 512 | 1024 | 2048 | 4096)
+        && cluster.is_power_of_two()
+        && le16(b, 14) > 0
+        && matches!(u8_at(b, 16), 1 | 2)
+        && u8_at(b, 21) >= 0xF0
 }
 
 fn volume(sb: &Super, base: u64) -> Volume {
@@ -33,7 +55,7 @@ pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut 
 mod tests {
     use super::*;
     use crate::disk::Memory;
-    use crate::ext_sb::tests::small;
+    use crate::ext_sb::tests::{put16, small};
 
     #[test]
     fn recognizes_a_volume() {
@@ -43,6 +65,31 @@ mod tests {
         assert_eq!((v.base, v.block, v.label.as_str()), (0, 1024, "Stick"));
         assert_eq!(v.len, 1024 * (1 + 3 * 8192));
         data[1024 + 56] = 0;
+        assert!(probe(&Memory { data }, 0, 4096).is_none());
+    }
+
+    #[test]
+    fn finds_the_start_from_a_copy() {
+        // The volume starts at 1 MiB. Its first superblock is gone, and group 1 has a copy.
+        let base = 1usize << 20;
+        let mut data = vec![0u8; base + 9000 * 1024];
+        let mut copy = small();
+        put16(&mut copy, 90, 1);
+        let at = base + 8193 * 1024;
+        data[at..at + 1024].copy_from_slice(&copy);
+        let src = Memory { data };
+        assert_eq!(probe(&src, base as u64, 9000 * 1024).unwrap().base, base as u64);
+        assert_eq!(probe(&src, at as u64 - 1024, 1 << 20).unwrap().base, base as u64);
+        assert!(probe(&src, 0, base as u64 * 9).is_none());
+    }
+
+    #[test]
+    fn leaves_a_volume_that_became_fat() {
+        let mut data = vec![0u8; 4096];
+        data[1024..2048].copy_from_slice(&small());
+        let boot = [0xEBu8, 0x58, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 8, 32, 0, 2, 0, 0, 0, 0, 0xF8];
+        data[..boot.len()].copy_from_slice(&boot);
+        data[510..512].copy_from_slice(&[0x55, 0xAA]);
         assert!(probe(&Memory { data }, 0, 4096).is_none());
     }
 }
