@@ -93,7 +93,7 @@ fn label(src: &dyn Source, table: &Mft) -> String {
 pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     if let Some(table) = reopen(src, vol) {
         let records = table.load(src, sink);
-        report(&table.boot, records, &mut Tree::new(), vol.lost, sink);
+        report(src, &table.boot, records, &mut Tree::new(), vol.lost, sink);
     }
 }
 

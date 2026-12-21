@@ -1,7 +1,9 @@
 //! Turns NTFS records into files with their paths and their content's places.
 
+use crate::disk::Source;
 use crate::model::{Codec, Found, FsKind, Health, Origin, Sink};
 use crate::ntfs_mft::{place_runs, Boot};
+use crate::ntfs_parts::{gather, join};
 use crate::ntfs_record::{number_of, reference, Name, Record, Stream, COMPRESSED, DATA, ROOT};
 use std::collections::HashMap;
 
@@ -114,7 +116,15 @@ impl Tree {
 
 /// Reports the files of a volume. Records that are in use are live files, unless the whole
 /// volume is an old one: then every file is lost.
-pub fn report(boot: &Boot, records: Vec<Record>, tree: &mut Tree, old: bool, sink: &mut dyn Sink) {
+pub fn report(
+    src: &dyn Source,
+    boot: &Boot,
+    records: Vec<Record>,
+    tree: &mut Tree,
+    old: bool,
+    sink: &mut dyn Sink,
+) {
+    let records = gather(src, boot, records);
     for r in records.iter() {
         tree.add(r);
     }
@@ -123,7 +133,7 @@ pub fn report(boot: &Boot, records: Vec<Record>, tree: &mut Tree, old: bool, sin
             return;
         }
         let content = r.streams.iter().any(|s| s.kind == DATA && !(r.dir && s.name.is_empty()));
-        if r.base != 0 || r.number < FIRST_USER || !content {
+        if r.number < FIRST_USER || !content {
             continue;
         }
         let origin = match (old, r.live) {
@@ -157,8 +167,9 @@ fn choose(r: &Record, tree: &mut Tree) -> (String, Folder) {
 /// Reports a file's main content and its other streams.
 fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, sink: &mut dyn Sink) {
     let (name, folder) = choose(&r, tree);
-    for s in r.streams.iter() {
-        if s.kind != DATA || folder.system || (r.dir && s.name.is_empty()) {
+    for s in join(r.streams) {
+        // Without its first part, a stream has no size and no start.
+        if s.kind != DATA || folder.system || (r.dir && s.name.is_empty()) || s.vcn != 0 {
             continue;
         }
         let title = if s.name.is_empty() { name.clone() } else { format!("{}:{}", name, s.name) };
@@ -171,9 +182,9 @@ fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, sink: &mut dyn 
 }
 
 /// Fills in where a stream's content is.
-fn fill(boot: &Boot, s: &Stream, out: &mut Found) {
+fn fill(boot: &Boot, s: Stream, out: &mut Found) {
     if s.resident {
-        out.inline = s.inline.clone();
+        out.inline = s.inline;
         return;
     }
     let (runs, sound) = place_runs(boot, &s.runs);
@@ -195,14 +206,6 @@ mod tests {
     use crate::model::Run;
     use crate::ntfs_make::{self as make, Bag, Disk};
 
-    fn load(v: &Disk, old: bool) -> Bag {
-        let src = v.source();
-        let mut bag = Bag::default();
-        let records = crate::ntfs_mft::Mft::open(&src, &v.boot).unwrap().load(&src, &mut bag);
-        report(&v.boot, records, &mut Tree::new(), old, &mut bag);
-        bag
-    }
-
     #[test]
     fn paths() {
         let mut v = Disk::small();
@@ -216,12 +219,18 @@ mod tests {
         v.file(34, 9, 0, reference(33, 4), "b.txt", &[make::resident(DATA, "", b"deleted")]);
         // Its directory's record is another file's now.
         v.file(35, 2, 0, reference(32, 9), "c.txt", &[make::resident(DATA, "", b"orphan")]);
-        let bag = load(&v, false);
+        let bag = v.scan();
         assert_eq!(bag.paths(), ["Photos/2024/a.txt", "Photos/2024/old/b.txt", "Lost folder 32/c.txt"]);
         assert_eq!(bag.get("Photos/2024/a.txt").origin, Origin::Live);
         assert_eq!(bag.get("Photos/2024/old/b.txt").origin, Origin::Deleted);
         assert_eq!(bag.get("Photos/2024/old/b.txt").inline, b"deleted");
-        assert!(load(&v, true).files.iter().all(|f| f.origin == Origin::Lost));
+
+        let src = v.source();
+        let mut old = Bag::default();
+        let records = crate::ntfs_mft::Mft::open(&src, &v.boot).unwrap().load(&src, &mut old);
+        report(&src, &v.boot, records, &mut Tree::new(), true, &mut old);
+        assert_eq!(old.paths(), bag.paths());
+        assert!(old.files.iter().all(|f| f.origin == Origin::Lost));
     }
 
     #[test]
@@ -233,7 +242,7 @@ mod tests {
         v.file(32, 1, 3, reference(32, 1), "self", &[]);
         v.file(33, 1, 1, reference(30, 1), "x", &[make::resident(DATA, "", b"1")]);
         v.file(34, 1, 1, reference(32, 1), "y", &[make::resident(DATA, "", b"2")]);
-        assert_eq!(load(&v, false).paths(), ["Lost folder 30/b/a/x", "Lost folder 32/self/y"]);
+        assert_eq!(v.scan().paths(), ["Lost folder 30/b/a/x", "Lost folder 32/self/y"]);
     }
 
     #[test]
@@ -259,7 +268,7 @@ mod tests {
         // Past the end of the volume.
         let far = [Run::new(100, 2), Run::new(5000, 3)];
         v.file(41, 1, 0, reference(ROOT, 5), "y.bin", &[make::stored(DATA, "", 0, 0, 0, &far, 5000, 5000, 1024)]);
-        let bag = load(&v, false);
+        let bag = v.scan();
         assert!(bag.content(&v.source(), "x.bin") == data);
         assert_eq!(bag.get("x.bin").health, Health::Unknown);
         assert_eq!((bag.get("x.bin").created, bag.get("x.bin").modified), (make::MADE + 100, make::MADE + 200));
