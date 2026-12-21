@@ -10,7 +10,7 @@ use crate::cli::{device_json, VERSION};
 use crate::content;
 use crate::disk::Source;
 use crate::http::{self, Body, Handler, Reply, Request};
-use crate::json;
+use crate::json::{self, Value};
 use crate::platform;
 use crate::scan::{self, Session, Stage};
 use crate::model::{Codec, Found, Health, Origin};
@@ -163,6 +163,30 @@ impl Open {
             }
             _ => picture(&self.session, &file, r.num("width").max(1)),
         }
+    }
+
+    /// Selects files, or takes them out: some ids, a stretch of the view that the query
+    /// gives, or all of that.
+    fn pick(&self, body: &Value, r: &Request) -> Reply {
+        let on = body.get("on").as_bool();
+        let mut index = self.index();
+        if let Value::List(all) = body.get("ids") {
+            let ids: Vec<u32> = all.iter().map(|v| v.as_u64() as u32).collect();
+            index.pick(&ids, on);
+        } else if body.get("none").as_bool() {
+            index.pick_none();
+        } else {
+            let view = index.view(&query(r), self.session.finished());
+            let end = view.ids.len() as u64;
+            let to = if body.get("to").is_null() { end } else { body.get("to").as_u64().min(end) };
+            let from = body.get("from").as_u64().min(to);
+            index.pick(&view.ids[from as usize..to as usize], on);
+        }
+        let mut out = String::from("{");
+        json::put_num(&mut out, "picked", index.picked);
+        json::put_num(&mut out, "pickedBytes", index.picked_bytes);
+        out.push('}');
+        Reply::json(out)
     }
 
     fn ask(&self, name: &str, r: &Request) -> Reply {
@@ -769,6 +793,10 @@ impl App {
                 Err(text) => Reply::error(409, &text),
             },
             "scan/pause" | "scan/resume" | "scan/stop" | "scan/close" => self.steer(name),
+            "pick" => match self.current() {
+                Some(open) => open.pick(&body, r),
+                None => Reply::error(409, "No scan is open."),
+            },
             "quit" => {
                 // The reply has to leave first.
                 std::thread::spawn(|| {
@@ -1059,5 +1087,18 @@ mod tests {
         let open = found();
         assert_eq!(said(&open.ask("file/hex", &with(&[("id", "0"), ("from", "97"), ("rows", "9")]))).lines().count(), 1);
         assert_eq!(said(&open.ask("file/text", &with(&[("id", "0")]))).len(), 100);
+    }
+
+    #[test]
+    fn picking() {
+        let open = found();
+        let pick = |body: &str, args: &[(&str, &str)]| said(&open.pick(&json::parse(body).unwrap(), &with(args)));
+        assert_eq!(pick("{\"on\":true,\"ids\":[0,2,50]}", &[]), "{\"picked\":2,\"pickedBytes\":202}");
+        assert_eq!(pick("{\"on\":false,\"ids\":[2]}", &[]), "{\"picked\":1,\"pickedBytes\":100}");
+        // By name: the page, a.jpg, b.jpg.
+        assert_eq!(pick("{\"on\":true,\"from\":1,\"to\":2}", &[]), "{\"picked\":2,\"pickedBytes\":201}");
+        assert_eq!(pick("{\"none\":true}", &[]), "{\"picked\":0,\"pickedBytes\":0}");
+        assert_eq!(pick("{\"on\":true}", &[("group", "code")]), "{\"picked\":1,\"pickedBytes\":102}");
+        assert_eq!(pick("{\"on\":true,\"from\":9,\"to\":7}", &[]), "{\"picked\":1,\"pickedBytes\":102}");
     }
 }
