@@ -56,6 +56,8 @@ mod ntfs;
 mod ntfs_make;
 #[path = "../src/ntfs_mft.rt"]
 mod ntfs_mft;
+#[path = "../src/ntfs_names.rt"]
+mod ntfs_names;
 #[path = "../src/ntfs_parts.rt"]
 mod ntfs_parts;
 #[path = "../src/ntfs_record.rt"]

@@ -325,3 +325,52 @@ impl Bag {
         out
     }
 }
+
+/// A file for an index: its reference, its name, and whether it is a directory.
+pub type Item<'a> = (u64, &'a str, bool);
+
+fn index_entries(owner: u64, items: &[Item]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (reference, title, dir) in items {
+        let v = name_value(owner, title, 1, *dir);
+        let mut e = vec![0u8; (0x10 + v.len()).div_ceil(8) * 8];
+        let len = e.len() as u16;
+        put(&mut e, 0, &reference.to_le_bytes());
+        put(&mut e, 8, &len.to_le_bytes());
+        put(&mut e, 10, &(v.len() as u16).to_le_bytes());
+        put(&mut e, 0x10, &v);
+        out.extend_from_slice(&e);
+    }
+    out
+}
+
+const LAST: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 2, 0, 0, 0];
+
+/// The value of an `$INDEX_ROOT` with its entries.
+pub fn index_root(owner: u64, items: &[Item]) -> Vec<u8> {
+    let entries = [index_entries(owner, items), LAST.to_vec()].concat();
+    let mut v = vec![0u8; 0x20];
+    v[0] = 0x30;
+    v[4] = 1;
+    put(&mut v, 8, &4096u32.to_le_bytes());
+    v[0x10] = 0x10;
+    put(&mut v, 0x14, &(0x10 + entries.len() as u32).to_le_bytes());
+    put(&mut v, 0x18, &(0x10 + entries.len() as u32).to_le_bytes());
+    v.extend_from_slice(&entries);
+    v
+}
+
+/// An index block of 4096 bytes. The files in `gone` are left after its last entry.
+pub fn index_block(owner: u64, vcn: u64, items: &[Item], gone: &[Item]) -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    let entries = [index_entries(owner, items), LAST.to_vec()].concat();
+    put(&mut b, 0, b"INDX");
+    put(&mut b, 0x10, &vcn.to_le_bytes());
+    put(&mut b, 0x18, &0x28u32.to_le_bytes());
+    put(&mut b, 0x1C, &(0x28 + entries.len() as u32).to_le_bytes());
+    put(&mut b, 0x20, &(4096u32 - 0x18).to_le_bytes());
+    put(&mut b, 0x40, &entries);
+    put(&mut b, 0x40 + entries.len(), &index_entries(owner, gone));
+    protect(&mut b, 0x28);
+    b
+}
