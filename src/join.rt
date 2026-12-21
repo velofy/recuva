@@ -50,6 +50,8 @@ pub struct Rules<'r> {
     pub reach: u64,
     /// How many elements have to fit after a gap.
     pub steps: u32,
+    /// Whether other data can pass for an element or two, so that a break shows late.
+    pub weak: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -72,10 +74,15 @@ const BUDGET: u64 = 512 * 1024 * 1024;
 pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
     let mut path = Path::default();
     let mut last = walk.clone();
+    // The element that lies across the last block's edge.
+    let mut edge: Option<W> = None;
     loop {
         let here = walk.clone();
         let step = walk.step(w);
         if step == Step::More {
+            if rules.weak && here.at() / 4096 != walk.at() / 4096 {
+                edge = Some(here.clone());
+            }
             last = here;
             continue;
         }
@@ -84,10 +91,18 @@ pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
             return path;
         }
         let torn = step == Step::Torn;
-        let near = Rules { used: rules.used, reach: rules.reach.min(64 << 20), steps: rules.steps };
+        let near = Rules { used: rules.used, reach: rules.reach.min(64 << 20), steps: rules.steps, weak: rules.weak };
         let rules = if step == Step::Maybe { &near } else { rules };
         let from = if torn { here.clone() } else { last.clone() };
         let to = if torn { walk.clone() } else { here.clone() };
+        if let Some((tape, before)) = from_edge(w, &edge, here.at(), rules).filter(|_| path.joins < MAX_JOINS) {
+            w.set(tape);
+            path.joins += 1;
+            *walk = before.clone();
+            last = before;
+            edge = None;
+            continue;
+        }
         if path.joins < MAX_JOINS {
             let next = match here.search(w, rules) {
                 Some(found) => found,
@@ -118,6 +133,16 @@ pub fn over(w: &mut Window, at: u64) -> Step {
         return Step::Bad;
     }
     if at % 512 != 0 || w.at(at, 512).iter().all(|x| *x == 0) { Step::End } else { Step::Maybe }
+}
+
+/// Looks for the next piece from the last block's edge that the walk came over, if that was just
+/// before the break.
+fn from_edge<'a, W: Walk>(w: &mut Window<'a>, edge: &Option<W>, at: u64, rules: &Rules) -> Option<(Tape<'a>, W)> {
+    let edge = edge.as_ref().filter(|e| at - e.at() < 2048)?;
+    let mut to = edge.clone();
+    to.step(w);
+    let next = next_piece(w, edge, &to, false, rules)?;
+    Some((cut_out(w, &next, rules).0, edge.clone()))
 }
 
 /// Cuts the gap out, at the likeliest place. Says whether that is proved.
@@ -167,7 +192,7 @@ pub fn next_piece<W: Walk>(w: &Window, from: &W, to: &W, torn: bool, rules: &Rul
                 let mut try_it = Window::narrow(w.tape.cut(at, gap));
                 // Without the look at the next element, the last one doesn't prove the end.
                 let more = steady(&mut try_it, from, rules.steps + 1);
-                if more.is_some() && (trust || runs_on(&mut try_it, from, rules.steps + 1)) {
+                if more.is_some() && (trust && !rules.weak || runs_on(&mut try_it, from, rules.steps + 1)) {
                     places.push(at);
                 }
                 budget = budget.saturating_sub(from.cost(b));
@@ -451,7 +476,7 @@ mod tests {
         let src = Memory { data: disk };
         let mut w = Window::new(Tape::new(&src, 0, src.data.len() as u64));
         let mut walk = Records { at: 0, number: 0 };
-        let path = follow(&mut w, &mut walk, &Rules { used, reach: 1 << 20, steps: 3 });
+        let path = follow(&mut w, &mut walk, &Rules { used, reach: 1 << 20, steps: 3, weak: false });
         (path, w.tape.runs(0, walk.at))
     }
 

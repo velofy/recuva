@@ -51,7 +51,7 @@ impl Walk for Tags {
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     let mut w = Window::new(Tape::new(src, off, end));
     let mut walk = Tags { at: HEADER };
-    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 3 });
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 3, weak: false });
     if walk.at == HEADER { None } else { made(&w, walk.at, path, used, "flv", String::new(), 0) }
 }
 

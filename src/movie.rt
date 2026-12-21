@@ -135,7 +135,7 @@ fn torn_tables(w: &mut Window, top: &[Atom], used: &Ranges) -> Option<(Movie, u6
             _ => break,
         }
     }
-    let rules = Rules { used, reach: reach(moov.size), steps: 3 };
+    let rules = Rules { used, reach: reach(moov.size), steps: 3, weak: false };
     let next = next_piece(w, &from, &to, false, &rules)?;
     let range = (next.places[0], next.places[next.places.len() - 1]);
     let (movie, at) = best_tables(w, top, range, next.gap, next.unit)?;

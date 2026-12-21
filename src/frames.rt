@@ -171,7 +171,7 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
         return None;
     }
     let mut walk = Frames { at: 0, form, key: 0, count: 0, ended: false };
-    let mut path = follow(&mut w, &mut walk, &Rules { used, reach: 64 << 20, steps: 6 });
+    let mut path = follow(&mut w, &mut walk, &Rules { used, reach: 64 << 20, steps: 6, weak: false });
     if walk.count < 8 {
         return None;
     }

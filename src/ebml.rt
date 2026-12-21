@@ -220,7 +220,7 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
     let mut w = Window::new(Tape::new(src, off, end));
     let webm = w.at(0, 64).windows(4).any(|x| x == b"webm");
     let mut walk = Elements { at: 0, segment: 0, cluster: 0, clusters: 0, tracks: [Track::default(); 4] };
-    let rules = Rules { used, reach: 512 << 20, steps: 3 };
+    let rules = Rules { used, reach: 512 << 20, steps: 3, weak: false };
     let path = follow(&mut w, &mut walk, &rules);
     if walk.clusters == 0 {
         return None;

@@ -109,7 +109,7 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
         return None;
     }
     let mut walk = Chunks { at: 12, ends: vec![whole], video, data, pictures: false };
-    let rules = Rules { used, reach: size.saturating_mul(4).clamp(64 << 20, 1 << 30), steps: 4 };
+    let rules = Rules { used, reach: size.saturating_mul(4).clamp(64 << 20, 1 << 30), steps: 4, weak: false };
     let mut path = follow(&mut w, &mut walk, &rules);
     if walk.at <= 12 {
         return None;
