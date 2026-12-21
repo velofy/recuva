@@ -22,6 +22,7 @@ mod fat_boot;
 mod fat_dir;
 mod fat_space;
 mod fat_table;
+mod fat_tree;
 mod hfs;
 mod http;
 mod image;

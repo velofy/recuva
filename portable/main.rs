@@ -40,6 +40,8 @@ mod fat_dir;
 mod fat_space;
 #[path = "../src/fat_table.rt"]
 mod fat_table;
+#[path = "../src/fat_tree.rt"]
+mod fat_tree;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/http.rt"]
