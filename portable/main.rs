@@ -91,20 +91,8 @@ mod ext_sb;
 mod ext_scan;
 #[path = "../src/fat.rt"]
 mod fat;
-#[path = "../src/fat_boot.rt"]
-mod fat_boot;
-#[path = "../src/fat_dir.rt"]
-mod fat_dir;
-#[path = "../src/fat_guess.rt"]
-mod fat_guess;
-#[path = "../src/fat_lost.rt"]
-mod fat_lost;
-#[path = "../src/fat_space.rt"]
-mod fat_space;
-#[path = "../src/fat_table.rt"]
-mod fat_table;
-#[path = "../src/fat_tree.rt"]
-mod fat_tree;
+#[path = "../src/gif.rt"]
+mod gif;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/hfs_files.rt"]

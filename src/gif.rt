@@ -1,0 +1,343 @@
+//! GIF. Its image data is a chain of blocks, most of them 255 bytes long, so a wrong cluster
+//! breaks the chain within a few hundred bytes, and only the right one goes on with it.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{CLUSTER, align};
+use crate::kernel::le16;
+use crate::model::Health;
+use crate::ranges::Ranges;
+use crate::reel::Reel;
+
+const AHEAD: u64 = 64 * 1024 * 1024;
+const BEHIND: u64 = 16 * 1024 * 1024;
+const WINDOW: u64 = 1024 * 1024;
+const PIECES: usize = 24;
+
+pub fn detect(b: &[u8]) -> bool {
+    if b.len() < 32 || &b[..4] != b"GIF8" || !(b[4] == b'7' || b[4] == b'9') || b[5] != b'a' {
+        return false;
+    }
+    let table = if b[10] & 0x80 != 0 { 3usize << ((b[10] & 7) + 1) } else { 0 };
+    let first = b.get(13 + table).copied().unwrap_or(0x2C);
+    le16(b, 6) > 0 && le16(b, 8) > 0 && matches!(first, 0x21 | 0x2C)
+}
+
+/// Where the walk is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// In front of an extension, an image or the trailer.
+    Top(usize),
+    /// In front of a block's length. `image` is set for an image's data.
+    Blocks { at: usize, image: bool },
+}
+
+enum Step {
+    Go(State),
+    End(usize),
+    /// The next item isn't all there yet.
+    More,
+    Bad,
+}
+
+/// Follows one item. In image data a block shorter than `usual` has to be the last one.
+fn step(b: &[u8], state: State, usual: u8) -> Step {
+    match state {
+        State::Top(at) => {
+            if at + 16 > b.len() {
+                return match b.get(at) {
+                    Some(0x3B) => Step::End(at + 1),
+                    _ => Step::More,
+                };
+            }
+            match b[at] {
+                0x3B => Step::End(at + 1),
+                0x21 => {
+                    let fine = match b[at + 1] {
+                        0xF9 => b[at + 2] == 4 && b[at + 7] == 0,
+                        0xFF => b[at + 2] == 11,
+                        0x01 => b[at + 2] == 12,
+                        0xFE => true,
+                        _ => false,
+                    };
+                    if fine { Step::Go(State::Blocks { at: at + 2, image: false }) } else { Step::Bad }
+                }
+                0x2C => {
+                    let table = if b[at + 9] & 0x80 != 0 { 3usize << ((b[at + 9] & 7) + 1) } else { 0 };
+                    match b.get(at + 10 + table) {
+                        None => Step::More,
+                        Some(2..=8) if le16(b, at + 5) > 0 && le16(b, at + 7) > 0 => {
+                            Step::Go(State::Blocks { at: at + 11 + table, image: true })
+                        }
+                        Some(_) => Step::Bad,
+                    }
+                }
+                _ => Step::Bad,
+            }
+        }
+        State::Blocks { at, image } => {
+            let n = match b.get(at) {
+                Some(n) => *n,
+                None => return Step::More,
+            };
+            if n == 0 {
+                return Step::Go(State::Top(at + 1));
+            }
+            let next = at + 1 + n as usize;
+            if image && n != usual {
+                match (b.get(next), b.get(next + 1)) {
+                    (Some(0), Some(0x21 | 0x2C | 0x3B)) => {}
+                    (Some(_), Some(_)) => return Step::Bad,
+                    _ => return Step::More,
+                }
+            }
+            Step::Go(State::Blocks { at: next, image })
+        }
+    }
+}
+
+fn place_of(state: State) -> usize {
+    match state {
+        State::Top(at) => at,
+        State::Blocks { at, .. } => at,
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut reel = Reel::new(src, used, off, end);
+    if !reel.reach(13) {
+        return None;
+    }
+    let table = if reel.buf[10] & 0x80 != 0 { 3usize << ((reel.buf[10] & 7) + 1) } else { 0 };
+    let mut state = State::Top(13 + table);
+    let mut usual = 255u8;
+    let mut images: Vec<(usize, usize)> = Vec::new();
+    let mut joins = 0usize;
+    // The first state in this cluster and in the one before it: what was read behind it in a
+    // wrong cluster means nothing.
+    let mut entries = [state, state];
+    let size = loop {
+        match step(&reel.buf, state, usual) {
+            Step::Go(next) => {
+                if let (State::Top(at), State::Blocks { at: data, image: true }) = (state, next) {
+                    images.push((at, data));
+                    // Some encoders write shorter blocks than they could.
+                    reel.reach(data + 512);
+                    let n = *reel.buf.get(data).unwrap_or(&0);
+                    let same = reel.buf.get(data + 1 + n as usize) == Some(&n);
+                    usual = if n > 0 && same { n } else { usual };
+                }
+                state = next;
+                if place_of(state) / CLUSTER as usize != place_of(entries[0]) / CLUSTER as usize {
+                    entries = [state, entries[0]];
+                }
+            }
+            Step::End(at) => break Some(at),
+            Step::More if reel.more() => {}
+            Step::More | Step::Bad => {
+                joins += 1;
+                match entries.iter().find(|e| joins < PIECES && join(&mut reel, **e, usual)) {
+                    Some(e) => state = *e,
+                    None => break None,
+                }
+                images.retain(|i| i.1 <= place_of(state));
+            }
+        }
+    };
+    let (size, health) = match size {
+        Some(at) => (at, if images.iter().all(|i| pixels(&reel.buf, i.0, i.1)) { Health::Good } else { Health::Partial }),
+        None if images.is_empty() => return None,
+        None => (place_of(state).min(reel.buf.len()), Health::Partial),
+    };
+    let size = size as u64;
+    Some(Carved { ext: "gif", name: String::new(), size, runs: reel.runs(size), health, created: 0 })
+}
+
+/// Puts the cluster on the reel that the chain goes on in.
+fn join(reel: &mut Reel, state: State, usual: u8) -> bool {
+    let size = CLUSTER as usize;
+    let at = place_of(state);
+    let cut = at.min(reel.buf.len()) / size * size;
+    if cut == 0 {
+        return false;
+    }
+    // Where the walk stands, counted from the start of the next piece.
+    let ahead = match state {
+        State::Top(at) => State::Top(at - cut),
+        State::Blocks { at, image } => State::Blocks { at: at - cut, image },
+    };
+    let grid = reel.place(0) % CLUSTER;
+    let start = align(reel.place(cut) + 1, grid);
+    let home = reel.place(0);
+    let back = align(home.saturating_sub(BEHIND).max(grid), grid);
+    for (from, len) in [(start, AHEAD), (back, home.saturating_sub(back))] {
+        let end = from.saturating_add(len).min(reel.end);
+        let mut place = from;
+        while place < end {
+            place = align(reel.used.next_free(place), grid);
+            if place >= end {
+                break;
+            }
+            let mut disk = vec![0u8; WINDOW as usize + 2 * size];
+            reel.src.read_at(place, &mut disk);
+            for spot in (0..WINDOW as usize).step_by(size) {
+                let next = place + spot as u64;
+                if next < end && !reel.used.contains(next) && goes_on(&disk[spot..spot + 2 * size], ahead, usual) {
+                    reel.splice(cut, next);
+                    return true;
+                }
+            }
+            place += WINDOW;
+        }
+    }
+    false
+}
+
+/// Whether the chain goes on through this cluster, or to the end of the file. A few blocks can
+/// fit by chance, so there have to be enough of them.
+fn goes_on(b: &[u8], from: State, usual: u8) -> bool {
+    let mut state = from;
+    let mut proof = 0u32;
+    loop {
+        match step(b, state, usual) {
+            Step::Go(next) => {
+                proof += match (state, next) {
+                    // A full block, the end of an image, and a new head.
+                    (State::Blocks { image: true, .. }, State::Blocks { at, .. }) if b.get(at).is_some() => 8,
+                    (State::Top(_), _) => 16,
+                    _ => 0,
+                };
+                state = next;
+            }
+            Step::End(_) => return proof >= 16 || matches!(from, State::Blocks { .. }) && proof >= 8,
+            Step::More => return proof >= 24,
+            // A piece can be as short as one cluster.
+            Step::Bad => return proof >= 24 && place_of(state) >= CLUSTER as usize,
+        }
+    }
+}
+
+/// Whether an image's data has exactly the pixels that its head says. Its codes stand for longer
+/// and longer rows of pixels, and only the lengths of those matter here.
+fn pixels(b: &[u8], head: usize, data: usize) -> bool {
+    let want = le16(b, head + 5) as u64 * le16(b, head + 7) as u64;
+    let least = b[data - 1] as u32;
+    let clear = 1u32 << least;
+    let mut lens = [1u16; 4096];
+    let (mut width, mut next) = (least + 1, clear + 2);
+    let mut last = u32::MAX;
+    let mut sum = 0u64;
+    let (mut acc, mut held) = (0u32, 0u32);
+    let mut at = data;
+    while at < b.len() && b[at] > 0 {
+        let to = (at + 1 + b[at] as usize).min(b.len());
+        for x in b[at + 1..to].iter() {
+            acc |= (*x as u32) << held;
+            held += 8;
+            while held >= width {
+                let code = acc & ((1 << width) - 1);
+                acc >>= width;
+                held -= width;
+                if code == clear {
+                    width = least + 1;
+                    next = clear + 2;
+                    last = u32::MAX;
+                    continue;
+                }
+                if code == clear + 1 {
+                    return sum == want;
+                }
+                let len = if last == u32::MAX {
+                    if code > clear {
+                        return false;
+                    }
+                    1
+                } else {
+                    let before = lens[last as usize & 4095];
+                    if code > next || (code == next && next > 4095) {
+                        return false;
+                    }
+                    if next < 4096 {
+                        lens[next as usize & 4095] = before.saturating_add(1);
+                        next += 1;
+                        if next == 1 << width && width < 12 {
+                            width += 1;
+                        }
+                    }
+                    if code < clear { 1 } else { lens[code as usize & 4095] }
+                };
+                sum += len as u64;
+                last = code;
+            }
+        }
+        at = to;
+    }
+    sum == want
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{carve, detect};
+    use crate::disk::{Memory, Source};
+    use crate::join::tests::{next, scatter};
+    use crate::model::{Health, Run};
+    use crate::ranges::Ranges;
+
+    /// A GIF whose codes are all single pixels, with a clear code before the table grows.
+    fn gif(wide: usize, high: usize, frames: usize) -> Vec<u8> {
+        let mut b = b"GIF89a".to_vec();
+        b.extend((wide as u16).to_le_bytes());
+        b.extend((high as u16).to_le_bytes());
+        b.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        let mut x = 8u32;
+        for _ in 0..frames {
+            b.extend([0x21, 0xF9, 4, 0, 5, 0, 0, 0, 0x2C, 0, 0, 0, 0]);
+            b.extend((wide as u16).to_le_bytes());
+            b.extend((high as u16).to_le_bytes());
+            b.extend([0, 7]);
+            let mut data = Vec::new();
+            // Codes of 8 bits: 0x80 clears the table, 0x81 ends the image.
+            for i in 0..wide * high {
+                if i % 100 == 0 {
+                    data.push(0x80);
+                }
+                data.push(next(&mut x) as u8 & 0x7F);
+            }
+            data.push(0x81);
+            for part in data.chunks(255) {
+                b.push(part.len() as u8);
+                b.extend(part);
+            }
+            b.push(0);
+        }
+        b.push(0x3B);
+        b
+    }
+
+    #[test]
+    fn counts_the_pixels() {
+        let mut file = gif(60, 50, 3);
+        let len = file.len() as u64;
+        file.resize(16384, 1);
+        assert!(detect(&file[..4096]));
+        let src = Memory { data: file.clone() };
+        let got = carve(&src, 0, 16384, &Ranges::new()).unwrap();
+        assert_eq!((got.size, got.health, got.runs), (len, Health::Good, vec![Run::new(0, len)]));
+        // One row less than the head says.
+        file[13 + 6 + 8 + 7] += 1;
+        let got = carve(&Memory { data: file }, 0, 16384, &Ranges::new()).unwrap();
+        assert_eq!(got.health, Health::Partial);
+    }
+
+    #[test]
+    fn joins_pieces() {
+        let file = gif(200, 100, 4);
+        let mut x = 21u32;
+        let noise: Vec<u8> = (0..40960).map(|_| next(&mut x) as u8).collect();
+        for cuts in [vec![1usize], vec![5, 6], vec![4, 9, 18]] {
+            let (src, runs) = scatter(&file, &cuts, &[&noise, &noise[4096..12288], &noise][..cuts.len()]);
+            let got = carve(&src, 8192, src.size(), &Ranges::new()).unwrap();
+            assert_eq!((got.runs, got.health), (runs, Health::Good), "{:?}", cuts);
+        }
+    }
+}
