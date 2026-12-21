@@ -285,11 +285,15 @@ impl Disk {
 pub struct Bag {
     pub files: Vec<Found>,
     pub notes: Vec<String>,
+    pub reserved: Vec<Run>,
 }
 
 impl Sink for Bag {
     fn emit(&mut self, file: Found) {
         self.files.push(file);
+    }
+    fn reserve(&mut self, runs: &[Run]) {
+        self.reserved.extend_from_slice(runs);
     }
     fn progress(&mut self, _done: u64, _total: u64) {}
     fn stopped(&self) -> bool {
