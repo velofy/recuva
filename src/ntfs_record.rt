@@ -269,8 +269,9 @@ pub fn entries(v: &[u8]) -> Vec<Entry> {
 /// What a file record says.
 #[derive(Clone, Debug)]
 pub struct Record {
-    /// Its place on the source, in bytes.
+    /// Its place on the source, and its size in bytes.
     pub at: u64,
+    pub size: usize,
     /// Its own number. Records from before Windows XP don't have it: `u64::MAX`.
     pub number: u64,
     pub seq: u16,
@@ -322,6 +323,7 @@ pub fn parse(b: &mut [u8], at: u64) -> Option<Record> {
     let flags = le16(b, 0x16);
     let mut out = Record {
         at,
+        size: b.len(),
         number: if le16(b, 4) >= 0x30 { le32(b, 0x2C) as u64 } else { u64::MAX },
         seq: le16(b, 0x10),
         live: flags & 1 != 0,

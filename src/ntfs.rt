@@ -2,6 +2,7 @@
 
 use crate::disk::{read_vec, Source};
 use crate::model::{FsKind, Hint, Hints, Sink, Volume};
+use crate::ntfs_lost::{after_table, recover, Clues};
 use crate::ntfs_mft::{self as mft, Boot, Mft};
 use crate::ntfs_names;
 use crate::ntfs_record as record;
@@ -95,6 +96,10 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     if let Some(table) = reopen(src, vol) {
         let records = table.load(src, sink);
         report(src, &table.boot, records, &mut Tree::new(), vol.lost, sink);
+        if !sink.sweeps() {
+            let records = after_table(src, &table);
+            recover(src, &Clues { tables: &[table], starts: Vec::new(), records }, sink);
+        }
     }
 }
 
@@ -113,7 +118,12 @@ pub fn sniff(b: &[u8]) -> Option<Hint> {
 }
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
-pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    let tables: Vec<Mft> = vols.iter().filter(|v| v.fs == FsKind::Ntfs).filter_map(|v| reopen(src, v)).collect();
+    let records = hints.iter().filter(|h| h.0 == Hint::MftRecord).map(|h| h.1).collect();
+    let starts = vols.iter().map(|v| v.base).collect();
+    recover(src, &Clues { tables: &tables, starts, records }, sink);
+}
 
 #[cfg(test)]
 mod tests {

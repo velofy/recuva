@@ -1,0 +1,316 @@
+//! NTFS records outside of any file table that is in use.
+//!
+//! A quick format writes a new, small file table. The old one's records stay after it, in
+//! free space, and still say where the old files are. This module groups such records, works
+//! out which volume they belong to, and reports their files.
+
+use crate::carve;
+use crate::disk::{read_vec, Source};
+use crate::kernel::{fit, le32};
+use crate::model::{ext_of, Sink};
+use crate::ntfs_mft::{main_stream, Boot, Mft};
+use crate::ntfs_names as names;
+use crate::ntfs_record::{self as record, Record, COMPRESSED, ENCRYPTED, INDEX};
+use crate::ntfs_tree::{known_as, report, Tree};
+use crate::ranges::Ranges;
+use std::collections::BTreeMap;
+
+/// How much is read at a time.
+const WINDOW: u64 = 1024 * 1024;
+/// The largest file record.
+const MAX_RECORD: usize = 65536;
+/// How sure a check has to be before it stops.
+const SURE: i32 = 12;
+
+/// What the search for lost records starts with.
+pub struct Clues<'a> {
+    /// The NTFS volumes that were scanned already.
+    pub tables: &'a [Mft],
+    /// Places where some volume starts or started.
+    pub starts: Vec<u64>,
+    /// Where the records are, in ascending order.
+    pub records: Vec<u64>,
+}
+
+/// Records that follow each other in one piece of a file table.
+struct Group {
+    size: usize,
+    /// The size of a cluster, or 0 if no record says it.
+    cluster: u64,
+    records: Vec<Record>,
+}
+
+/// Reports the files of the records that are in no table in use.
+pub fn recover(src: &dyn Source, clues: &Clues, sink: &mut dyn Sink) {
+    let taken = tables_in_use(clues);
+    let offs: Vec<u64> = clues.records.iter().copied().filter(|at| !taken.contains(*at)).collect();
+    if offs.is_empty() {
+        return;
+    }
+    let strays = read_records(src, &offs, sink);
+    for (boot, records) in settle(src, clues, groups(strays), sink) {
+        report(src, &boot, records, &mut Tree::new(), true, sink);
+    }
+}
+
+/// The bytes that the file tables in use take, with the copies of their first records.
+fn tables_in_use(clues: &Clues) -> Ranges {
+    let mut all: Vec<(u64, u64)> = Vec::new();
+    for table in clues.tables.iter() {
+        for run in table.map.runs.iter().filter(|r| !r.is_hole()) {
+            all.push((run.off, run.len));
+        }
+        all.push((table.boot.place(table.boot.mirror), 4 * table.boot.record as u64));
+    }
+    Ranges::build(all)
+}
+
+/// The records in the clusters after each piece of a file table. A quick format puts the new
+/// table where the old one was, so this finds most of the old records without a sweep.
+pub fn after_table(src: &dyn Source, table: &Mft) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let end = table.boot.base.saturating_add(table.boot.bytes()).min(src.size());
+    let size = table.boot.record;
+    let mut buf = vec![0u8; WINDOW as usize];
+    for run in table.map.runs.iter().take(256) {
+        let mut at = run.off.saturating_add(run.len);
+        while !run.is_hole() && at < end {
+            let n = fit(at, WINDOW, end) as usize;
+            src.read_at(at, &mut buf[..n]);
+            let before = out.len();
+            for i in (0..n / size).map(|i| i * size) {
+                if record::is_record(&buf[i..i + size]) {
+                    out.push(at + i as u64);
+                }
+            }
+            if out.len() == before {
+                break;
+            }
+            at += WINDOW;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Reads records at offsets in ascending order. Those that are close are read together.
+fn read_records(src: &dyn Source, offs: &[u64], sink: &mut dyn Sink) -> Vec<Record> {
+    let mut out: Vec<Record> = Vec::with_capacity(offs.len());
+    let mut i = 0usize;
+    while i < offs.len() && !sink.stopped() {
+        let start = offs[i];
+        let mut next = i;
+        while next < offs.len() && offs[next] - start < WINDOW {
+            next += 1;
+        }
+        let len = (offs[next - 1] - start) as usize + MAX_RECORD;
+        let mut b = read_vec(src, start, len);
+        for off in offs[i..next].iter() {
+            let at = (*off - start) as usize;
+            let size = (le32(&b, at + 0x1C) as usize).clamp(512, MAX_RECORD);
+            if let Some(r) = record::parse(&mut b[at..at + size], *off) {
+                out.push(r);
+            }
+        }
+        if next / 65536 != i / 65536 {
+            sink.progress(next as u64, offs.len() as u64);
+        }
+        i = next;
+    }
+    out
+}
+
+/// Splits records into pieces of a table: in one piece, a record's place grows with its number.
+fn groups(strays: Vec<Record>) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    let mut last = (0usize, 0u64);
+    for r in strays {
+        let size = r.size;
+        let key = (size, r.at.wrapping_sub(r.number.wrapping_mul(size as u64)));
+        if out.is_empty() || key != last {
+            out.push(Group { size, cluster: 0, records: Vec::new() });
+            last = key;
+        }
+        if let Some(group) = out.last_mut() {
+            group.records.push(r);
+        }
+    }
+    for group in out.iter_mut() {
+        let mut votes: BTreeMap<u64, u32> = BTreeMap::new();
+        for r in group.records.iter() {
+            if let Some(cluster) = cluster_of(r) {
+                *votes.entry(cluster).or_insert(0) += 1;
+            }
+        }
+        if let Some((cluster, _)) = votes.iter().max_by_key(|v| *v.1) {
+            group.cluster = *cluster;
+        }
+    }
+    out
+}
+
+/// The size of a cluster, from a stream that says both its bytes and its clusters.
+fn cluster_of(r: &Record) -> Option<u64> {
+    for s in r.streams.iter() {
+        if !s.resident && s.vcn == 0 && s.clusters > 0 && s.alloc % s.clusters == 0 {
+            let cluster = s.alloc / s.clusters;
+            if cluster.is_power_of_two() && (512..=2 * 1024 * 1024).contains(&cluster) {
+                return Some(cluster);
+            }
+        }
+    }
+    None
+}
+
+/// Finds the volume that each group belongs to. Files whose clusters can't be found that way
+/// are left out, but not the small ones that are inside their records.
+fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink) -> Vec<(Boot, Vec<Record>)> {
+    let mut found: BTreeMap<(u64, u64, usize), Vec<Record>> = BTreeMap::new();
+    let mut last: Option<u64> = None;
+    let mut starts: Vec<u64> = clues.tables.iter().map(|t| t.boot.base).collect();
+    starts.extend_from_slice(&clues.starts);
+    for group in all {
+        if sink.stopped() {
+            break;
+        }
+        let mut best: Option<(i32, u64)> = None;
+        for start in last.iter().chain(starts.iter()) {
+            let score = judge(src, &place(src, *start, group.cluster, group.size), &group);
+            if score > best.map_or(0, |b| b.0) {
+                best = Some((score, *start));
+            }
+            if score >= SURE {
+                break;
+            }
+        }
+        let mut records = group.records;
+        match best {
+            Some((_, start)) => last = Some(start),
+            None => {
+                for r in records.iter_mut() {
+                    r.streams.retain(|s| s.resident);
+                }
+            }
+        }
+        let key = (best.map_or(last.unwrap_or(0), |b| b.1), group.cluster, group.size);
+        found.entry(key).or_default().append(&mut records);
+    }
+    found.into_iter().map(|((base, cluster, size), records)| (place(src, base, cluster, size), records)).collect()
+}
+
+/// A volume that starts at `base`, as far as it is known.
+fn place(src: &dyn Source, base: u64, cluster: u64, size: usize) -> Boot {
+    let sectors = src.size().saturating_sub(base) / 512;
+    Boot { base, sector: 512, cluster: cluster.max(512), record: size, sectors, mft: 0, mirror: 0 }
+}
+
+/// Says how well a group's directories and files fit a volume that starts at a place: more
+/// than 0 if they do.
+fn judge(src: &dyn Source, boot: &Boot, group: &Group) -> i32 {
+    let mut score = 0i32;
+    let mut reads = 0u32;
+    for r in group.records.iter().filter(|r| r.live) {
+        if let Some(points) = fits(src, boot, r) {
+            score += points;
+            reads += 1;
+        }
+        if score >= SURE || score <= -SURE || reads >= 64 {
+            break;
+        }
+    }
+    score
+}
+
+/// Checks what is where a record says that its content is. `None` if that can't tell.
+fn fits(src: &dyn Source, boot: &Boot, r: &Record) -> Option<i32> {
+    if let Some(index) = r.streams.iter().find(|s| s.kind == INDEX && s.vcn == 0) {
+        let first = index.runs.first().filter(|run| !run.is_hole())?;
+        let mut b = read_vec(src, boot.place(first.off), 4096);
+        // The block names the directory that it belongs to.
+        return match names::block(&mut b) {
+            Some(block) if block.owner == known_as(r) => Some(4),
+            Some(_) => Some(-2),
+            None => Some(-1),
+        };
+    }
+    let content = main_stream(r)?;
+    let first = content.runs.first().filter(|run| !run.is_hole())?;
+    let ext = ext_of(&r.names.first()?.text);
+    if ext.is_empty() || content.flags & (COMPRESSED | ENCRYPTED) != 0 || content.init < 16 {
+        return None;
+    }
+    let b = read_vec(src, boot.place(first.off), content.init.min(4096) as usize);
+    carve::agrees(&ext, &b).map(|yes| if yes { 2 } else { -1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Origin, Run};
+    use crate::ntfs_make::{self as make, Bag, Disk, MADE};
+    use crate::ntfs_record::{reference, DATA, ROOT};
+
+    /// A volume with files in records 64 to 69, past the 64 records of a new table.
+    fn used(v: &mut Disk) -> Vec<u8> {
+        let cs = v.boot.cluster;
+        let photo = crate::lznt1::tests::noise(5000, 6);
+        v.system("Old");
+        let root = reference(ROOT, 5);
+        let index = make::stored(INDEX, "$I30", 0, 0, 0, &[Run::new(700, 4096 / cs)], 4096, 4096, cs);
+        v.file(64, 1, 3, root, "Photos", &[index]);
+        let items = [(reference(65, 1), "a.dat", false), (reference(66, 1), "b.txt", false)];
+        v.put(700, &make::index_block(reference(64, 1), 0, &items, &[]));
+        v.put(800, &photo);
+        let size = photo.len() as u64;
+        let content = make::stored(DATA, "", 0, 0, 0, &[Run::new(800, size.div_ceil(cs))], size, size, cs);
+        v.file(65, 1, 1, reference(64, 1), "a.dat", &[content]);
+        v.file(66, 1, 1, reference(64, 1), "b.txt", &[make::resident(DATA, "", b"small")]);
+        photo
+    }
+
+    #[test]
+    fn after_a_quick_format() {
+        let mut v = Disk::small();
+        let photo = used(&mut v);
+        v.system("New");
+        let bag = v.scan();
+        assert_eq!(bag.paths(), ["Photos/a.dat", "Photos/b.txt"]);
+        assert!(bag.files.iter().all(|f| f.origin == Origin::Lost));
+        assert!(bag.content(&v.source(), "Photos/a.dat") == photo);
+        assert_eq!(bag.get("Photos/a.dat").modified, MADE + 200);
+    }
+
+    #[test]
+    fn clusters_of_another_size() {
+        let mut v = Disk::small();
+        let photo = used(&mut v);
+        // The new volume has larger clusters, and its table is at the same place.
+        v.boot = Boot { cluster: 4096, mft: 4, mirror: 500, ..v.boot };
+        let b = make::boot(&v.boot);
+        v.data[1 << 20..][..512].copy_from_slice(&b);
+        v.system("New");
+        assert!(v.scan().content(&v.source(), "Photos/a.dat") == photo);
+    }
+
+    #[test]
+    fn records_that_fit_nowhere() {
+        let mut v = Disk::small();
+        used(&mut v);
+        v.system("New");
+        v.put(700, &[0u8; 4096]);
+        // Where the large file was can't be checked any more. The small one is in its record.
+        assert_eq!(v.scan().paths(), ["Photos/b.txt"]);
+    }
+
+    #[test]
+    fn nothing_after_the_table() {
+        let mut v = Disk::small();
+        v.system("New");
+        let src = v.source();
+        assert!(after_table(&src, &Mft::open(&src, &v.boot).unwrap()).is_empty());
+        let mut bag = Bag::default();
+        recover(&src, &Clues { tables: &[], starts: vec![u64::MAX], records: vec![1, 5 << 20, u64::MAX - 1] }, &mut bag);
+        assert!(bag.files.is_empty());
+    }
+}
