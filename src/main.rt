@@ -79,6 +79,7 @@ mod parts;
 mod platform;
 mod ranges;
 mod recover;
+mod riff;
 mod scan;
 mod sha256;
 mod tape;

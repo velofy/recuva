@@ -160,6 +160,8 @@ mod platform;
 mod ranges;
 #[path = "../src/recover.rt"]
 mod recover;
+#[path = "../src/riff.rt"]
+mod riff;
 #[path = "../src/scan.rt"]
 mod scan;
 #[path = "../src/sha256.rt"]
