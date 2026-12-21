@@ -3,11 +3,43 @@
 //! Inside a record, places on the disk are in clusters. `ntfs_tree` turns them into bytes,
 //! since after a format the volume's start and cluster size may not be known yet.
 
-use crate::kernel::u8_at;
+use crate::kernel::{le16, u8_at};
 use crate::model::{push_run, Run};
 
 /// No volume has this many clusters.
 const MAX_CLUSTERS: u64 = 1 << 52;
+
+/// NTFS protects its records in pieces of this size, whatever the disk's sectors are.
+const STRIDE: usize = 512;
+
+/// Undoes the update sequence of a record or an index block: each 512 bytes end with the
+/// same number, and the bytes that belong there are kept in the header.
+///
+/// Returns how many bytes from the start are whole. A write that was cut off leaves older
+/// bytes after them. `None` means that the header makes no sense, or the first piece isn't
+/// whole, so nothing can be trusted.
+pub fn fix(b: &mut [u8]) -> Option<usize> {
+    let list = le16(b, 4) as usize;
+    let count = le16(b, 6) as usize;
+    if b.len() < STRIDE || list < 0x18 || list % 2 != 0 || count < 2 || list + count * 2 > STRIDE - 2 {
+        return None;
+    }
+    let mark = le16(b, list);
+    let mut whole = b.len().min((count - 1) * STRIDE);
+    for i in 1..count {
+        let end = i * STRIDE;
+        if end > b.len() {
+            break;
+        }
+        if le16(b, end - 2) == mark {
+            b[end - 2] = b[list + i * 2];
+            b[end - 1] = b[list + i * 2 + 1];
+        } else {
+            whole = whole.min(end - STRIDE);
+        }
+    }
+    if whole == 0 { None } else { Some(whole) }
+}
 
 /// Decodes the mapping pairs of an attribute into runs in clusters. `want` is how many
 /// clusters the attribute's header promises. Returns whether the runs give exactly that.
@@ -71,6 +103,28 @@ mod tests {
         // Touching runs join.
         let (runs, sound) = decode_runs(&[0x11, 4, 10, 0x11, 4, 4, 0], 8);
         assert!(sound && runs == vec![Run::new(10, 8)]);
+    }
+
+    #[test]
+    fn update_sequence() {
+        let mut b = vec![7u8; 1536];
+        b[4..14].copy_from_slice(&[0x30, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        b[0x30..0x38].copy_from_slice(&[0xAA, 0xBB, 1, 2, 3, 4, 5, 6]);
+        for end in [512, 1024, 1536] {
+            b[end - 2..end].copy_from_slice(&[0xAA, 0xBB]);
+        }
+        let mut torn = b.clone();
+        assert_eq!(fix(&mut b), Some(1536));
+        assert_eq!((&b[510..512], &b[1022..1024], &b[1534..1536]), (&[1u8, 2][..], &[3u8, 4][..], &[5u8, 6][..]));
+
+        torn[1022] = 0;
+        assert_eq!(fix(&mut torn), Some(512));
+        assert_eq!(&torn[1534..1536], &[5, 6]);
+        torn[510] = 0;
+        assert_eq!(fix(&mut torn), None);
+        // Fewer bytes than the header promises.
+        assert_eq!(fix(&mut b[..100]), None);
+        assert_eq!(fix(&mut []), None);
     }
 
     #[test]
