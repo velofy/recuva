@@ -1,0 +1,2061 @@
+{
+ "versions": {
+  "ntfs-3g": "1:2022.10.3-5ubuntu1.1",
+  "sleuthkit": "4.12.1+dfsg-3build1",
+  "testdisk": "7.2-0.1build1",
+  "foremost": "1.5.7-11build1",
+  "scalpel": "1.60+git20240110.6960eb2-2build1"
+ },
+ "rows": [
+  {
+   "image": "apfs-deleted",
+   "tool": "photorec",
+   "intact": [
+    86,
+    110
+   ],
+   "precision": 0.94,
+   "written_bytes": 401000000.0
+  },
+  {
+   "image": "apfs-formatted",
+   "tool": "photorec",
+   "intact": [
+    206,
+    248
+   ],
+   "precision": 0.94,
+   "written_bytes": 389000000.0
+  },
+  {
+   "image": "apfs-fragmented",
+   "tool": "photorec",
+   "intact": [
+    38,
+    109
+   ],
+   "precision": 0.79,
+   "written_bytes": 261000000.0
+  },
+  {
+   "image": "apfs-overwritten",
+   "tool": "photorec",
+   "intact": [
+    48,
+    64
+   ],
+   "precision": 0.94,
+   "written_bytes": 374000000.0
+  },
+  {
+   "image": "apfs-wiped",
+   "tool": "photorec",
+   "intact": [
+    207,
+    249
+   ],
+   "precision": 0.94,
+   "written_bytes": 401000000.0
+  },
+  {
+   "image": "exfat-deleted",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "exfat-deleted",
+   "tool": "photorec",
+   "intact": [
+    87,
+    111
+   ],
+   "precision": 0.96,
+   "written_bytes": 230000000.0
+  },
+  {
+   "image": "exfat-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231000000.0
+  },
+  {
+   "image": "exfat-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "exfat-formatted",
+   "tool": "photorec",
+   "intact": [
+    208,
+    250
+   ],
+   "precision": 0.95,
+   "written_bytes": 399000000.0
+  },
+  {
+   "image": "exfat-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "exfat-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 736000000.0
+  },
+  {
+   "image": "exfat-fragmented",
+   "tool": "photorec",
+   "intact": [
+    67,
+    111
+   ],
+   "precision": 0.9,
+   "written_bytes": 189000000.0
+  },
+  {
+   "image": "exfat-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    88,
+    111
+   ],
+   "precision": 0.8,
+   "written_bytes": 231000000.0
+  },
+  {
+   "image": "exfat-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    53,
+    53
+   ],
+   "precision": 0.92,
+   "written_bytes": 440000000.0
+  },
+  {
+   "image": "exfat-overwritten",
+   "tool": "photorec",
+   "intact": [
+    49,
+    53
+   ],
+   "precision": 0.95,
+   "written_bytes": 192000000.0
+  },
+  {
+   "image": "exfat-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    53,
+    53
+   ],
+   "precision": 0.62,
+   "written_bytes": 192000000.0
+  },
+  {
+   "image": "exfat-wiped",
+   "tool": "testdisk",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "exfat-wiped",
+   "tool": "photorec",
+   "intact": [
+    208,
+    250
+   ],
+   "precision": 0.95,
+   "written_bytes": 399000000.0
+  },
+  {
+   "image": "ext2-deleted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 175000000.0
+  },
+  {
+   "image": "ext2-deleted",
+   "tool": "photorec",
+   "intact": [
+    12,
+    111
+   ],
+   "precision": 0.63,
+   "written_bytes": 108000000.0
+  },
+  {
+   "image": "ext2-deleted",
+   "tool": "extundelete",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-deleted",
+   "tool": "ext4magic",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-formatted",
+   "tool": "photorec",
+   "intact": [
+    46,
+    250
+   ],
+   "precision": 0.56,
+   "written_bytes": 254000000.0
+  },
+  {
+   "image": "ext2-formatted",
+   "tool": "extundelete",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-formatted",
+   "tool": "ext4magic",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 499000000.0
+  },
+  {
+   "image": "ext2-fragmented",
+   "tool": "photorec",
+   "intact": [
+    14,
+    111
+   ],
+   "precision": 0.51,
+   "written_bytes": 3000000.0
+  },
+  {
+   "image": "ext2-fragmented",
+   "tool": "extundelete",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-fragmented",
+   "tool": "ext4magic",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    65
+   ],
+   "precision": 1.0,
+   "written_bytes": 238000000.0
+  },
+  {
+   "image": "ext2-overwritten",
+   "tool": "photorec",
+   "intact": [
+    12,
+    65
+   ],
+   "precision": 0.63,
+   "written_bytes": 3000000.0
+  },
+  {
+   "image": "ext2-overwritten",
+   "tool": "extundelete",
+   "intact": [
+    0,
+    65
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-overwritten",
+   "tool": "ext4magic",
+   "intact": [
+    0,
+    65
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    65
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext2-wiped",
+   "tool": "testdisk",
+   "intact": [
+    139,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 175000000.0
+  },
+  {
+   "image": "ext2-wiped",
+   "tool": "photorec",
+   "intact": [
+    46,
+    250
+   ],
+   "precision": 0.59,
+   "written_bytes": 259000000.0
+  },
+  {
+   "image": "ext3-deleted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 175000000.0
+  },
+  {
+   "image": "ext3-deleted",
+   "tool": "photorec",
+   "intact": [
+    12,
+    111
+   ],
+   "precision": 0.62,
+   "written_bytes": 108000000.0
+  },
+  {
+   "image": "ext3-deleted",
+   "tool": "extundelete",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231000000.0
+  },
+  {
+   "image": "ext3-deleted",
+   "tool": "ext4magic",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "ext3-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext3-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext3-formatted",
+   "tool": "photorec",
+   "intact": [
+    46,
+    250
+   ],
+   "precision": 0.48,
+   "written_bytes": 243000000.0
+  },
+  {
+   "image": "ext3-formatted",
+   "tool": "extundelete",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext3-formatted",
+   "tool": "ext4magic",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext3-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext3-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 492000000.0
+  },
+  {
+   "image": "ext3-fragmented",
+   "tool": "photorec",
+   "intact": [
+    15,
+    111
+   ],
+   "precision": 0.57,
+   "written_bytes": 3000000.0
+  },
+  {
+   "image": "ext3-fragmented",
+   "tool": "extundelete",
+   "intact": [
+    100,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 222000000.0
+  },
+  {
+   "image": "ext3-fragmented",
+   "tool": "ext4magic",
+   "intact": [
+    100,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 714000000.0
+  },
+  {
+   "image": "ext3-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext3-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    63
+   ],
+   "precision": 1.0,
+   "written_bytes": 280000000.0
+  },
+  {
+   "image": "ext3-overwritten",
+   "tool": "photorec",
+   "intact": [
+    12,
+    63
+   ],
+   "precision": 0.69,
+   "written_bytes": 3000000.0
+  },
+  {
+   "image": "ext3-overwritten",
+   "tool": "extundelete",
+   "intact": [
+    63,
+    63
+   ],
+   "precision": 0.58,
+   "written_bytes": 126000000.0
+  },
+  {
+   "image": "ext3-overwritten",
+   "tool": "ext4magic",
+   "intact": [
+    63,
+    63
+   ],
+   "precision": 0.91,
+   "written_bytes": 350000000.0
+  },
+  {
+   "image": "ext3-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    63
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext3-wiped",
+   "tool": "testdisk",
+   "intact": [
+    139,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 175000000.0
+  },
+  {
+   "image": "ext3-wiped",
+   "tool": "photorec",
+   "intact": [
+    46,
+    250
+   ],
+   "precision": 0.53,
+   "written_bytes": 239000000.0
+  },
+  {
+   "image": "ext4-deleted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 175000000.0
+  },
+  {
+   "image": "ext4-deleted",
+   "tool": "photorec",
+   "intact": [
+    85,
+    111
+   ],
+   "precision": 0.94,
+   "written_bytes": 213000000.0
+  },
+  {
+   "image": "ext4-deleted",
+   "tool": "extundelete",
+   "intact": [
+    1,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 1000000.0
+  },
+  {
+   "image": "ext4-deleted",
+   "tool": "ext4magic",
+   "intact": [
+    101,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 393000000.0
+  },
+  {
+   "image": "ext4-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-formatted",
+   "tool": "photorec",
+   "intact": [
+    206,
+    250
+   ],
+   "precision": 0.92,
+   "written_bytes": 358000000.0
+  },
+  {
+   "image": "ext4-formatted",
+   "tool": "extundelete",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-formatted",
+   "tool": "ext4magic",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 487000000.0
+  },
+  {
+   "image": "ext4-fragmented",
+   "tool": "photorec",
+   "intact": [
+    39,
+    111
+   ],
+   "precision": 0.54,
+   "written_bytes": 119000000.0
+  },
+  {
+   "image": "ext4-fragmented",
+   "tool": "extundelete",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-fragmented",
+   "tool": "ext4magic",
+   "intact": [
+    39,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 468000000.0
+  },
+  {
+   "image": "ext4-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    69
+   ],
+   "precision": 1.0,
+   "written_bytes": 255000000.0
+  },
+  {
+   "image": "ext4-overwritten",
+   "tool": "photorec",
+   "intact": [
+    62,
+    69
+   ],
+   "precision": 0.9,
+   "written_bytes": 71000000.0
+  },
+  {
+   "image": "ext4-overwritten",
+   "tool": "extundelete",
+   "intact": [
+    0,
+    69
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-overwritten",
+   "tool": "ext4magic",
+   "intact": [
+    69,
+    69
+   ],
+   "precision": 1.0,
+   "written_bytes": 326000000.0
+  },
+  {
+   "image": "ext4-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    69
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "ext4-wiped",
+   "tool": "testdisk",
+   "intact": [
+    139,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 175000000.0
+  },
+  {
+   "image": "ext4-wiped",
+   "tool": "photorec",
+   "intact": [
+    202,
+    250
+   ],
+   "precision": 0.92,
+   "written_bytes": 357000000.0
+  },
+  {
+   "image": "fat16-deleted",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat16-deleted",
+   "tool": "photorec",
+   "intact": [
+    87,
+    111
+   ],
+   "precision": 0.96,
+   "written_bytes": 230000000.0
+  },
+  {
+   "image": "fat16-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231000000.0
+  },
+  {
+   "image": "fat16-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "fat16-formatted",
+   "tool": "photorec",
+   "intact": [
+    214,
+    250
+   ],
+   "precision": 0.95,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat16-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat16-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    88,
+    111
+   ],
+   "precision": 0.98,
+   "written_bytes": 755000000.0
+  },
+  {
+   "image": "fat16-fragmented",
+   "tool": "photorec",
+   "intact": [
+    65,
+    111
+   ],
+   "precision": 0.9,
+   "written_bytes": 187000000.0
+  },
+  {
+   "image": "fat16-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    88,
+    111
+   ],
+   "precision": 0.8,
+   "written_bytes": 231000000.0
+  },
+  {
+   "image": "fat16-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    52,
+    52
+   ],
+   "precision": 0.87,
+   "written_bytes": 441000000.0
+  },
+  {
+   "image": "fat16-overwritten",
+   "tool": "photorec",
+   "intact": [
+    48,
+    52
+   ],
+   "precision": 0.94,
+   "written_bytes": 187000000.0
+  },
+  {
+   "image": "fat16-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    52,
+    52
+   ],
+   "precision": 0.61,
+   "written_bytes": 187000000.0
+  },
+  {
+   "image": "fat16-wiped",
+   "tool": "testdisk",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat16-wiped",
+   "tool": "photorec",
+   "intact": [
+    214,
+    250
+   ],
+   "precision": 0.95,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat32-deleted",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat32-deleted",
+   "tool": "photorec",
+   "intact": [
+    87,
+    111
+   ],
+   "precision": 0.95,
+   "written_bytes": 230000000.0
+  },
+  {
+   "image": "fat32-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231000000.0
+  },
+  {
+   "image": "fat32-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "fat32-formatted",
+   "tool": "photorec",
+   "intact": [
+    214,
+    250
+   ],
+   "precision": 0.94,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat32-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat32-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    88,
+    111
+   ],
+   "precision": 0.98,
+   "written_bytes": 759000000.0
+  },
+  {
+   "image": "fat32-fragmented",
+   "tool": "photorec",
+   "intact": [
+    66,
+    111
+   ],
+   "precision": 0.89,
+   "written_bytes": 188000000.0
+  },
+  {
+   "image": "fat32-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    88,
+    111
+   ],
+   "precision": 0.8,
+   "written_bytes": 231000000.0
+  },
+  {
+   "image": "fat32-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    52,
+    52
+   ],
+   "precision": 0.88,
+   "written_bytes": 535000000.0
+  },
+  {
+   "image": "fat32-overwritten",
+   "tool": "photorec",
+   "intact": [
+    48,
+    52
+   ],
+   "precision": 0.94,
+   "written_bytes": 187000000.0
+  },
+  {
+   "image": "fat32-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    52,
+    52
+   ],
+   "precision": 0.61,
+   "written_bytes": 187000000.0
+  },
+  {
+   "image": "fat32-wiped",
+   "tool": "testdisk",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "fat32-wiped",
+   "tool": "photorec",
+   "intact": [
+    214,
+    250
+   ],
+   "precision": 0.94,
+   "written_bytes": 406000000.0
+  },
+  {
+   "image": "hfs-deleted",
+   "tool": "photorec",
+   "intact": [
+    87,
+    111
+   ],
+   "precision": 0.93,
+   "written_bytes": 401000000.0
+  },
+  {
+   "image": "hfs-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "hfs-formatted",
+   "tool": "photorec",
+   "intact": [
+    207,
+    249
+   ],
+   "precision": 0.92,
+   "written_bytes": 401000000.0
+  },
+  {
+   "image": "hfs-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    249
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "hfs-fragmented",
+   "tool": "photorec",
+   "intact": [
+    39,
+    111
+   ],
+   "precision": 0.73,
+   "written_bytes": 279000000.0
+  },
+  {
+   "image": "hfs-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    111
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "hfs-overwritten",
+   "tool": "photorec",
+   "intact": [
+    54,
+    73
+   ],
+   "precision": 0.94,
+   "written_bytes": 384000000.0
+  },
+  {
+   "image": "hfs-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    73
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "hfs-wiped",
+   "tool": "photorec",
+   "intact": [
+    208,
+    250
+   ],
+   "precision": 0.93,
+   "written_bytes": 401000000.0
+  },
+  {
+   "image": "mac-exfat-deleted",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 407000000.0
+  },
+  {
+   "image": "mac-exfat-deleted",
+   "tool": "photorec",
+   "intact": [
+    77,
+    111
+   ],
+   "precision": 0.42,
+   "written_bytes": 237000000.0
+  },
+  {
+   "image": "mac-exfat-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 232000000.0
+  },
+  {
+   "image": "mac-exfat-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    249
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "mac-exfat-formatted",
+   "tool": "photorec",
+   "intact": [
+    173,
+    249
+   ],
+   "precision": 0.39,
+   "written_bytes": 404000000.0
+  },
+  {
+   "image": "mac-exfat-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    242,
+    249
+   ],
+   "precision": 1.0,
+   "written_bytes": 391000000.0
+  },
+  {
+   "image": "mac-exfat-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    67,
+    111
+   ],
+   "precision": 0.63,
+   "written_bytes": 1315000000.0
+  },
+  {
+   "image": "mac-exfat-fragmented",
+   "tool": "photorec",
+   "intact": [
+    59,
+    111
+   ],
+   "precision": 0.18,
+   "written_bytes": 369000000.0
+  },
+  {
+   "image": "mac-exfat-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    86,
+    111
+   ],
+   "precision": 0.38,
+   "written_bytes": 621000000.0
+  },
+  {
+   "image": "mac-exfat-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    53,
+    53
+   ],
+   "precision": 0.88,
+   "written_bytes": 441000000.0
+  },
+  {
+   "image": "mac-exfat-overwritten",
+   "tool": "photorec",
+   "intact": [
+    41,
+    53
+   ],
+   "precision": 0.44,
+   "written_bytes": 195000000.0
+  },
+  {
+   "image": "mac-exfat-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    53,
+    53
+   ],
+   "precision": 0.64,
+   "written_bytes": 193000000.0
+  },
+  {
+   "image": "mac-exfat-wiped",
+   "tool": "testdisk",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 407000000.0
+  },
+  {
+   "image": "mac-exfat-wiped",
+   "tool": "photorec",
+   "intact": [
+    174,
+    250
+   ],
+   "precision": 0.39,
+   "written_bytes": 416000000.0
+  },
+  {
+   "image": "mac-fat32-deleted",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 407000000.0
+  },
+  {
+   "image": "mac-fat32-deleted",
+   "tool": "photorec",
+   "intact": [
+    77,
+    111
+   ],
+   "precision": 0.85,
+   "written_bytes": 232000000.0
+  },
+  {
+   "image": "mac-fat32-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 232000000.0
+  },
+  {
+   "image": "mac-fat32-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    249
+   ],
+   "precision": null,
+   "written_bytes": 0.0
+  },
+  {
+   "image": "mac-fat32-formatted",
+   "tool": "photorec",
+   "intact": [
+    174,
+    249
+   ],
+   "precision": 0.85,
+   "written_bytes": 395000000.0
+  },
+  {
+   "image": "mac-fat32-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    242,
+    249
+   ],
+   "precision": 1.0,
+   "written_bytes": 391000000.0
+  },
+  {
+   "image": "mac-fat32-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    88,
+    111
+   ],
+   "precision": 0.63,
+   "written_bytes": 1313000000.0
+  },
+  {
+   "image": "mac-fat32-fragmented",
+   "tool": "photorec",
+   "intact": [
+    60,
+    111
+   ],
+   "precision": 0.48,
+   "written_bytes": 393000000.0
+  },
+  {
+   "image": "mac-fat32-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    88,
+    111
+   ],
+   "precision": 0.36,
+   "written_bytes": 609000000.0
+  },
+  {
+   "image": "mac-fat32-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    52,
+    52
+   ],
+   "precision": 0.87,
+   "written_bytes": 442000000.0
+  },
+  {
+   "image": "mac-fat32-overwritten",
+   "tool": "photorec",
+   "intact": [
+    40,
+    52
+   ],
+   "precision": 0.9,
+   "written_bytes": 187000000.0
+  },
+  {
+   "image": "mac-fat32-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    52,
+    52
+   ],
+   "precision": 0.64,
+   "written_bytes": 188000000.0
+  },
+  {
+   "image": "mac-fat32-wiped",
+   "tool": "testdisk",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 407000000.0
+  },
+  {
+   "image": "mac-fat32-wiped",
+   "tool": "photorec",
+   "intact": [
+    175,
+    250
+   ],
+   "precision": 0.86,
+   "written_bytes": 407000000.0
+  },
+  {
+   "image": "ntfs-deleted",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231038710
+  },
+  {
+   "image": "ntfs-deleted",
+   "tool": "photorec",
+   "intact": [
+    85,
+    111
+   ],
+   "precision": 0.9545,
+   "written_bytes": 154551957
+  },
+  {
+   "image": "ntfs-deleted",
+   "tool": "ntfsundelete",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231038710
+  },
+  {
+   "image": "ntfs-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231038710
+  },
+  {
+   "image": "ntfs-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0
+  },
+  {
+   "image": "ntfs-formatted",
+   "tool": "photorec",
+   "intact": [
+    198,
+    250
+   ],
+   "precision": 0.938,
+   "written_bytes": 349487997
+  },
+  {
+   "image": "ntfs-formatted",
+   "tool": "ntfsundelete",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0
+  },
+  {
+   "image": "ntfs-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0
+  },
+  {
+   "image": "ntfs-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 0.6203,
+   "written_bytes": 489612928
+  },
+  {
+   "image": "ntfs-fragmented",
+   "tool": "photorec",
+   "intact": [
+    71,
+    111
+   ],
+   "precision": 0.7525,
+   "written_bytes": 143041567
+  },
+  {
+   "image": "ntfs-fragmented",
+   "tool": "ntfsundelete",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 0.6203,
+   "written_bytes": 489612928
+  },
+  {
+   "image": "ntfs-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 0.5413,
+   "written_bytes": 541840905
+  },
+  {
+   "image": "ntfs-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    34,
+    65
+   ],
+   "precision": 0.85,
+   "written_bytes": 173891133
+  },
+  {
+   "image": "ntfs-overwritten",
+   "tool": "photorec",
+   "intact": [
+    54,
+    65
+   ],
+   "precision": 0.9697,
+   "written_bytes": 50950995
+  },
+  {
+   "image": "ntfs-overwritten",
+   "tool": "ntfsundelete",
+   "intact": [
+    34,
+    65
+   ],
+   "precision": 0.85,
+   "written_bytes": 173891133
+  },
+  {
+   "image": "ntfs-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    34,
+    65
+   ],
+   "precision": 0.6538,
+   "written_bytes": 187135083
+  },
+  {
+   "image": "ntfs-wiped",
+   "tool": "testdisk",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 406106156
+  },
+  {
+   "image": "ntfs-wiped",
+   "tool": "photorec",
+   "intact": [
+    200,
+    250
+   ],
+   "precision": 0.9385,
+   "written_bytes": 353814687
+  },
+  {
+   "image": "ntfs3-deleted",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231038710
+  },
+  {
+   "image": "ntfs3-deleted",
+   "tool": "photorec",
+   "intact": [
+    87,
+    111
+   ],
+   "precision": 0.9469,
+   "written_bytes": 229500968
+  },
+  {
+   "image": "ntfs3-deleted",
+   "tool": "ntfsundelete",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231038710
+  },
+  {
+   "image": "ntfs3-deleted",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 1.0,
+   "written_bytes": 231038710
+  },
+  {
+   "image": "ntfs3-formatted",
+   "tool": "testdisk",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0
+  },
+  {
+   "image": "ntfs3-formatted",
+   "tool": "photorec",
+   "intact": [
+    209,
+    250
+   ],
+   "precision": 0.9297,
+   "written_bytes": 401467208
+  },
+  {
+   "image": "ntfs3-formatted",
+   "tool": "ntfsundelete",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0
+  },
+  {
+   "image": "ntfs3-formatted",
+   "tool": "tsk_recover",
+   "intact": [
+    0,
+    250
+   ],
+   "precision": null,
+   "written_bytes": 0
+  },
+  {
+   "image": "ntfs3-fragmented",
+   "tool": "testdisk",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 0.2597,
+   "written_bytes": 494657080
+  },
+  {
+   "image": "ntfs3-fragmented",
+   "tool": "photorec",
+   "intact": [
+    42,
+    111
+   ],
+   "precision": 0.7324,
+   "written_bytes": 25414295
+  },
+  {
+   "image": "ntfs3-fragmented",
+   "tool": "ntfsundelete",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 0.2597,
+   "written_bytes": 494657080
+  },
+  {
+   "image": "ntfs3-fragmented",
+   "tool": "tsk_recover",
+   "intact": [
+    111,
+    111
+   ],
+   "precision": 0.222,
+   "written_bytes": 555782471
+  },
+  {
+   "image": "ntfs3-overwritten",
+   "tool": "testdisk",
+   "intact": [
+    71,
+    71
+   ],
+   "precision": 0.9487,
+   "written_bytes": 137725174
+  },
+  {
+   "image": "ntfs3-overwritten",
+   "tool": "photorec",
+   "intact": [
+    52,
+    71
+   ],
+   "precision": 0.9818,
+   "written_bytes": 17025353
+  },
+  {
+   "image": "ntfs3-overwritten",
+   "tool": "ntfsundelete",
+   "intact": [
+    71,
+    71
+   ],
+   "precision": 0.9487,
+   "written_bytes": 137725174
+  },
+  {
+   "image": "ntfs3-overwritten",
+   "tool": "tsk_recover",
+   "intact": [
+    71,
+    71
+   ],
+   "precision": 0.6518,
+   "written_bytes": 229780313
+  },
+  {
+   "image": "ntfs3-wiped",
+   "tool": "testdisk",
+   "intact": [
+    250,
+    250
+   ],
+   "precision": 1.0,
+   "written_bytes": 406106156
+  },
+  {
+   "image": "ntfs3-wiped",
+   "tool": "photorec",
+   "intact": [
+    209,
+    250
+   ],
+   "precision": 0.9297,
+   "written_bytes": 401467208
+  },
+  {
+   "image": "raw-three-pieces",
+   "tool": "photorec",
+   "intact": [
+    93,
+    236
+   ],
+   "precision": 0.5467,
+   "written_bytes": 276897135
+  },
+  {
+   "image": "raw-two-pieces",
+   "tool": "photorec",
+   "intact": [
+    93,
+    236
+   ],
+   "precision": 0.5421,
+   "written_bytes": 298047725
+  },
+  {
+   "image": "raw-whole",
+   "tool": "photorec",
+   "intact": [
+    200,
+    236
+   ],
+   "precision": 0.8481,
+   "written_bytes": 407342661
+  },
+  {
+   "image": "apfs-deleted",
+   "tool": "foremost",
+   "intact": [
+    52,
+    110
+   ],
+   "precision": 0.5479,
+   "written_bytes": 141461586
+  },
+  {
+   "image": "apfs-deleted",
+   "tool": "scalpel",
+   "intact": [
+    1,
+    110
+   ],
+   "precision": 0.0026,
+   "written_bytes": 2136043781
+  },
+  {
+   "image": "ext4-deleted",
+   "tool": "foremost",
+   "intact": [
+    53,
+    111
+   ],
+   "precision": 0.5434,
+   "written_bytes": 152264343
+  },
+  {
+   "image": "ext4-deleted",
+   "tool": "scalpel",
+   "intact": [
+    3,
+    111
+   ],
+   "precision": 0.0077,
+   "written_bytes": 2070823326
+  },
+  {
+   "image": "fat32-deleted",
+   "tool": "foremost",
+   "intact": [
+    53,
+    111
+   ],
+   "precision": 0.5475,
+   "written_bytes": 142360258
+  },
+  {
+   "image": "fat32-deleted",
+   "tool": "scalpel",
+   "intact": [
+    1,
+    111
+   ],
+   "precision": 0.0026,
+   "written_bytes": 2143578024
+  },
+  {
+   "image": "fat32-formatted",
+   "tool": "foremost",
+   "intact": [
+    105,
+    250
+   ],
+   "precision": 0.5475,
+   "written_bytes": 142360258
+  },
+  {
+   "image": "fat32-formatted",
+   "tool": "scalpel",
+   "intact": [
+    1,
+    250
+   ],
+   "precision": 0.0026,
+   "written_bytes": 2143578024
+  },
+  {
+   "image": "ntfs-deleted",
+   "tool": "foremost",
+   "intact": [
+    53,
+    111
+   ],
+   "precision": 0.5479,
+   "written_bytes": 131241915
+  },
+  {
+   "image": "ntfs-deleted",
+   "tool": "scalpel",
+   "intact": [
+    9,
+    111
+   ],
+   "precision": 0.0357,
+   "written_bytes": 1787020391
+  },
+  {
+   "image": "raw-three-pieces",
+   "tool": "foremost",
+   "intact": [
+    17,
+    236
+   ],
+   "precision": 0.1575,
+   "written_bytes": 33517214
+  },
+  {
+   "image": "raw-three-pieces",
+   "tool": "scalpel",
+   "intact": [
+    6,
+    236
+   ],
+   "precision": 0.0153,
+   "written_bytes": 2070825804
+  },
+  {
+   "image": "raw-two-pieces",
+   "tool": "foremost",
+   "intact": [
+    34,
+    236
+   ],
+   "precision": 0.2338,
+   "written_bytes": 129054825
+  },
+  {
+   "image": "raw-two-pieces",
+   "tool": "scalpel",
+   "intact": [
+    7,
+    236
+   ],
+   "precision": 0.0176,
+   "written_bytes": 2155135800
+  },
+  {
+   "image": "raw-whole",
+   "tool": "foremost",
+   "intact": [
+    105,
+    236
+   ],
+   "precision": 0.55,
+   "written_bytes": 125401840
+  },
+  {
+   "image": "raw-whole",
+   "tool": "scalpel",
+   "intact": [
+    13,
+    236
+   ],
+   "precision": 0.033,
+   "written_bytes": 2148268568
+  }
+ ]
+}
