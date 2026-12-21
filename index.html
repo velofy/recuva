@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recuva by Velofy: file recovery for macOS, Windows and Linux</title>
+<meta name="description" content="Recuva reads a disk sector by sector and puts deleted files back together. Free and open source, for macOS, Windows and Linux. Written in Rattle, with the Linux build proved memory safe.">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<link rel="canonical" href="https://velofy.github.io/recuva/">
+<meta name="author" content="Velofy">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#eef1f6">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#11151c">
+<meta property="og:title" content="Recuva by Velofy: deleting a file doesn’t erase it">
+<meta property="og:description" content="File recovery for macOS, Windows and Linux. Free, open source, and read-only on the disk you scan.">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Recuva by Velofy"><meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://velofy.github.io/recuva/">
+<meta property="og:image" content="https://velofy.github.io/recuva/og.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="A disk drawn as a ring of sectors, with a photo of a dog put back together in its hub.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.ico" sizes="32x32"><link rel="icon" href="favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="alternate" type="text/markdown" href="llms.txt" title="Recuva, summary for agents">
+<link rel="preload" href="fonts/special-gothic-display.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/special-gothic-text.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+<script src="disk.js" defer></script><script src="app.js" defer></script>
+</head>
+<body>
+<svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false"><defs>
+<symbol id="lockup" viewBox="0 0 268 64"><path fill="currentColor" d="M30 4.072A28 28 0 0 0 4.072 30H20.168A12 12 0 0 1 30 20.168ZM34 4.072A28 28 0 0 1 59.928 30H43.832A12 12 0 0 0 34 20.168ZM30 59.928A28 28 0 0 1 4.072 34H20.168A12 12 0 0 0 30 43.832Z"/><path class="hit" d="M59.928 34A28 28 0 0 0 34 59.928H50.096A12 12 0 0 1 59.928 50.096Z"/><path fill="currentColor" d="M78 41V4H96.96Q101.35 4 104.31 5.37Q107.27 6.73 108.8 9.32Q110.32 11.9 110.32 15.56Q110.32 18.61 109.23 20.95Q108.13 23.3 105.97 24.81Q103.82 26.33 100.58 26.94L101.36 24.59L111.14 41H102.03L94.06 27.44H84.61V21.41H96.11Q98.38 21.41 99.69 20.71Q101.01 20.02 101.59 18.8Q102.17 17.59 102.17 16.13V15.42Q102.17 13.09 100.79 11.6Q99.41 10.11 96.11 10.11H83.06L86.16 7.87V41ZM127.69 41.63Q123.18 41.63 119.73 39.95Q116.28 38.28 114.34 35.17Q112.41 32.05 112.41 27.7Q112.41 23.33 114.31 20.22Q116.22 17.1 119.65 15.43Q123.09 13.76 127.59 13.76Q131.19 13.76 133.94 14.86Q136.69 15.95 138.47 17.97Q140.26 20 141.01 22.82Q141.76 25.64 141.37 29.1H118.88L118.89 24.67H135.81L134.37 26.57V25.51Q134.37 23.38 133.6 21.94Q132.83 20.5 131.33 19.79Q129.83 19.08 127.6 19.08Q124.08 19.08 122.16 20.87Q120.24 22.66 120.24 25.88V28.51Q120.24 32.14 122.14 34.14Q124.05 36.14 127.62 36.14Q129.52 36.14 130.85 35.71Q132.19 35.28 133.09 34.33Q134 33.38 134.48 31.88L141.32 32.93Q140.69 35.72 138.83 37.66Q136.97 39.61 134.13 40.62Q131.29 41.63 127.69 41.63ZM159.37 41.63Q156.19 41.63 153.44 40.67Q150.68 39.71 148.61 37.9Q146.54 36.09 145.37 33.51Q144.2 30.93 144.2 27.69Q144.2 23.36 146.18 20.24Q148.16 17.12 151.59 15.44Q155.02 13.76 159.35 13.76Q161.85 13.76 164.11 14.37Q166.38 14.98 168.22 16.22Q170.06 17.46 171.31 19.33Q172.57 21.19 173.05 23.71L165.97 24.64Q165.51 22.85 164.57 21.73Q163.64 20.61 162.3 20.06Q160.97 19.51 159.28 19.51Q157.07 19.51 155.48 20.47Q153.88 21.43 153.02 23.16Q152.17 24.88 152.17 27.24V28.14Q152.17 30.46 153.03 32.21Q153.89 33.95 155.49 34.91Q157.09 35.87 159.29 35.87Q161.01 35.87 162.36 35.33Q163.72 34.78 164.65 33.63Q165.59 32.49 166.01 30.74L173.13 31.67Q172.65 34.19 171.39 36.05Q170.13 37.91 168.27 39.16Q166.41 40.4 164.13 41.01Q161.86 41.63 159.37 41.63ZM186.93 41.63Q183.8 41.63 181.44 40.51Q179.09 39.39 177.77 37.09Q176.46 34.79 176.46 31.27V14.39H184.42V29.64Q184.42 32.05 185.08 33.38Q185.74 34.71 186.95 35.24Q188.16 35.77 189.75 35.77Q191.4 35.77 192.72 35.22Q194.03 34.67 194.81 33.34Q195.59 32 195.59 29.64L197.84 33.22Q197.23 36.27 195.66 38.12Q194.09 39.97 191.84 40.8Q189.59 41.63 186.93 41.63ZM195.69 41V34.82L195.59 34.68V14.39H203.55V41ZM217.46 41 206.1 14.39H214.44L222.51 35.05H221.02L229.09 14.39H237.17L225.81 41ZM256.66 41 256.06 35.8H255.85V23.47Q255.85 21.3 254.46 20.27Q253.07 19.25 250.59 19.25Q248.27 19.25 246.87 20.19Q245.46 21.12 244.95 23.06L237.45 22.17Q237.95 19.78 239.55 17.89Q241.15 16 243.94 14.88Q246.74 13.76 250.78 13.76Q257.2 13.76 260.5 16.47Q263.8 19.18 263.8 24.27V33.29Q263.8 34.59 263.83 35.7Q263.85 36.81 263.92 38.04Q263.99 39.27 264.14 41ZM247.16 41.5Q244.14 41.5 241.83 40.59Q239.51 39.67 238.23 37.91Q236.95 36.16 236.95 33.69Q236.95 31.43 238.07 29.8Q239.19 28.16 241.43 27.08Q243.67 25.99 247.04 25.45L257.22 23.92V28.53L249.06 29.95Q247.08 30.38 246.03 31.15Q244.99 31.92 244.99 33.36Q244.99 34.8 246.05 35.58Q247.11 36.36 249.25 36.36Q250.98 36.36 252.47 35.9Q253.97 35.44 254.91 34.45Q255.85 33.47 255.85 31.94L258.46 33.77Q258.05 36.5 256.48 38.21Q254.92 39.92 252.53 40.71Q250.13 41.5 247.16 41.5Z"/><path class="by" d="M80.94 60.15Q80.34 60.15 79.91 59.96Q79.47 59.76 79.18 59.4Q78.89 59.03 78.71 58.51L79.05 57.08Q79.05 57.9 79.3 58.39Q79.56 58.88 79.97 59.1Q80.37 59.32 80.81 59.32Q81.31 59.32 81.69 59.07Q82.07 58.83 82.28 58.31Q82.5 57.8 82.5 57V56.65Q82.5 55.85 82.28 55.34Q82.07 54.82 81.69 54.58Q81.3 54.33 80.8 54.33Q80.36 54.33 79.95 54.55Q79.55 54.77 79.3 55.26Q79.05 55.75 79.05 56.57L78.71 55.19Q78.89 54.66 79.21 54.28Q79.52 53.9 79.97 53.7Q80.41 53.5 80.94 53.5Q81.46 53.5 81.94 53.7Q82.41 53.9 82.77 54.31Q83.13 54.72 83.34 55.34Q83.54 55.97 83.54 56.81Q83.54 57.66 83.32 58.29Q83.1 58.92 82.73 59.33Q82.36 59.75 81.89 59.95Q81.43 60.15 80.94 60.15ZM78 60V51.05H79.05V58.9L78.88 60ZM85.19 62.23Q84.99 62.23 84.82 62.21Q84.65 62.19 84.4 62.14V61.32Q84.87 61.4 85.19 61.37Q85.52 61.35 85.77 61.09Q86.03 60.83 86.27 60.21L86.59 59.4L86.54 60.24L84.05 53.65H85.16L87.13 59.08H86.79L88.76 53.65H89.82L87.22 60.47Q86.93 61.22 86.59 61.6Q86.24 61.98 85.88 62.1Q85.52 62.23 85.19 62.23Z"/><g transform="translate(96.052 51) scale(0.12)" class="by"><g fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"><path transform="translate(0.00 75.00) scale(0.04883 -0.04883)" d="M896 0 68 1536H288L1024 136L1760 1536H1977L1152 0Z"/><path transform="translate(114.00 75.00) scale(0.04883 -0.04883)" d="M192 0V1536H1700V1376H384V864H1645V704H384V160H1728V0Z"/><path transform="translate(215.50 75.00) scale(0.04883 -0.04883)" d="M192 0V1536H384V160H1600V0Z"/><path transform="translate(310.75 75.00) scale(0.04883 -0.04883)" d="M871 -32Q646 -32 501.0 -1.5Q356 29 274.5 111.0Q193 193 160.5 347.0Q128 501 128 748V788Q128 992 148.0 1130.5Q168 1269 217.0 1356.0Q266 1443 350.5 1489.0Q435 1535 563.0 1551.5Q691 1568 871 1568H1274Q1454 1568 1582.0 1551.5Q1710 1535 1794.5 1489.0Q1879 1443 1928.0 1356.0Q1977 1269 1997.0 1130.5Q2017 992 2017 788V748Q2017 501 1984.5 347.0Q1952 193 1870.5 111.0Q1789 29 1644.0 -1.5Q1499 -32 1274 -32ZM871 134H1274Q1417 134 1515.0 144.0Q1613 154 1674.5 187.0Q1736 220 1768.5 287.0Q1801 354 1813.0 466.0Q1825 578 1825 748V788Q1825 964 1813.0 1078.0Q1801 1192 1768.5 1258.0Q1736 1324 1674.5 1354.5Q1613 1385 1515.0 1393.5Q1417 1402 1274 1402H871Q728 1402 630.0 1393.5Q532 1385 470.5 1354.5Q409 1324 376.5 1258.0Q344 1192 332.0 1078.0Q320 964 320 788V748Q320 578 332.0 466.0Q344 354 376.5 287.0Q409 220 470.5 187.0Q532 154 630.0 144.0Q728 134 871 134Z"/><path transform="translate(429.49 75.00) scale(0.04883 -0.04883)" d="M192 0V1536H1640V1376H384V864H1583V704H384V0Z"/><path transform="translate(527.86 75.00) scale(0.04883 -0.04883)" d="M992 0V640L128 1536H384L1088 784L1792 1536H2048L1184 640V0Z"/></g></g></symbol>
+<symbol id="gh" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></symbol>
+</defs></svg>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top wrap">
+  <a class="brand" href="./" aria-label="Recuva by Velofy, home"><svg viewBox="0 0 268 64" aria-hidden="true" focusable="false"><use href="#lockup"/></svg></a>
+  <nav aria-label="Sections">
+    <a href="#scan">How it works</a>
+    <a href="#reads">What it reads</a>
+    <a href="#limits">Limits</a>
+    <a href="#proof">Proof</a>
+    <a href="paper/">Paper</a>
+  </nav>
+  <div class="top-end">
+    <a class="icon" href="https://github.com/velofy/recuva" aria-label="Recuva source code on GitHub"><svg width="20" height="20" aria-hidden="true" focusable="false"><use href="#gh"/></svg></a>
+    <button class="icon needs-js" type="button" data-theme-toggle aria-label="Switch between light and dark"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="7.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path fill="currentColor" d="M10 2.75a7.25 7.25 0 0 1 0 14.5z"/></svg></button>
+    <a class="btn btn-quiet" href="#install">Download</a>
+    <details class="menu"><summary>Menu</summary><div>
+      <a href="#scan">How it works</a>
+      <a href="#reads">What it reads</a>
+      <a href="#limits">Limits</a>
+      <a href="#proof">Proof</a>
+      <a href="paper/">Paper</a>
+      <a href="#install">Install</a>
+      <a href="#faq">Questions</a>
+    </div></details>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="hero wrap" aria-labelledby="h-hero">
+  <div class="hero-words">
+    <h1 id="h-hero">Deleting a file doesn’t erase&nbsp;it</h1>
+    <p class="lead">Recuva reads your disk sector by sector and puts deleted files back together. Free and open source, for macOS, Windows and Linux.</p>
+    <p class="actions"><a class="btn" href="#install">Download Recuva</a><a class="link" href="https://github.com/velofy/recuva">Source on GitHub</a></p>
+  </div>
+
+  <div class="hero-disk">
+    <div class="platter">
+      <canvas id="hero-disk" role="img" aria-label="A disk drawn as a ring of 420 sectors. A photo of a dog on a beach takes 48 of them, in five pieces. The hub shows the photo that a scan puts back together."></canvas>
+      <noscript><img class="still" src="assets/disk-still.webp" width="900" height="900" alt="A disk drawn as a ring of sectors. Pieces of one photo are scattered around it, and the photo, a dog on a beach, is whole again in the hub."></noscript>
+      <p class="file needs-js" aria-hidden="true"><span id="hero-file">IMG_2041.jpg</span></p>
+      <button class="btn hub-btn needs-js" type="button" id="hero-go">Scan the disk</button>
+    </div>
+  </div>
+
+  <div class="hero-side needs-js">
+    <p class="status"><span id="hero-status" role="status">IMG_2041.jpg is gone from its folder. Its 48 sectors are still on the disk.</span><span id="hero-count" aria-hidden="true"></span></p>
+    <fieldset class="fate">
+      <legend>After the photo is deleted</legend>
+      <label><input type="radio" name="fate" value="alone" checked><span>Nothing else happens</span></label>
+      <label><input type="radio" name="fate" value="overwritten"><span>New files are saved</span></label>
+      <label><input type="radio" name="fate" value="trimmed"><span>The SSD runs TRIM</span></label>
+    </fieldset>
+    <p class="note">Simplified: real sectors hold compressed bytes, not squares of a picture.</p>
+  </div>
+</section>
+
+<section class="back wrap" aria-labelledby="h-back">
+  <h2 id="h-back">What comes back depends on what is left</h2>
+  <div class="scroller" role="region" aria-label="Table: what comes back" tabindex="0">
+  <table class="left">
+    <thead><tr><th scope="col">What the disk still has</th><th scope="col">What you get back</th><th scope="col">Where Recuva puts it</th></tr></thead>
+    <tbody>
+      <tr><th scope="row"><b>Deleted</b> The file’s record, marked as free to reuse</th><td>Its name, folder, dates and contents</td><td><code>Camera/2019/Beach/<wbr>IMG_2041.jpg</code></td></tr>
+      <tr><th scope="row"><b>Lost</b> An old record: from before a format, in a journal, in an orphaned block</th><td>Its name and contents, and its folder if that record survived too</td><td><code>Camera/Lost folder 5113/<wbr>IMG_2041.jpg</code></td></tr>
+      <tr><th scope="row"><b>Rebuilt</b> No record, only the contents</th><td>Its contents, under a new name</td><td><code>Rebuilt/image/<wbr>jpg-000017.jpg</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="after">Before you copy anything, each file is graded good, partial or poor by what has become of its blocks. A manifest lists every copied file with its SHA-256.</p>
+</section>
+
+<section class="scan" id="scan" aria-labelledby="h-scan">
+  <div class="wrap scan-grid">
+    <div class="scan-disk" aria-hidden="true"><canvas id="scan-disk"></canvas></div>
+    <div class="scan-words">
+      <h2 id="h-scan">One scan, five stages</h2>
+      <ol class="stages">
+        <li data-stage="1"><h3>Volumes</h3><p>Read the partition tables, and recognise the file system in each partition.</p></li>
+        <li data-stage="2"><h3>Records</h3><p>Each file system keeps a record per file: its name, its dates, where its blocks are. List the live files and the deleted ones. A quick scan stops here, after seconds.</p></li>
+        <li data-stage="3"><h3>Sweep</h3><p>Read every sector once, in parallel. Look for the first bytes of known files, and for stray pieces of file systems.</p></li>
+        <li data-stage="4"><h3>Lost records</h3><p>Follow those pieces: a volume from before a format, a journal, an orphaned record. They give names back to files that nothing lists any more.</p></li>
+        <li data-stage="5"><h3>Rebuild</h3><p>Where no record is left, walk the file’s own structure from its first byte to its last, and check it on the way.</p></li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<section class="reads wrap" id="reads" aria-labelledby="h-reads">
+  <h2 id="h-reads">Reads ten file systems, and disks with none</h2>
+  <dl class="fs">
+    <div><dt>NTFS</dt><dd>Windows disks</dd></div>
+    <div><dt>exFAT</dt><dd>SD cards, USB sticks, cameras</dd></div>
+    <div><dt>FAT12, 16, 32</dt><dd>Older cards and sticks, boot partitions</dd></div>
+    <div><dt>APFS</dt><dd>Macs since 2017</dd></div>
+    <div><dt>HFS+</dt><dd>Older Macs and their backup disks</dd></div>
+    <div><dt>ext2, 3, 4</dt><dd>Linux disks, many network drives</dd></div>
+  </dl>
+  <div class="carve">
+    <p class="big">With no file system left, Recuva knows files by their contents: photos, camera RAW, video, audio, documents, archives and databases.</p>
+  </div>
+</section>
+
+<section class="limits" id="limits" aria-labelledby="h-limits">
+  <div class="wrap">
+    <h2 id="h-limits">What nobody can bring back</h2>
+    <p class="lead">Recovering 100% of deleted files is not physically possible, and we don’t claim it. Two things are final.</p>
+    <div class="fates">
+      <div>
+        <canvas data-fate="overwritten" role="img" aria-label="The same disk after new files were saved. 17 of the photo’s 48 sectors were taken, and the photo in the hub has 17 holes."></canvas>
+        <h3>Overwritten blocks</h3>
+        <p>Once a new file is written over a sector, the old bytes are gone. You may get part of a file back, and Recuva tells you when it is only part.</p>
+      </div>
+      <div>
+        <canvas data-fate="trimmed" role="img" aria-label="The same disk after TRIM. The photo’s sectors are blank, and nothing is in the hub."></canvas>
+        <h3>SSDs after TRIM</h3>
+        <p>Most systems tell an SSD which blocks a deleted file used, and the SSD clears them, often within seconds. <code>recuva devices</code> marks the disks that do this.</p>
+      </div>
+    </div>
+    <p class="big">Lost something just now? Stop using that disk. Any new file can land on the one you want back.</p>
+  </div>
+</section>
+
+<section class="ui wrap" id="interface" aria-labelledby="h-ui">
+  <h2 id="h-ui">See what it found before you copy it</h2>
+  <figure>
+    <img class="on-light" src="assets/ui-light.png" width="1600" height="1000" loading="lazy" alt="The Recuva interface after a scan.">
+    <img class="on-dark" src="assets/ui-dark.png" width="1600" height="1000" loading="lazy" alt="The Recuva interface after a scan, in its dark theme.">
+    <figcaption>Start <code>recuva</code> with no arguments and the interface opens. It runs on your own machine, at 127.0.0.1.</figcaption>
+  </figure>
+</section>
+
+<section class="only wrap" id="read-only" aria-labelledby="h-only">
+  <div>
+    <h2 id="h-only">The disk you scan is only ever read</h2>
+    <p>Recuva opens it for reading and writes nowhere but where you tell it to. If that is on the same disk, it stops:</p>
+  </div>
+  <pre class="term" tabindex="0" role="region" aria-label="Terminal: Recuva refuses to write to the disk it is reading"><code><span class="cmd">recuva recover /dev/disk4s1 --to /Volumes/Camera/found</span>recuva: /Volumes/Camera/found is on the disk that you are recovering from. Writing there could destroy the files that you want back. Choose another disk.</code></pre>
+</section>
+
+<section class="proof" id="proof" aria-labelledby="h-proof"><div class="wrap">
+  <h2 id="h-proof">One source, two compilers, one proof</h2>
+  <div class="proof-words">
+    <p class="lead">The engine is written in Rattle, Anthropic’s new language with machine-checked proofs.</p>
+    <p>On Linux x86-64, the Rattle compiler proves the whole program memory safe and builds the executable. For every other system, rustc compiles the same files. The proof is about the Linux x86-64 executable and no other.</p>
+  </div>
+  <div class="paths" role="group" aria-label="How the source becomes each build">
+    <div class="path-src"><code>src/*.rt</code><span>The engine, once</span></div>
+    <div class="path path-a"><b>Rattle</b><span>proves, then builds</span></div>
+    <div class="path-out path-out-a"><b>Linux x86-64</b><span>Proved memory safe, whatever bytes the disk holds</span></div>
+    <div class="path path-b"><b>rustc</b><span>builds</span></div>
+    <div class="path-out"><b>macOS, Windows, Linux arm64</b><span>The same files with Rust’s own checks. Not proved</span></div>
+  </div>
+  <div class="contract">
+    <pre class="term" tabindex="0" role="region" aria-label="Source code: a function with a proved contract"><code><span class="soft">/// How many bytes a read of `want` bytes at `off` may take
+/// from a volume of `total` bytes.</span>
+#[total]
+pub fn fit(off: u64, want: u64, total: u64) -&gt; u64
+    <span class="hot">ensures { (result ≤ want) × (result ≤ total) }</span></code></pre>
+    <div>
+      <p>A damaged disk can hold any number in any field. Functions like this one carry a contract, and the build fails if its proof does.</p>
+      <p>A proof of memory safety is not a promise about your files. It says that a hostile disk can’t make Recuva read or write outside its own memory. Tests measure how much comes back.</p>
+      <p><a class="link" href="paper/">Read the paper</a></p>
+    </div>
+  </div>
+</div></section>
+
+<section class="cli wrap" id="cli" aria-labelledby="h-cli">
+  <h2 id="h-cli">All of it works from a terminal</h2>
+  <ul class="cmds">
+    <li><p>List disks and partitions, and which are SSDs with TRIM.</p><div class="cmd-line"><code><span class="t">recuva</span> <span class="t">devices</span></code><button class="copy needs-js" type="button">Copy</button></div></li>
+    <li><p>Find deleted files from the records alone, in seconds.</p><div class="cmd-line"><code><span class="t">recuva</span> <span class="t">scan</span> <span class="t">/dev/sdb1</span> <span class="t">--quick</span></code><button class="copy needs-js" type="button">Copy</button></div></li>
+    <li><p>Read every sector, and copy the photos and videos out.</p><div class="cmd-line"><code><span class="t">recuva</span> <span class="t">recover</span> <span class="t">/dev/sdb1</span> <span class="t">--to</span> <span class="t">~/found</span> <span class="t">--type</span> <span class="t">image,video</span></code><button class="copy needs-js" type="button">Copy</button></div></li>
+    <li><p>Copy a failing disk to an image, then scan the image.</p><div class="cmd-line"><code><span class="t">recuva</span> <span class="t">image</span> <span class="t">/dev/sdb</span> <span class="t">~/sdb.img</span></code><button class="copy needs-js" type="button">Copy</button></div></li>
+  </ul>
+  <p class="after"><code>--json</code> prints results for scripts and <code>--match</code> filters by path. The exit code is 0 when it is done, 1 if something failed and 2 for wrong usage.</p>
+</section>
+
+<section class="bench wrap" id="bench" aria-labelledby="h-bench" hidden>
+  <h2 id="h-bench">Measured on disks with known contents</h2>
+  <p class="after" data-bench="note" hidden></p>
+  <div class="scroller" role="region" aria-label="Table: measured results" tabindex="0"><table><thead><tr></tr></thead><tbody></tbody></table></div>
+  <p class="note" data-bench="source" hidden></p>
+</section>
+
+<section class="install wrap" id="install" aria-labelledby="h-install">
+  <div class="install-head">
+    <h2 id="h-install">Install it on another disk</h2>
+    <p class="lead">A download can overwrite what you are trying to save. Put Recuva on any disk but that one.</p>
+    <p class="actions"><a class="btn" href="https://github.com/velofy/recuva/releases/latest">Get the latest release</a></p>
+  </div>
+  <div class="systems">
+    <div data-os="mac">
+      <h3>macOS</h3>
+      <p>Take <code>recuva-macos-universal.tar.gz</code>, for Apple silicon and Intel. It isn’t notarized, so macOS will say that it can’t check it for malware. Open System Settings, then Privacy &amp; Security, and choose Open Anyway.</p>
+      <p>To read a disk directly, run it with <code>sudo</code> and give your terminal Full Disk Access.</p>
+    </div>
+    <div data-os="win">
+      <h3>Windows</h3>
+      <p>Take <code>recuva-windows-x64.zip</code>. It isn’t signed, so SmartScreen will say “Windows protected your PC”. Choose More info, then Run anyway. Windows will show the publisher as unknown.</p>
+      <p>To read a disk directly, run it as administrator.</p>
+    </div>
+    <div data-os="linux">
+      <h3>Linux</h3>
+      <p>Take <code>recuva-linux-x86_64.tar.gz</code> for the proved build. There is an arm64 build too, compiled with rustc.</p>
+      <div class="cmd-line"><code><span class="t">tar</span> <span class="t">xzf</span> <span class="t">recuva-linux-x86_64.tar.gz</span> <span class="t">&amp;&amp;</span> <span class="t">sudo</span> <span class="t">recuva/recuva</span></code><button class="copy needs-js" type="button">Copy</button></div>
+    </div>
+  </div>
+  <p class="after">Each release has a <code>SHA256SUMS</code> file. To build it yourself: <code>cargo build --release</code>, with no dependencies to fetch.</p>
+</section>
+
+<section class="faq wrap" id="faq" aria-labelledby="h-faq">
+  <h2 id="h-faq">Questions</h2>
+  <div class="qs">
+    <details><summary>Is this Piriform’s Recuva?</summary><p>No. Piriform, now part of Gen Digital, makes a Windows product with the same name. This one is made by Velofy. It shares no code with theirs and has no connection to them.</p></details>
+    <details><summary>Is it free?</summary><p>Yes. The source is on GitHub under the MIT licence.</p></details>
+    <details><summary>How long does a scan take?</summary><p>A quick scan reads only the file systems’ records, which takes seconds. A deep scan reads the whole disk once, so it takes about as long as the disk needs to read itself from end to end.</p></details>
+    <details><summary>My disk is failing. What first?</summary><p>Run <code>recuva image</code> and scan the copy, so that the disk is read once and then left alone. Parts that can’t be read become zeros in the image, and Recuva says how many there were.</p></details>
+    <details><summary>Can it recover files from a phone?</summary><p>Not from the phone’s own storage, which a computer can’t open as a disk. It can read the phone’s memory card in a card reader.</p></details>
+    <details><summary>Does the proof mean that it can’t go wrong?</summary><p>No. It rules out one kind of failure, memory errors, in one executable, the Linux x86-64 one. Rattle is a research preview with known gaps of its own. The <a href="paper/">paper</a> says what is assumed.</p></details>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-grid">
+    <a class="brand" href="./" aria-label="Recuva by Velofy, home"><svg viewBox="0 0 268 64" aria-hidden="true" focusable="false"><use href="#lockup"/></svg></a>
+    <nav aria-label="More">
+      <a href="https://github.com/velofy/recuva">Source</a>
+      <a href="https://github.com/velofy/recuva/releases/latest">Releases</a>
+      <a href="paper/">Paper</a>
+      <a href="agents.md">For agents</a>
+      <a href="https://velofy.co/">Velofy</a>
+    </nav>
+    <div class="legal">
+      <p>Not affiliated with Piriform, CCleaner or Gen Digital, whose Windows product has the same name.</p>
+      <p>Not affiliated with Anthropic.</p>
+      <p>© 2026 Velofy. MIT licence. Photo: <a href="https://www.rawpixel.com/image/5914842/image-background-public-domain-dog">rawpixel, CC0</a>.</p>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,287 @@
+/* Recuva landing page. One idea runs it: a disk is a ring of sectors, and a scan reads it back.
+   The disk is drawn by disk.js in the hero, beside the five stages and in the limits section. */
+*, *::before, *::after { box-sizing: border-box }
+html { overflow-x: clip; -webkit-text-size-adjust: 100%; scroll-behavior: smooth; background: var(--ground) }
+body { margin: 0; overflow-x: clip; background: var(--ground); color: var(--ink); font: 400 var(--fs-body)/1.55 var(--text); font-synthesis: none; font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility }
+h1, h2, h3, p, ol, ul, dl, dd, figure, fieldset, pre, table { margin: 0; padding: 0 }
+ol, ul { list-style: none }
+h1, h2, .big, .fs dt { font-family: var(--display); font-weight: 600; letter-spacing: -.022em; overflow-wrap: break-word; min-width: 0; text-wrap: balance }
+h1 { font-size: var(--fs-hero); line-height: 1.02 }
+h2 { font-size: var(--fs-h2); line-height: 1.06; max-width: 17em }
+h3 { font-size: var(--fs-h3); line-height: 1.2; font-weight: 600; letter-spacing: -.01em }
+p { text-wrap: pretty }
+code { font: 400 .92em/1.5 var(--mono); overflow-wrap: anywhere }
+a { color: inherit }
+b { font-weight: 600 }
+[hidden] { display: none !important }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 3px }
+html:not(.js) .needs-js, html:not(.js) canvas, html:not(.js) .scan-disk { display: none }
+html:not(.js) .scan-grid { display: block }
+html:not(.js) .stages li { min-height: 0; padding-block: 1.5rem }
+.wrap { width: 100%; max-width: calc(var(--wide) + 2 * var(--gutter)); margin-inline: auto; padding-inline: var(--gutter) }
+.sprite { position: absolute }
+.skip { position: absolute; left: var(--gutter); top: -4rem; z-index: 9; padding: .6rem 1rem; background: var(--ink); color: var(--ground); border-radius: var(--radius) }
+.skip:focus { top: .75rem }
+.lead { font-size: var(--fs-lead); line-height: 1.42; color: var(--muted); max-width: 34em }
+.note { font-size: var(--fs-small); color: var(--muted); max-width: 36em }
+.after { color: var(--muted); max-width: 42em }
+.big { font-size: var(--fs-h3); line-height: 1.24; letter-spacing: -.014em }
+
+.link { color: var(--accent-text); text-decoration-thickness: 1px; text-underline-offset: .22em }
+.link:hover { text-decoration-thickness: 2px }
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 3rem; padding: 0 1.35rem; border: 0; border-radius: var(--radius); background: var(--accent); color: var(--on-accent); font: 600 1.0625rem/1 var(--text); text-decoration: none; white-space: nowrap; cursor: pointer; transition: background-color .15s, color .15s }
+.btn:hover { background: color-mix(in srgb, var(--accent) 86%, var(--ink)) }
+.btn:active { background: color-mix(in srgb, var(--accent) 74%, var(--ink)) }
+.btn-quiet { min-height: 2.5rem; padding-inline: 1rem; font-size: 1rem; background: var(--inset); color: var(--ink) }
+.btn-quiet:hover { background: var(--line) }
+.btn-quiet:active { background: var(--line) }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: .9rem 1.6rem }
+
+/* ---- header ---- */
+.top { position: relative; z-index: 2; display: flex; align-items: center; gap: 2rem; min-height: 4.75rem }
+.brand { display: block; flex: none; line-height: 0 }
+.brand svg { width: 10.4rem; height: auto; overflow: visible }
+#lockup .hit { fill: var(--accent) }
+#lockup .by { fill: var(--muted); color: var(--muted) }
+.top nav { display: flex; gap: 1.6rem; margin-inline: auto }
+.top nav a { padding: .6rem 0; font-size: 1rem; color: var(--muted); text-decoration: none; white-space: nowrap }
+.top nav a:hover, .foot nav a:hover { color: var(--ink); text-decoration: underline; text-underline-offset: .3em }
+.top-end { display: flex; align-items: center; gap: .35rem }
+.top-end .btn { margin-left: .5rem }
+.icon { display: inline-grid; place-items: center; width: 2.75rem; height: 2.75rem; border: 0; border-radius: var(--radius); background: none; color: var(--muted); cursor: pointer }
+.icon:hover { color: var(--ink); background: var(--inset) }
+.icon:active { background: var(--line) }
+
+.menu { display: none; position: relative }
+.menu summary { display: flex; align-items: center; min-height: 2.75rem; padding-inline: .9rem; border-radius: var(--radius); font-weight: 600; font-size: 1rem; cursor: pointer; list-style: none }
+.menu summary::-webkit-details-marker { display: none }
+.menu summary:hover, .menu[open] summary { background: var(--inset) }
+.menu div { position: absolute; right: 0; top: calc(100% + .4rem); z-index: 5; display: grid; min-width: 14rem; padding: .5rem; border-radius: var(--radius); background: var(--raised); outline: 1px solid var(--line); box-shadow: 0 12px 28px -12px color-mix(in srgb, var(--code) 45%, transparent) }
+.menu div a { padding: .7rem .8rem; border-radius: 4px; text-decoration: none }
+.menu div a:hover { background: var(--inset) }
+
+/* ---- hero ---- */
+.hero { --d: min(57vw, 100svh - 5rem, 54rem); position: relative; display: grid; grid-template-columns: minmax(0, 1fr) var(--d); grid-template-rows: 1fr auto; column-gap: clamp(1.5rem, 3vw, 3rem); min-height: min(100svh - 4.75rem, 56rem); padding-bottom: clamp(2rem, 4vh, 3.5rem) }
+.hero-words { align-self: center; padding-block: .5rem 1.5rem }
+.hero-words .lead { margin-top: 1.4rem; max-width: 27em }
+.hero-words .actions { margin-top: 1.9rem }
+.hero-disk { grid-column: 2; grid-row: 1 / 3; align-self: center; width: var(--d) }
+.platter { position: relative; width: 100%; aspect-ratio: 1 }
+.platter canvas, .platter .still { position: absolute; inset: 0; width: 100%; height: 100% }
+@media (min-width: 60.01rem) { h1 { font-size: min(5.25vw, 5.1rem) } .platter { margin-left: 0; transform: translateX(min(var(--gutter) * .55, 2.2rem)) } }
+.file { position: absolute; left: 50%; top: 27.6%; transform: translate(-50%, -50%); font: 400 clamp(.75rem, .55rem + .45vw, .9375rem)/1.2 var(--mono); color: var(--muted); white-space: nowrap }
+.file .gone { text-decoration: line-through; text-decoration-color: var(--accent); text-decoration-thickness: 2px }
+.hub-btn { position: absolute; left: 50%; top: 66.3%; transform: translate(-50%, -50%); min-height: 2.75rem; padding-inline: 1.1rem; font-size: 1rem }
+.hub-btn { background: var(--ink); color: var(--ground) }
+.hub-btn:hover { background: color-mix(in srgb, var(--ink) 84%, var(--ground)) }
+.hub-btn:active { background: color-mix(in srgb, var(--ink) 72%, var(--ground)) }
+.hub-btn[aria-disabled='true'] { background: var(--inset); color: var(--muted); cursor: default }
+.hero-side { display: grid; gap: .7rem; align-self: end; max-width: 31rem }
+.status { min-height: 3.1em; font-weight: 550; text-wrap: balance }
+.fate { display: grid; gap: 3px; border: 0; min-width: 0 }
+.fate legend { padding: 0; margin-bottom: .5rem; font-size: var(--fs-small); color: var(--muted) }
+.fate label { position: relative; display: block; cursor: pointer }
+.fate input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer }
+.fate span { display: flex; align-items: center; min-height: 2.6rem; padding: 0 .95rem; background: var(--inset); color: var(--ink); font-size: 1rem }
+.fate label:first-of-type span { border-radius: var(--radius) var(--radius) 0 0 }
+.fate label:last-of-type span { border-radius: 0 0 var(--radius) var(--radius) }
+.fate span::before { content: ''; width: .7rem; height: .7rem; margin-right: .75rem; border: 1.5px solid var(--line-strong); border-radius: 0 100% 0 0; flex: none }
+.fate label:hover span { background: var(--line) }
+.fate input:checked + span { background: var(--ink); color: var(--ground) }
+.fate input:checked + span::before { background: var(--disk-accent); border-color: var(--disk-accent) }
+.fate input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px; position: relative; z-index: 1 }
+
+/* ---- what comes back ---- */
+.back { padding-block: clamp(5rem, 11vw, 9.5rem) clamp(5rem, 11vw, 10rem) }
+.scroller { margin-top: clamp(2rem, 4vw, 3.5rem); overflow-x: auto }
+table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums lining-nums }
+th, td { padding: 1.35rem 1.5rem 1.35rem 0; vertical-align: top; font-weight: 400 }
+thead th { padding-block: 0 .7rem; font-size: var(--fs-small); color: var(--muted) }
+tbody tr { border-top: 1px solid var(--line) }
+.left tbody th { width: 41%; color: var(--muted) }
+.left th b { display: block; margin-bottom: .2rem; font: 600 clamp(1.6rem, 1.2rem + 1.5vw, 2.5rem)/1.1 var(--display); letter-spacing: -.02em; color: var(--ink) }
+.left td { padding-top: 1.75rem }
+.left td:nth-child(2) { width: 27% }
+.left td code { color: var(--accent-text) }
+.back .after { margin-top: 1.5rem }
+
+/* ---- five stages ---- */
+.scan { background: var(--raised) }
+@media (min-width: 60.01rem) { .scan { --disk-ground: var(--raised) } }
+.scan-grid { --d: min(52vw, 100svh - 5rem, 47rem); display: grid; grid-template-columns: var(--d) minmax(0, 1fr); column-gap: clamp(2.5rem, 7vw, 7rem) }
+.scan-disk { position: sticky; top: calc((100svh - var(--d)) / 2); height: var(--d); margin-block: clamp(3rem, 7vw, 6rem) }
+.scan-disk canvas { display: block; width: 100%; aspect-ratio: 1 }
+.scan-words { padding-block: clamp(5rem, 11vw, 9rem) 18vh }
+.stages { counter-reset: s; margin-top: clamp(1rem, 6vh, 4rem) }
+.stages li { counter-increment: s; position: relative; display: grid; align-content: center; min-height: 58svh; padding-left: 4.2rem; transition: opacity .3s }
+.stages li > * { grid-column: 1 }
+.stages h3::before { content: counter(s); position: absolute; left: 0; margin-top: -.12em; font: 600 clamp(2.2rem, 3.4vw, 3.25rem)/1 var(--display); color: var(--accent-text) }
+.stages h3 { font: 600 clamp(1.6rem, 1.2rem + 1.5vw, 2.5rem)/1.1 var(--display); letter-spacing: -.02em }
+.stages p { margin-top: .7rem; max-width: 29em; color: var(--muted); font-size: 1.125rem }
+
+/* ---- what it reads ---- */
+.reads { padding-block: clamp(5rem, 11vw, 9.5rem) }
+.reads h2 { max-width: 14em }
+.fs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: clamp(2.5rem, 5vw, 4.5rem); column-gap: clamp(1.5rem, 4vw, 4rem); row-gap: clamp(2rem, 4vw, 3.5rem) }
+.fs dt { font-size: clamp(1.75rem, .9rem + 2.7vw, 3.5rem); line-height: 1.05 }
+.fs dd { margin-top: .5rem; color: var(--muted) }
+.carve { margin-top: clamp(3rem, 6vw, 5.5rem); padding-top: clamp(2rem, 4vw, 3rem); border-top: 1px solid var(--line) }
+.carve .big { max-width: 27em; font-size: clamp(1.4rem, 1.15rem + 1.1vw, 2.125rem) }
+
+/* ---- limits ---- */
+.limits { background: var(--band); color: var(--band-ink); padding-block: clamp(5rem, 10vw, 9rem) }
+.limits :focus-visible { outline-color: var(--band-ink) }
+.limits .lead { margin-top: 1.4rem; color: var(--band-ink) }
+.fates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(2rem, 7vw, 7rem); margin-top: clamp(2.5rem, 5vw, 4.5rem) }
+.fates canvas { display: block; width: min(100%, 27rem); aspect-ratio: 1; margin-left: -.4rem }
+.fates h3 { margin-top: 1.6rem }
+.fates p { margin-top: .5rem; max-width: 31em }
+.limits > .wrap > .big { margin-top: clamp(3rem, 6vw, 5.5rem); max-width: 21em; font-size: clamp(1.6rem, 1.2rem + 1.7vw, 2.75rem); line-height: 1.14 }
+
+/* ---- interface ---- */
+.ui { padding-block: clamp(5rem, 11vw, 9.5rem) clamp(4rem, 8vw, 7rem) }
+.ui figure { margin-top: clamp(2rem, 4vw, 3.5rem) }
+.ui img { display: block; width: 100%; height: auto; border-radius: 10px; outline: 1px solid var(--line); outline-offset: -1px; background: var(--inset) }
+.ui .on-dark { display: none }
+@media screen and (prefers-color-scheme: dark) { :root:not([data-theme='light']) .ui .on-dark { display: block } :root:not([data-theme='light']) .ui .on-light { display: none } }
+:root[data-theme='dark'] .ui .on-dark { display: block }
+:root[data-theme='dark'] .ui .on-light { display: none }
+.ui figcaption { margin-top: 1.1rem; color: var(--muted); max-width: 44em }
+
+/* ---- read only ---- */
+.only { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: clamp(2rem, 5vw, 5rem); align-items: end; padding-block: clamp(3rem, 6vw, 5rem) clamp(5rem, 11vw, 9.5rem) }
+.only p { margin-top: 1.3rem; color: var(--muted); font-size: 1.125rem; max-width: 30em }
+.term { padding: 1.5rem 1.6rem; border-radius: var(--radius); background: var(--code); color: var(--code-ink); font: 400 var(--fs-code)/1.7 var(--mono); overflow-x: auto }
+.term code { font: inherit; overflow-wrap: normal; white-space: pre }
+.term .cmd { display: block; margin-bottom: .7rem; color: var(--code-accent) }
+.only .term code { white-space: pre-wrap }
+.term .soft { color: var(--code-soft) }
+.term .hot { color: var(--code-accent) }
+
+/* ---- proof ---- */
+.proof { background: var(--raised); padding-block: clamp(5rem, 11vw, 9.5rem) }
+.proof-words { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 1.5rem clamp(2rem, 5vw, 5rem); margin-top: 1.6rem }
+.proof-words p:last-child { max-width: 38em }
+.paths { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 4fr) minmax(0, 6fr); grid-template-rows: 1fr 1fr; gap: 3px; margin-top: clamp(2.5rem, 5vw, 4rem) }
+.paths > div { display: grid; align-content: center; gap: .15rem; min-height: 7.5rem; padding: 1.1rem 1.4rem; background: var(--inset) }
+.paths span { color: var(--muted); font-size: 1rem }
+.paths b { font-size: 1.25rem }
+.path-src { grid-row: 1 / 3; border-radius: var(--radius) 0 0 var(--radius) }
+.path-src code { font-size: 1.25rem }
+.paths .path-a { background: var(--accent); color: var(--on-accent) }
+.paths .path-out-a { background: var(--accent); color: var(--on-accent); border-radius: 0 var(--radius) 0 0 }
+.path-a span, .path-out-a span { color: inherit }
+.path-out:last-child { border-radius: 0 0 var(--radius) 0 }
+.contract { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: clamp(2rem, 5vw, 5rem); align-items: center; margin-top: clamp(2.5rem, 5vw, 4rem) }
+.contract p + p { margin-top: 1rem }
+
+/* ---- command line ---- */
+.cli { padding-block: clamp(5rem, 11vw, 9.5rem) }
+.t { display: inline-block; max-width: 100% }
+.cmds { margin-top: clamp(2rem, 4vw, 3.5rem) }
+.cmds li { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); gap: .6rem clamp(1.5rem, 4vw, 4rem); align-items: center; padding-block: .8rem; border-top: 1px solid var(--line) }
+.cmd-line { display: flex; align-items: center; gap: 1rem; min-height: 3.25rem; padding: .3rem .35rem .3rem 1.1rem; border-radius: var(--radius); background: var(--code); color: var(--code-ink) }
+.cmd-line code { flex: 1; min-width: 0; padding-block: .5rem; font-size: var(--fs-code) }
+.copy { flex: none; min-width: 4.6rem; min-height: 2.6rem; border: 0; border-radius: 4px; background: color-mix(in srgb, var(--code-ink) 12%, transparent); color: var(--code-ink); font: 500 .9375rem/1 var(--text); cursor: pointer }
+.copy:hover { background: color-mix(in srgb, var(--code-ink) 22%, transparent) }
+.copy:active { background: color-mix(in srgb, var(--code-ink) 30%, transparent) }
+.cmd-line :focus-visible, .term:focus-visible { outline-color: var(--code-accent) }
+.cli .after { margin-top: 1.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); max-width: none }
+
+/* ---- measured ---- */
+.bench { padding-block: 0 clamp(5rem, 11vw, 9.5rem) }
+.bench .after { margin-top: 1.2rem }
+.bench td, .bench th { padding-block: .85rem; white-space: nowrap }
+.bench .num { text-align: right }
+.bench .num:last-child { padding-right: 0 }
+.bench .note { margin-top: 1.2rem }
+
+/* ---- install ---- */
+.install { padding-block: clamp(4rem, 8vw, 7rem) clamp(5rem, 11vw, 9.5rem); border-top: 1px solid var(--line) }
+.install-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1.2rem 3rem; align-items: end }
+.install-head h2 { grid-column: 1 / -1 }
+.systems { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: clamp(1.75rem, 4vw, 4rem); row-gap: 2.5rem; margin-top: clamp(2.5rem, 5vw, 4rem) }
+.systems > div { padding-top: 1.1rem; border-top: 3px solid var(--line) }
+.systems > .yours { border-top-color: var(--accent) }
+.systems p, .systems .cmd-line { margin-top: .8rem }
+.systems p { color: var(--muted) }
+.systems code { color: inherit }
+.install .after { margin-top: clamp(2rem, 4vw, 3rem) }
+
+/* ---- questions ---- */
+.faq { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); gap: 1.5rem clamp(2rem, 5vw, 5rem); padding-block: 0 clamp(5rem, 11vw, 9.5rem) }
+.qs details { border-top: 1px solid var(--line) }
+.qs details:last-child { border-bottom: 1px solid var(--line) }
+.qs summary { position: relative; padding: 1.1rem 2.5rem 1.1rem 0; font-size: 1.1875rem; font-weight: 600; cursor: pointer; list-style: none }
+.qs summary::-webkit-details-marker { display: none }
+.qs summary::after { content: ''; position: absolute; right: .3rem; top: 50%; width: 1.1rem; height: 1.1rem; margin-top: -.55rem; background: linear-gradient(currentColor 0 0) center / 100% 2px no-repeat, linear-gradient(currentColor 0 0) center / 2px 100% no-repeat; color: var(--accent-text) }
+.qs [open] summary::after { background: linear-gradient(currentColor 0 0) center / 100% 2px no-repeat }
+.qs summary:hover { color: var(--accent-text) }
+.qs p { padding-bottom: 1.4rem; max-width: 40em; color: var(--muted) }
+.qs p a { color: var(--accent-text) }
+
+/* ---- footer ---- */
+.foot { background: var(--raised); padding-block: clamp(2.5rem, 5vw, 4rem) }
+.foot-grid { display: grid; grid-template-columns: auto 1fr; gap: 2rem 4rem; align-items: center }
+.foot nav { display: flex; flex-wrap: wrap; gap: .25rem 1.6rem; justify-content: flex-end }
+.foot nav a { padding: .55rem 0; color: var(--muted); text-decoration: none }
+.legal { grid-column: 1 / -1; display: grid; gap: .3rem; padding-top: 1.6rem; border-top: 1px solid var(--line); font-size: var(--fs-small); color: var(--muted) }
+
+/* ---- narrower ---- */
+@media (max-width: 68rem) { .top nav { display: none } .top-end { margin-left: auto } .menu { display: block } }
+@media (max-width: 60rem) {
+  .hero { --d: min(112vw, 44rem); display: block; min-height: 0; padding-bottom: 2rem }
+  .hero-words { padding-block: 2.2rem 0 }
+  .hero-words h1 { max-width: 11em }
+  .hero-disk { width: auto; margin-top: 1.6rem; display: grid; justify-content: center }
+  .platter { width: var(--d); margin-left: 0 }
+  .hero-side { margin: 1.6rem auto 0; max-width: 40rem }
+  .fate { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+  .fate legend { grid-column: 1 / -1 }
+  .fate span { border-radius: 0 }
+  .fate label:first-of-type span { border-radius: var(--radius) 0 0 var(--radius) }
+  .fate label:last-of-type span { border-radius: 0 var(--radius) var(--radius) 0 }
+  .scan-grid { --d: min(74vw, 42svh, 26rem); display: block }
+  .scan-grid { display: flex; flex-direction: column }
+  .scan-words { display: contents }
+  .scan h2 { order: -1; padding-top: clamp(4rem, 11vw, 6rem) }
+  .scan-disk { top: 0; z-index: 1; height: auto; margin: 0 calc(-1 * var(--gutter)); padding-block: 1.25rem; background: var(--raised); display: grid; justify-content: center }
+  .scan-disk canvas { width: var(--d) }
+  .stages { margin: 0; padding-bottom: 4rem }
+  .stages li { min-height: 40svh; align-content: start; padding-top: 1.6rem }
+  .stages li:last-child { min-height: 0 }
+  .fs { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .only, .proof-words, .contract { grid-template-columns: minmax(0, 1fr) }
+  .only { align-items: start }
+  .systems { grid-template-columns: minmax(0, 1fr) }
+  .install-head { grid-template-columns: minmax(0, 1fr) }
+  .faq { grid-template-columns: minmax(0, 1fr) }
+}
+@media (max-width: 45rem) {
+  .brand svg { width: 9rem }
+  .top { gap: 1rem }
+  .top-end .btn { display: none }
+  .hub-btn { top: 67.6%; min-height: 2.5rem }
+  .fate { grid-template-columns: minmax(0, 1fr) }
+  .fate label:first-of-type span { border-radius: var(--radius) var(--radius) 0 0 }
+  .fate label:last-of-type span { border-radius: 0 0 var(--radius) var(--radius) }
+  .left, .left tbody, .left tr, .left th, .left td { display: block; width: auto !important }
+  .left thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  .left tr { padding-block: 1.3rem }
+  .left th, .left td, .left td { padding: 0 }
+  .left td { padding-top: .6rem !important }
+  .stages li { padding-left: 3rem }
+  .fates { grid-template-columns: minmax(0, 1fr); gap: 3rem }
+  .paths { grid-template-columns: minmax(0, 1fr); grid-template-rows: none }
+  .paths > div { min-height: 0 }
+  .path-src { grid-row: auto; border-radius: var(--radius) var(--radius) 0 0 }
+  .paths .path-out-a { border-radius: 0; margin-bottom: .6rem }
+  .path-out:last-child { border-radius: 0 0 var(--radius) var(--radius) }
+  .cmds li { grid-template-columns: minmax(0, 1fr); padding-block: 1.1rem }
+  .term { padding: 1.2rem; font-size: .8125rem }
+  .foot-grid { grid-template-columns: minmax(0, 1fr); gap: 1.2rem }
+  .foot nav { justify-content: flex-start }
+}
+@media (max-width: 22rem) { .top-end a.icon { display: none } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } *, *::before, *::after { transition: none !important; animation: none !important } }
+@media (forced-colors: active) { .fate input:checked + span { outline: 2px solid Highlight } .btn { border: 1px solid } }
