@@ -34,6 +34,7 @@ const LIST: &str = include_str!("ui/list.js");
 const MENU: &str = include_str!("ui/menu.js");
 const SHELL: &str = include_str!("ui/shell.js");
 const THUMBS: &str = include_str!("ui/thumbs.js");
+const ZIP: &str = include_str!("ui/zip.js");
 const LOGO: &str = include_str!("ui/logo.svg");
 
 /// The page runs its own scripts and styles only, and loads nothing from the network.
@@ -944,6 +945,7 @@ fn script(path: &str) -> Option<&'static str> {
         "/menu.js" => Some(MENU),
         "/shell.js" => Some(SHELL),
         "/thumbs.js" => Some(THUMBS),
+        "/zip.js" => Some(ZIP),
         _ => None,
     }
 }
