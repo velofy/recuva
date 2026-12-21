@@ -318,7 +318,7 @@ fn rebuild(tree: &mut Tree, starts: &[Start], sink: &mut dyn Sink) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::disk::Memory;
     use crate::fat::tests::{at_time, dots, noise, read, Card, Kept};
@@ -474,5 +474,58 @@ mod tests {
         assert_eq!(hints.iter().filter(|h| h.0 == Hint::Boot).count(), 2);
         harvest(&src, &hints, &[vol], &mut sink);
         assert!(sink.files.is_empty());
+    }
+
+    /// Damages a disk in a few places near its structures, in a way that the seed decides.
+    pub fn damage(disk: &mut [u8], places: &[usize], seed: u32) {
+        let bytes = noise(seed, 64);
+        for (i, b) in bytes.chunks_exact(8).enumerate() {
+            if i > seed as usize % 8 {
+                break;
+            }
+            let near = u16::from_le_bytes([b[0], b[1]]) as usize;
+            let at = places[b[2] as usize % places.len()] + near % 700;
+            let value = [b[3], 0, 0xFF, 0xE5, 0x80, 1, 0x0F, b[4]][b[5] as usize % 8];
+            for x in disk.iter_mut().skip(at).take([1, 2, 4, 32][b[6] as usize % 4]) {
+                *x = value;
+            }
+        }
+    }
+
+    /// How many damaged disks to read. `RECUVA_FUZZ` sets another number.
+    pub fn rounds() -> u32 {
+        std::env::var("RECUVA_FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(40)
+    }
+
+    #[test]
+    fn a_damaged_disk_is_read_to_its_end() {
+        for listed in [true, false] {
+            let mut card = used_card();
+            if listed {
+                for c in [100, 101, 5000] {
+                    card.link(&[c]);
+                }
+                card.link(&[200, 201, 202]);
+            }
+            let g = card.g.clone();
+            let folders = [100, 101, 5000, 2].map(|c| g.grid.offset(c) as usize);
+            let places = [0, g.table as usize, g.table as usize + 400, folders[0], folders[1], folders[2], folders[3]];
+            let hints = sweep(&card.disk);
+            for seed in 1..=rounds() {
+                let mut disk = card.disk.clone();
+                damage(&mut disk, &places, seed);
+                let src = Memory { data: disk };
+                let mut sink = Kept { files: Vec::new() };
+                let vols: Vec<Volume> = probe(&src, 0, src.size()).into_iter().collect();
+                for vol in vols.iter() {
+                    crate::fat::scan(&src, vol, &mut sink);
+                }
+                harvest(&src, &hints, &vols, &mut sink);
+                for f in sink.files.iter() {
+                    let mut head = [0u8; 64];
+                    crate::content::read(&src, f, f.size / 2, &mut head);
+                }
+            }
+        }
     }
 }

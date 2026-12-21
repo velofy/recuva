@@ -170,6 +170,7 @@ mod tests {
     use crate::exfat::{probe, sniff};
     use crate::exfat_dir::tests::{delete, file};
     use crate::fat::tests::{noise, read, Kept};
+    use crate::fat_lost::tests::{damage, rounds};
     use crate::model::{Found, Origin};
 
     /// What the sweep would find.
@@ -259,5 +260,39 @@ mod tests {
         let mut sink = Kept { files: Vec::new() };
         harvest(&src, &sweep(&src.data), &[vol], &mut sink);
         assert!(sink.files.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_disk_is_read_to_its_end() {
+        for listed in [true, false] {
+            let mut card = used_card();
+            if listed {
+                card.root.extend(file("DCIM", true, 100, 4096, 4096, true));
+                card.root.extend(file("letters", true, 1000, 4096, 4096, false));
+            }
+            card.scan();
+            let root = card.at(5);
+            let end = card.root.len();
+            let list = card.root.clone();
+            card.disk[root..root + end].copy_from_slice(&list);
+            let hints = sweep(&card.disk);
+            let folders = [2, 100, 101, 300, 1000].map(|c| card.at(c));
+            let places = [0, 64, 128 * 512, root, folders[0], folders[1], folders[2], folders[3], folders[4]];
+            for seed in 1..=rounds() {
+                let mut disk = card.disk.clone();
+                damage(&mut disk, &places, seed);
+                let src = Memory { data: disk };
+                let mut sink = Kept { files: Vec::new() };
+                let vols: Vec<Volume> = probe(&src, 0, src.size()).into_iter().collect();
+                for vol in vols.iter() {
+                    crate::exfat::scan(&src, vol, &mut sink);
+                }
+                harvest(&src, &hints, &vols, &mut sink);
+                for f in sink.files.iter() {
+                    let mut head = [0u8; 64];
+                    crate::content::read(&src, f, f.size / 2, &mut head);
+                }
+            }
+        }
     }
 }
