@@ -2,21 +2,33 @@
 
 use crate::carve::Carved;
 use crate::disk::Source;
+use crate::photo;
 use crate::ranges::Ranges;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Todo,
+    Jpeg,
 }
 
-pub fn detect(_sector: &[u8]) -> Option<Kind> {
-    None
+pub fn detect(sector: &[u8]) -> Option<Kind> {
+    if sector.len() < 32 {
+        return None;
+    }
+    match sector[0] {
+        0xFF if photo::detect(sector) => Some(Kind::Jpeg),
+        _ => None,
+    }
 }
 
-pub fn carve(_src: &dyn Source, _kind: Kind, _off: u64, _end: u64, _used: &Ranges) -> Option<Carved> {
-    None
+pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    match kind {
+        Kind::Jpeg => photo::carve(src, off, end, used),
+    }
 }
 
-pub fn agrees(_ext: &str, _head: &[u8]) -> Option<bool> {
-    None
+/// Whether a head fits an extension. A picture with another picture's extension still
+/// opens, so any known picture fits all of them.
+pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
+    let known = matches!(ext, "jpg" | "jpeg" | "jpe");
+    if known { Some(detect(head).is_some()) } else { None }
 }

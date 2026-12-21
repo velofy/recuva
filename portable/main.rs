@@ -179,6 +179,8 @@ mod ntfs_start;
 mod ntfs_tree;
 #[path = "../src/parts.rt"]
 mod parts;
+#[path = "../src/photo.rt"]
+mod photo;
 #[cfg(target_os = "linux")]
 #[path = "../src/platform.rt"]
 mod platform;
