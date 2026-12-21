@@ -1,0 +1,212 @@
+//! RIFF files: AVI and WAV, with their forms for more than 4 GB (OpenDML and RF64).
+
+use crate::bmff::{self, Codec, Sample};
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, title, Path, Rules, Step, Walk};
+use crate::kernel::{be16, be32, le32, le64};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::utf8;
+
+const RIFF: &[u8] = b"RIFF";
+
+/// Whether an AVI or WAV file starts here.
+pub fn starts(b: &[u8]) -> bool {
+    let large = b.starts_with(b"RF64") || b.starts_with(b"BW64");
+    if !large && !b.starts_with(RIFF) {
+        return false;
+    }
+    match &b[8..12] {
+        b"AVI " => &b[12..16] == b"LIST" && &b[20..24] == b"hdrl",
+        b"WAVE" => if large { &b[12..16] == b"ds64" } else { is_name(&b[12..16]) && le32(b, 4) > 36 },
+        _ => false,
+    }
+}
+
+fn is_name(id: &[u8]) -> bool {
+    id.len() == 4 && id.iter().all(|x| (0x20..0x7F).contains(x)) && id[0] != b' '
+}
+
+/// A walk over chunks. Goes into the lists that hold an AVI file's frames.
+#[derive(Clone)]
+struct Chunks {
+    at: u64,
+    /// Where the `RIFF` chunk and the lists that the walk is in end.
+    ends: Vec<u64>,
+    video: bool,
+    /// The size of a WAV file's samples, from `ds64`, if it is too large for its chunk.
+    data: u64,
+    /// Whether the frames are JPEG pictures, which can be checked to the last byte.
+    pictures: bool,
+}
+
+impl Walk for Chunks {
+    fn at(&self) -> u64 {
+        self.at
+    }
+
+    fn step(&mut self, w: &mut Window) -> Step {
+        while self.ends.last().is_some_and(|end| self.at >= *end) {
+            self.ends.pop();
+        }
+        let b = w.at(self.at, 12).to_vec();
+        let (id, size, kind) = ([b[0], b[1], b[2], b[3]], le32(&b, 4) as u64, [b[8], b[9], b[10], b[11]]);
+        let end = match self.ends.last() {
+            Some(end) => *end,
+            None => {
+                // OpenDML adds more RIFF chunks after the first.
+                if self.video && &id == b"RIFF" && &kind == b"AVIX" && self.at + 8 + size <= w.len() {
+                    self.ends.push(self.at + 8 + size);
+                    self.at += 12;
+                    return Step::More;
+                }
+                return Step::End;
+            }
+        };
+        // Some programs leave out the byte that makes a size even.
+        if end - self.at < 8 {
+            self.at = end;
+            return Step::More;
+        }
+        if &id == b"LIST" && self.video && (&kind == b"movi" || &kind == b"rec ") && self.at + 8 + size <= end {
+            self.ends.push(self.at + 8 + size);
+            self.at += 12;
+            return Step::More;
+        }
+        let size = if &id == b"data" && self.data > 0 { self.data } else { size };
+        let next = self.at + 8 + size + size % 2;
+        if !is_name(&id) || next > end + 1 || self.video && self.ends.len() > 1 && !of_a_stream(&id) {
+            return Step::Bad;
+        }
+        let frame = Sample { at: self.at + 8, size: size.min(u32::MAX as u64) as u32, track: 0 };
+        self.at = next.min(end);
+        if self.ends.len() > 1 && be16(&b, 8) == 0xFFD8 {
+            let clean = bmff::clean(w, &frame, Codec::Jpeg);
+            if self.pictures && !clean {
+                return Step::Torn;
+            }
+            self.pictures |= clean;
+        }
+        Step::More
+    }
+}
+
+/// The chunks in an AVI file's `movi` list: `00dc`, `01wb`, `ix00`.
+fn of_a_stream(id: &[u8; 4]) -> bool {
+    id[0].is_ascii_digit() && id[1].is_ascii_alphanumeric() || id.starts_with(b"ix") || id == b"JUNK" || id == b"idx1"
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let head = w.at(0, 48).to_vec();
+    let video = &head[8..12] == b"AVI ";
+    let large = &head[..4] != RIFF;
+    let size = if large { le64(&head, 20) } else { le32(&head, 4) as u64 };
+    let data = if large { le64(&head, 28) } else { 0 };
+    let whole = size.saturating_add(8);
+    if whole > w.len() || size < 36 {
+        return None;
+    }
+    let mut walk = Chunks { at: 12, ends: vec![whole], video, data, pictures: false };
+    let rules = Rules { used, reach: size.saturating_mul(4).clamp(64 << 20, 1 << 30), steps: 4 };
+    let mut path = follow(&mut w, &mut walk, &rules);
+    if walk.at <= 12 {
+        return None;
+    }
+    // Sound has no marks of its own, so what follows it has to look like a file's end.
+    path.whole &= video || w.ends_at(walk.at);
+    let name = facts(&mut w, if video { 0 } else { whole });
+    let ext = if video { "avi" } else { "wav" };
+    if path.whole {
+        return made(&w, walk.at + walk.at % 2 * (video as u64), path, used, ext, name, 0);
+    }
+    // The size is known, though the rest may be somewhere else.
+    made(&w, whole, Path { torn: 0, ..path }, used, ext, name, 0)
+}
+
+/// The title from an `INFO` list, if there is one before `end`.
+fn facts(w: &mut Window, end: u64) -> String {
+    let mut at = 12u64;
+    while at + 12 <= end {
+        let b = w.at(at, 12).to_vec();
+        let size = le32(&b, 4) as u64;
+        if be32(&b, 0) == be32(b"LIST", 0) && &b[8..12] == b"INFO" && size < 65536 {
+            let list = w.tape.vec(at + 12, size as usize);
+            let mut o = 0usize;
+            while o + 8 <= list.len() {
+                let n = le32(&list, o + 4) as usize;
+                if &list[o..o + 4] == b"INAM" {
+                    return title(&utf8(list.get(o + 8..(o + 8).saturating_add(n)).unwrap_or(&[])));
+                }
+                o = o.saturating_add(8 + n + n % 2);
+            }
+        }
+        at = at.saturating_add(8 + size + size % 2);
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        out.resize(out.len() + body.len() % 2, 0);
+        out
+    }
+
+    fn list(kind: &[u8; 4], id: &[u8; 4], all: &[u8]) -> Vec<u8> {
+        let mut body = id.to_vec();
+        body.extend_from_slice(all);
+        chunk(kind, &body)
+    }
+
+    fn avi(frames: u32) -> Vec<u8> {
+        let mut movi: Vec<u8> = Vec::new();
+        for i in 0..frames {
+            movi.extend(chunk(b"00dc", &vec![(i % 200) as u8 + 3; 1001]));
+            movi.extend(chunk(b"01wb", &vec![0xAA; 300]));
+        }
+        let mut all = list(b"LIST", b"hdrl", &chunk(b"avih", &[1; 56]));
+        all.extend(list(b"LIST", b"movi", &movi));
+        all.extend(chunk(b"idx1", &vec![7; 32 * frames as usize]));
+        list(b"RIFF", b"AVI ", &all)
+    }
+
+    #[test]
+    fn an_avi_file_with_a_second_part() {
+        let mut file = avi(40);
+        file.extend(list(b"RIFF", b"AVIX", &list(b"LIST", b"movi", &chunk(b"00dc", &[9; 5000]))));
+        assert!(starts(&file));
+        for (at, gap) in [(0usize, 0usize), (20480, 40960)] {
+            let mut data = file[..at].to_vec();
+            data.resize(at + gap, 0x20);
+            data.extend_from_slice(&file[at..]);
+            data.resize(131_072, 0);
+            let src = Memory { data };
+            let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+            assert_eq!((c.ext, c.size, c.health), ("avi", file.len() as u64, Health::Good));
+            assert_eq!(c.runs.last(), Some(&Run::new(if gap > 0 { 61440 } else { 0 }, (file.len() - at) as u64)));
+        }
+    }
+
+    #[test]
+    fn a_wav_file_with_a_title() {
+        let mut all = chunk(b"fmt ", &[1, 0, 1, 0, 68, 172, 0, 0, 136, 88, 1, 0, 2, 0, 16, 0]);
+        all.extend(list(b"LIST", b"INFO", &chunk(b"INAM", b"Morning rain\0")));
+        all.extend(chunk(b"data", &[5; 10_000]));
+        let file = list(b"RIFF", b"WAVE", &all);
+        let mut data = file.clone();
+        data.resize(16384, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((c.ext, c.size, c.health), ("wav", file.len() as u64, Health::Good));
+        assert_eq!(c.name, "Morning rain");
+    }
+}

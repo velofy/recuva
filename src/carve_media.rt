@@ -6,11 +6,14 @@ use crate::disk::Source;
 use crate::kernel::be32;
 use crate::movie;
 use crate::ranges::Ranges;
+use crate::riff;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     /// MP4, MOV, M4V, M4A, 3GP.
     Movie,
+    /// AVI and WAV.
+    Riff,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -20,6 +23,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
     // One look at the first byte or two ends most calls.
     match sector[0] {
         0 if bmff::starts(sector) => Some(Kind::Movie),
+        b'R' | b'B' if riff::starts(sector) => Some(Kind::Riff),
         _ => None,
     }
 }
@@ -27,6 +31,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
 pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     match kind {
         Kind::Movie => movie::carve(src, off, end, used),
+        Kind::Riff => riff::carve(src, off, end, used),
     }
 }
 
@@ -34,6 +39,11 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
     match ext {
         "mp4" | "mov" | "m4v" | "m4a" | "3gp" | "3g2" | "insv" | "lrv" | "braw" => {
             Some(matches!(&be32(head, 4).to_be_bytes(), b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot" | b"styp"))
+        }
+        "avi" => Some(head.starts_with(b"RIFF") && head.get(8..12) == Some(b"AVI ")),
+        "wav" => {
+            let form = head.starts_with(b"RIFF") || head.starts_with(b"RF64") || head.starts_with(b"BW64");
+            Some(form && head.get(8..12) == Some(b"WAVE"))
         }
         _ => None,
     }
