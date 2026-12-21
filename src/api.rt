@@ -12,11 +12,13 @@ use crate::disk::Source;
 use crate::http::{self, Body, Handler, Reply, Request};
 use crate::json::{self, Value};
 use crate::platform;
+use crate::space;
 use crate::scan::{self, Session, Stage};
 use crate::model::{Codec, Found, Health, Origin};
 use crate::text::{self, show_size};
 use crate::view::{natural, Index, Query, Sort, View, GROUPS, HEALTHS, ORIGINS};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -305,6 +307,106 @@ fn bits(text: &str, names: &[&str]) -> u8 {
 
 fn seconds(text: &str) -> i64 {
     text.parse::<i64>().unwrap_or(0)
+}
+
+/// The most entries of a folder that the picker shows.
+const ENTRIES: usize = 5000;
+
+/// The folders inside a folder of this computer, to choose where recovered files go. With
+/// `files`, its files too, to choose an image to scan.
+fn folder(path: &str, files: bool, source: &str) -> Reply {
+    let path = if path.is_empty() { platform::home() } else { path.to_string() };
+    let here = PathBuf::from(&path);
+    let entries = match std::fs::read_dir(&here) {
+        Ok(e) => e,
+        Err(e) => return Reply::error(409, &format!("{} can't be opened: {}.", path, e)),
+    };
+    let mut folders: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut others: Vec<(Vec<u8>, String, u64)> = Vec::new();
+    for e in entries {
+        let e = match e {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.starts_with('$') || folders.len() + others.len() >= ENTRIES {
+            continue;
+        }
+        // This follows links, so a link to a folder is one.
+        if let Ok(m) = std::fs::metadata(e.path()) {
+            if m.is_dir() {
+                folders.push((natural(&name), name));
+            } else if files && m.is_file() {
+                others.push((natural(&name), name, m.len()));
+            }
+        }
+    }
+    folders.sort();
+    others.sort();
+    let mut out = String::from("{");
+    json::put_str(&mut out, "path", &path);
+    if let Some(up) = here.parent() {
+        json::put_str(&mut out, "parent", &up.to_string_lossy());
+    }
+    if let Some((free, total)) = space::free(&path) {
+        json::put_num(&mut out, "free", free);
+        json::put_num(&mut out, "total", total);
+    }
+    json::put_bool(&mut out, "blocked", !source.is_empty() && platform::on_source(&path, source));
+    json::key(&mut out, "folders");
+    out.push('[');
+    for (i, (_, name)) in folders.iter().enumerate() {
+        out.push_str(if i > 0 { ",{" } else { "{" });
+        json::put_str(&mut out, "name", name);
+        json::put_str(&mut out, "path", &here.join(name).to_string_lossy());
+        out.push('}');
+    }
+    out.push(']');
+    json::key(&mut out, "files");
+    out.push('[');
+    for (i, (_, name, size)) in others.iter().enumerate() {
+        out.push_str(if i > 0 { ",{" } else { "{" });
+        json::put_str(&mut out, "name", name);
+        json::put_str(&mut out, "path", &here.join(name).to_string_lossy());
+        json::put_num(&mut out, "size", *size);
+        out.push('}');
+    }
+    out.push_str("]}");
+    Reply::json(out)
+}
+
+/// Where to start looking: the person's own folders, and the disks that are mounted.
+fn places(source: &str) -> Reply {
+    let home = PathBuf::from(platform::home());
+    let mut all: Vec<(String, String, bool)> = vec![("Home".to_string(), home.to_string_lossy().to_string(), false)];
+    for name in ["Desktop", "Documents", "Downloads"] {
+        let at = home.join(name);
+        if at.is_dir() {
+            all.push((name.to_string(), at.to_string_lossy().to_string(), false));
+        }
+    }
+    for d in platform::devices() {
+        // The system's own volumes on a Mac, and its start-up files elsewhere.
+        let hidden = d.mount.starts_with("/System/") || d.mount.starts_with("/boot") || d.mount.starts_with("/private/");
+        if !d.mount.is_empty() && !hidden && !all.iter().any(|a| a.1 == d.mount) {
+            all.push((if d.mount == "/" { "This computer".to_string() } else { d.name.clone() }, d.mount.clone(), true));
+        }
+    }
+    let mut out = String::from("[");
+    for (i, (name, path, disk)) in all.iter().enumerate() {
+        out.push_str(if i > 0 { ",{" } else { "{" });
+        json::put_str(&mut out, "name", name);
+        json::put_str(&mut out, "path", path);
+        json::put_bool(&mut out, "disk", *disk);
+        if let Some((free, total)) = space::free(path) {
+            json::put_num(&mut out, "free", free);
+            json::put_num(&mut out, "total", total);
+        }
+        json::put_bool(&mut out, "blocked", *disk && !source.is_empty() && platform::on_source(path, source));
+        out.push('}');
+    }
+    out.push(']');
+    Reply::json(out)
 }
 
 /// Reads the filters and the order from a request. A name that isn't known is left out.
@@ -769,6 +871,8 @@ impl App {
                 Some(open) => Reply::json(open.status()),
                 None => Reply::json("{\"scan\":0}".to_string()),
             },
+            "folder" => folder(r.arg("path"), r.arg("files") == "1", &self.source()),
+            "places" => places(&self.source()),
             _ => match self.current() {
                 Some(open) => open.ask(name, r),
                 None => Reply::error(409, "No scan is open."),
@@ -793,6 +897,21 @@ impl App {
                 Err(text) => Reply::error(409, &text),
             },
             "scan/pause" | "scan/resume" | "scan/stop" | "scan/close" => self.steer(name),
+            "folder" => {
+                let (parent, name) = (body.get("path").as_str(), body.get("name").as_str().trim());
+                if name.is_empty() {
+                    return Reply::error(400, "Give the new folder a name.");
+                }
+                let source = self.source();
+                if !source.is_empty() && platform::on_source(parent, &source) {
+                    return Reply::error(409, "This folder is on the disk that you are recovering from. Choose another disk.");
+                }
+                let path = PathBuf::from(parent).join(text::safe_name(name));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => folder(&path.to_string_lossy(), false, &source),
+                    Err(e) => Reply::error(409, &format!("The folder can't be made: {}.", e)),
+                }
+            }
             "pick" => match self.current() {
                 Some(open) => open.pick(&body, r),
                 None => Reply::error(409, "No scan is open."),
@@ -811,6 +930,11 @@ impl App {
 
     fn current(&self) -> Option<Arc<Open>> {
         self.open.lock().unwrap().clone()
+    }
+
+    /// The path of what is being scanned, or an empty string.
+    fn source(&self) -> String {
+        self.current().map(|o| o.session.path.clone()).unwrap_or_default()
     }
 
     /// Starts a scan, in place of the one before.
@@ -977,7 +1101,7 @@ mod tests {
     /// A scan of nothing, that found three files.
     fn found() -> Open {
         use crate::model::{FsKind, Run, Volume};
-        let path = std::env::temp_dir().join("recuva-api-found.bin");
+        let path = std::env::temp_dir().join(format!("recuva-api-{:?}.bin", std::thread::current().id()));
         std::fs::write(&path, vec![b'x'; 4096]).unwrap();
         let options = scan::Options { deep: false, everywhere: false, threads: 1 };
         let session = Arc::new(Session::new(&path.to_string_lossy(), options).unwrap());
@@ -1100,5 +1224,25 @@ mod tests {
         assert_eq!(pick("{\"none\":true}", &[]), "{\"picked\":0,\"pickedBytes\":0}");
         assert_eq!(pick("{\"on\":true}", &[("group", "code")]), "{\"picked\":1,\"pickedBytes\":102}");
         assert_eq!(pick("{\"on\":true,\"from\":9,\"to\":7}", &[]), "{\"picked\":1,\"pickedBytes\":102}");
+    }
+
+    #[test]
+    fn folders_of_this_computer() {
+        let dir = std::env::temp_dir().join(format!("recuva-folders-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("photos 10")).unwrap();
+        std::fs::create_dir_all(dir.join("photos 9")).unwrap();
+        std::fs::write(dir.join("card.img"), b"12345").unwrap();
+        std::fs::write(dir.join(".hidden"), b"").unwrap();
+        let path = dir.to_string_lossy().to_string();
+        let v = json::parse(&said(&folder(&path, true, ""))).unwrap();
+        let names = |list: &Value| match list {
+            Value::List(all) => all.iter().map(|x| x.get("name").as_str().to_string()).collect::<Vec<String>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(names(v.get("folders")), ["photos 9", "photos 10"]);
+        assert_eq!(names(v.get("files")), ["card.img"]);
+        assert!(v.get("free").as_u64() > 0 && !v.get("parent").as_str().is_empty() && !v.get("blocked").as_bool());
+        assert_eq!(folder("/no/such/folder", false, "").status, 409);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
