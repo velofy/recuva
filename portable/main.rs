@@ -32,6 +32,8 @@ mod carve_doc;
 mod carve_image;
 #[path = "../src/carve_media.rt"]
 mod carve_media;
+#[path = "../src/claims.rt"]
+mod claims;
 #[path = "../src/cli.rt"]
 mod cli;
 #[path = "../src/content.rt"]

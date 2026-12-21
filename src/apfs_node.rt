@@ -18,8 +18,10 @@ pub const FS: u32 = 0xD;
 pub const FS_TREE: u32 = 0xE;
 pub const EXTENT_TREE: u32 = 0xF;
 pub const SNAP_TREE: u32 = 0x10;
-/// A flag of `o_type`: the object's id is its block address.
+/// Flags of `o_type`: the object's id is its block address, or it is only in memory while
+/// the container is mounted.
 pub const PHYSICAL: u32 = 0x4000_0000;
+pub const EPHEMERAL: u32 = 0x8000_0000;
 
 pub const MIN_BLOCK: usize = 4096;
 pub const MAX_BLOCK: usize = 65536;
