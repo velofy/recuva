@@ -4,9 +4,11 @@ use crate::decmpfs;
 use crate::disk::{read_vec, Source};
 use crate::hfs_files as files;
 use crate::hfs_node::{layout, record, Fork, Header, Node, Record, HEADER_AT, LEAF, ROOT};
+use crate::hfs_old::{self as old, Journal, Old};
 use crate::hfs_records::{Kind, Records, Tree, DATA};
 use crate::kernel::{be16, be32};
-use crate::model::{Found, FsKind, Hint, Hints, Sink, Volume};
+use crate::model::{Found, FsKind, Hint, Hints, Origin, Sink, Volume};
+use crate::scan::is_zero;
 
 /// The ids of the trees' own files.
 const EXTENTS_FILE: u32 = 3;
@@ -86,8 +88,8 @@ pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
     })
 }
 
-/// Reads the trees of a volume into records.
-fn read(src: &dyn Source, h: &Header, sink: &mut dyn Sink) -> Records {
+/// Reads the trees of a volume into records. `old` gets what the catalog has besides.
+fn read(src: &dyn Source, h: &Header, old: &mut Old, sink: &mut dyn Sink) -> Records {
     let mut out = Records::new();
     let trees = [
         (&h.extents, EXTENTS_FILE, Kind::Extents),
@@ -105,8 +107,15 @@ fn read(src: &dyn Source, h: &Header, sink: &mut dyn Sink) -> Records {
         };
         let mut nodes = 0u64;
         t.each(src, &mut |b: &[u8], used: bool| {
-            if let Some(n) = Node::open(b, LEAF).filter(|_| used) {
-                out.add(&n, kind, 0);
+            match Node::open(b, LEAF) {
+                Some(n) if used => {
+                    out.add(&n, kind, 0);
+                    if kind == Kind::Catalog {
+                        old.scraps(n.free(), &h.space);
+                    }
+                }
+                _ if kind == Kind::Catalog && !is_zero(b) => old.scraps(b, &h.space),
+                _ => {}
             }
             nodes += 1;
             if nodes % 65536 == 0 {
@@ -121,8 +130,13 @@ fn read(src: &dyn Source, h: &Header, sink: &mut dyn Sink) -> Records {
 /// Reports every live and deleted file that the volume's own records describe.
 pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     if let Some(h) = open(src, vol.base, vol.len) {
-        let live = read(src, &h, sink);
+        let mut found = Old::default();
+        let live = read(src, &h, &mut found, sink);
         files::report_live(&h, &live, sink);
+        if let Some(j) = Journal::open(src, &h) {
+            j.leaves(src, &mut found, live.born, sink);
+        }
+        old::report(&h, &live, &mut found, Origin::Deleted, sink);
     }
 }
 
@@ -185,9 +199,38 @@ pub mod forge {
             }
         }
 
+        /// Writes a journal with the given nodes, oldest first, that ends after `end` bytes
+        /// of its ring. Its description is in block 40, and the journal in blocks 41 to 60.
+        pub fn journal(&mut self, nodes: &[Vec<u8>], end: usize, little: bool) {
+            let info = 40 * B;
+            put(&mut self.data, info, &1u32.to_be_bytes());
+            put(&mut self.data, info + 36, &(41 * B as u64).to_be_bytes());
+            put(&mut self.data, info + 44, &(20 * B as u64).to_be_bytes());
+            let at = 41 * B;
+            let fields = [(8usize, end as u64 + 512), (16, end as u64 + 512), (24, 20 * B as u64)];
+            put(&mut self.data, at, if little { b"xLNJ" } else { b"JNLx" });
+            for (o, v) in fields {
+                put(&mut self.data, at + o, &if little { v.to_le_bytes() } else { v.to_be_bytes() });
+            }
+            put(&mut self.data, at + 40, &if little { 512u32.to_le_bytes() } else { 512u32.to_be_bytes() });
+            let size = 20 * B - 512;
+            let mut place = end + size - nodes.len() * (B + 512);
+            for b in nodes.iter() {
+                place += 512;
+                for (i, x) in b.iter().enumerate() {
+                    self.data[at + 512 + (place + i) % size] = *x;
+                }
+                place += B;
+            }
+        }
+
         /// Writes the header and its copy.
         pub fn finish(&mut self) {
             let mut h = vec![0u8; 512];
+            if self.data[40 * B + 3] == 1 {
+                put(&mut h, 4, &(1u32 << 13).to_be_bytes());
+                put(&mut h, 12, &40u32.to_be_bytes());
+            }
             put(&mut h, 0, b"H+\0\x04");
             put(&mut h, 40, &(B as u32).to_be_bytes());
             put(&mut h, 44, &400u32.to_be_bytes());
@@ -212,9 +255,9 @@ mod tests {
     use super::*;
     use crate::content;
     use crate::disk::Memory;
-    use crate::hfs_node::forge::{file, folder, fork, put, thread};
+    use crate::hfs_node::forge::{file, folder, fork, node, put, thread, WHEN};
     use crate::hfs_records::tests::{attr_record, extent_record};
-    use crate::model::{Origin, Run};
+    use crate::model::Run;
 
     #[derive(Default)]
     struct Bag {
@@ -336,5 +379,66 @@ mod tests {
         let src = Memory { data };
         let v = probe(&src, 0, src.size()).unwrap();
         assert_eq!((v.base, v.label.as_str()), (8192, "Holiday"));
+    }
+
+    #[test]
+    fn finds_deleted_files_in_the_journal() {
+        for (little, end) in [(true, 5000usize), (false, 70000), (true, 0)] {
+            let mut image = Image::new();
+            let none = fork(0, &[]);
+            let a = image.content(1, 5000);
+            let b = image.content(2, 5000);
+            let c = image.content(3, 5000);
+            let on = |at: u32| fork(5000, &[(at, 2)]);
+            let first = vec![folder(1, "Disk", 2), folder(2, "Trip", 20), file(20, "a.jpg", 30, &on(a), &none), file(20, "b.jpg", 31, &on(b), &none)];
+            // Then a.jpg gets new content, and the folder gets the name that it is deleted under.
+            let second = vec![folder(1, "Disk", 2), folder(18, "temp20", 20), file(20, "a.jpg", 30, &on(c), &none), file(20, "b.jpg", 31, &on(b), &none)];
+            // A new file that has gone too was on the first blocks of b.jpg.
+            let third = vec![folder(1, "Disk", 2), file(2, "c.jpg", 32, &on(b), &none)];
+            let nodes: Vec<Vec<u8>> = [first, second, third].iter().map(|r| node(4096, LEAF, 0, r)).collect();
+            image.journal(&nodes, end, little);
+            image.tree(10, 20, &[vec![folder(1, "Disk", 2)]]);
+            image.finish();
+            let (src, bag) = scanned(&image);
+            let want = ["deleted /c.jpg", "deleted Trip/a.jpg", "deleted Trip/b.jpg", "deleted Trip/a.jpg"];
+            assert_eq!(bag.list(), want);
+            let mine: Vec<&Found> = bag.files.iter().filter(|f| f.origin == Origin::Deleted).collect();
+            assert_eq!(bytes(&src, mine[1]), vec![3u8; 5000]);
+            assert_eq!(bytes(&src, mine[3]), vec![1u8; 5000]);
+            let grades: Vec<&str> = mine.iter().map(|f| f.health.name()).collect();
+            assert_eq!(grades, vec!["unknown", "unknown", "poor", "unknown"]);
+        }
+    }
+
+    #[test]
+    fn finds_old_records_in_the_catalog() {
+        let mut image = small();
+        let none = fork(0, &[]);
+        let a = image.content(1, 5000);
+        let b = image.content(2, 5000);
+        // One behind the records of a node, and one in a node that isn't in use.
+        let stale = file(2, "a.jpg", 30, &fork(5000, &[(a, 2)]), &none);
+        put(&mut image.data, 11 * 4096 + 2000, &stale);
+        let free = node(4096, LEAF, 0, &[file(2, "b.jpg", 31, &fork(5000, &[(b, 2)]), &none), folder(2, "x", 32)]);
+        put(&mut image.data, 15 * 4096, &free);
+        let (src, bag) = scanned(&image);
+        assert_eq!(bag.list(), vec!["deleted /a.jpg", "deleted /b.jpg"]);
+        assert_eq!(bytes(&src, bag.get("b.jpg")), vec![2u8; 5000]);
+    }
+
+    #[test]
+    fn keeps_the_files_of_an_older_volume_apart() {
+        let mut image = Image::new();
+        let none = fork(0, &[]);
+        let a = image.content(1, 5000);
+        let old = vec![folder(1, "Before", 2), folder(2, "Trip", 20), file(20, "a.jpg", 30, &fork(5000, &[(a, 2)]), &none)];
+        image.journal(&[node(4096, LEAF, 0, &old)], 9000, true);
+        // The volume was formatted a day after the newest change in that node.
+        let mut root = folder(1, "Now", 2);
+        let at = root.len() - 88 + 12;
+        put(&mut root, at, &(WHEN + 86400).to_be_bytes());
+        image.tree(10, 20, &[vec![root, folder(2, "Work", 20)]]);
+        image.finish();
+        assert_eq!(scanned(&image).1.list(), vec!["deleted Before/Trip/a.jpg"]);
     }
 }
