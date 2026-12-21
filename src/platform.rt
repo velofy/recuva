@@ -1,7 +1,7 @@
 //! Linux: listing and opening disks. The macOS and Windows versions are in `portable/`.
 
 use std::fs::{self, File};
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 /// A disk or a partition that can be scanned.
@@ -220,5 +220,13 @@ pub fn system() -> &'static str {
 pub fn set_modified(file: &File, secs: i64) {
     if secs > 0 {
         let _ = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64));
+    }
+}
+
+/// Fills `buf` with bytes that nobody can guess. Returns whether it could.
+pub fn random_bytes(buf: &mut [u8]) -> bool {
+    match File::open("/dev/urandom") {
+        Ok(mut f) => f.read_exact(buf).is_ok(),
+        Err(_) => false,
     }
 }
