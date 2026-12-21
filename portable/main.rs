@@ -52,6 +52,8 @@ mod disk;
 mod ebml;
 #[path = "../src/exfat.rt"]
 mod exfat;
+#[path = "../src/exfat_boot.rt"]
+mod exfat_boot;
 #[path = "../src/ext.rt"]
 mod ext;
 #[path = "../src/ext_crc.rt"]
