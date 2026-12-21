@@ -1,0 +1,22 @@
+[package]
+name = "recuva-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A native window for Recuva by Velofy."
+publish = false
+
+[workspace]
+
+[dependencies]
+tao = "0.38"
+wry = "0.58"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
