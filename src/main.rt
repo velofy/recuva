@@ -27,6 +27,7 @@ mod kernel;
 mod lznt1;
 mod model;
 mod ntfs;
+mod ntfs_lost;
 #[cfg(test)]
 mod ntfs_make;
 mod ntfs_mft;

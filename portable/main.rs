@@ -51,6 +51,8 @@ mod lznt1;
 mod model;
 #[path = "../src/ntfs.rt"]
 mod ntfs;
+#[path = "../src/ntfs_lost.rt"]
+mod ntfs_lost;
 #[cfg(test)]
 #[path = "../src/ntfs_make.rt"]
 mod ntfs_make;
