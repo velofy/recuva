@@ -214,7 +214,7 @@ def totals(rows):
         got, there = (sum(r["intact"][i] for r in mine) for i in (0, 1))
         wrote, wrong = sum(r["written"] for r in mine), sum(r["damaged"] + r["junk"] for r in mine)
         print(f"{tool:<16} {len(mine):>3} images: {got} of {there} intact files ({got * 100 / max(there, 1):.1f}%), "
-              f"precision {100 - wrong * 100 / max(wrote, 1):.1f}% of {wrote} files, {sum(r['written_bytes'] for r in mine) / 1e9:.1f} GB written, "
+              f"precision {f'{100 - wrong * 100 / wrote:.1f}%' if wrote else '-'} of {wrote} files, {sum(r['written_bytes'] for r in mine) / 1e9:.1f} GB written, "
               f"{sum(r['path'] or 0 for r in mine)} with their path, {sum(r['damaged'] for r in mine)} damaged, "
               f"{sum(r['junk'] for r in mine)} junk, {sum(r['seconds'] for r in mine):.1f} s")
 
