@@ -2,12 +2,12 @@
 //! each transaction changed: inode tables, folders and index blocks. The log runs in a
 //! circle, so copies from long before the last one are still there.
 
-use crate::disk::read_vec;
+use crate::disk::{read_vec, Source};
 use crate::ext_fs::Fs;
 use crate::ext_inode::{Inode, FLAG_EXTENTS};
 use crate::ext_map::{self, Budget};
-use crate::ext_sb::INCOMPAT_RECOVER;
-use crate::kernel::{be16, be32, be64, le32, u8_at};
+use crate::ext_sb::{Super, INCOMPAT_RECOVER};
+use crate::kernel::{be16, be32, be64, le16, le32, u8_at};
 use crate::model::{Run, Sink};
 use std::collections::HashMap;
 
@@ -349,6 +349,50 @@ impl Log {
     }
 }
 
+/// The first block of the journal, by the superblock's copy of its map.
+pub fn first_block(sb: &Super) -> Option<u64> {
+    let map = &sb.journal_map;
+    let block = if le16(map, 0) != 0xF30A {
+        le32(map, 0) as u64
+    } else if le16(map, 6) == 0 {
+        le32(map, 20) as u64 | ((le16(map, 18) as u64) << 32)
+    } else {
+        0
+    };
+    if block == 0 { None } else { Some(block) }
+}
+
+/// Whether the block at `off` is a copy in a journal, and not in its own place: going back,
+/// a descriptor block comes before the end of any other transaction.
+pub fn is_copy(src: &dyn Source, off: u64, block: u64) -> bool {
+    for back in 1..=block / 8 {
+        let at = match off.checked_sub(back * block) {
+            Some(at) => at,
+            None => return false,
+        };
+        let head = read_vec(src, at, 12);
+        if be32(&head, 0) == MAGIC {
+            return be32(&head, 4) == DESCRIPTOR;
+        }
+    }
+    false
+}
+
+/// Recognizes a block of a journal. A descriptor's first tag, a commit's kind of checksum and
+/// the size of a list of revoked blocks have to make sense.
+pub fn sniff(b: &[u8]) -> bool {
+    if be32(b, 0) != MAGIC {
+        return false;
+    }
+    match be32(b, 4) {
+        DESCRIPTOR => be32(b, 12) != 0 || be32(b, 16) != 0,
+        COMMIT => u8_at(b, 12) <= 4 && u8_at(b, 13) <= 32,
+        SUPER_V1 | SUPER_V2 => Head::parse(b).is_some(),
+        REVOKE => (16..=65536).contains(&be32(b, 12)),
+        _ => false,
+    }
+}
+
 /// The journal's inode as the superblock remembers it: 15 words of its map, and its size.
 fn saved_inode(fs: &Fs) -> Option<Inode> {
     let saved = &fs.sb.journal_map;
@@ -370,7 +414,7 @@ fn saved_inode(fs: &Fs) -> Option<Inode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{Memory, Source};
+    use crate::disk::Memory;
     use crate::ext_make::{paths, Catch, Journal, Maker, BLOCK};
 
     fn open(m: &Maker) -> (Log, Vec<Option<Vec<u8>>>, Vec<u64>) {
@@ -446,6 +490,17 @@ mod tests {
         let last = (1000 + 4) * BLOCK;
         m.data[last..last + 4].fill(0);
         assert_eq!(paths(&Catch::scan(&m.data)), vec!["/new.txt deleted", "/old.txt live"]);
+    }
+
+    #[test]
+    fn sniffs_the_blocks_of_a_journal() {
+        let mut m = Maker::new(128);
+        Journal::new(&mut m, 1000, 20, 0).commit(&mut m, &[(300, vec![1u8; BLOCK])]);
+        let is: Vec<bool> = (1000..1006).map(|b| sniff(&m.copy(b).1)).collect();
+        assert_eq!(is, vec![true, true, false, true, false, false]);
+        let src = Memory { data: m.data };
+        assert!(is_copy(&src, 1002 * 1024, 1024));
+        assert!(!is_copy(&src, 1004 * 1024, 1024) && !is_copy(&src, 900 * 1024, 1024));
     }
 
     #[test]
