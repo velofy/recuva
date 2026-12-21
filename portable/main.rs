@@ -34,6 +34,8 @@ mod ext;
 mod ext_crc;
 #[path = "../src/ext_fs.rt"]
 mod ext_fs;
+#[path = "../src/ext_inode.rt"]
+mod ext_inode;
 #[cfg(test)]
 #[path = "../src/ext_make.rt"]
 mod ext_make;

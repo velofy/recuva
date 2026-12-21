@@ -19,6 +19,7 @@ mod exfat;
 mod ext;
 mod ext_crc;
 mod ext_fs;
+mod ext_inode;
 #[cfg(test)]
 mod ext_make;
 mod ext_sb;
