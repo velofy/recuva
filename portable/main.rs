@@ -34,6 +34,8 @@ mod ext;
 mod fat;
 #[path = "../src/fat_boot.rt"]
 mod fat_boot;
+#[path = "../src/fat_dir.rt"]
+mod fat_dir;
 #[path = "../src/fat_space.rt"]
 mod fat_space;
 #[path = "../src/fat_table.rt"]
