@@ -262,10 +262,9 @@ impl<'a> Sink for Collector<'a> {
 }
 
 /// Grades a deleted file by what has become of its blocks.
-fn grade(src: &dyn Source, file: &mut Found, used: &Ranges) {
+fn grade(src: &dyn Source, file: &Found, used: &Ranges) -> Health {
     if !file.inline.is_empty() && file.runs.is_empty() {
-        file.health = Health::Good;
-        return;
+        return Health::Good;
     }
     let mut stored = 0u64;
     let mut reused = 0u64;
@@ -278,20 +277,19 @@ fn grade(src: &dyn Source, file: &mut Found, used: &Ranges) {
     let mapped = file.runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
     let short = file.codec == crate::model::Codec::Plain && mapped < file.size;
     if stored == 0 {
-        file.health = Health::Poor;
-        return;
+        return Health::Poor;
     }
     let mut head = vec![0u8; LOOK.min(file.size as usize)];
     content::read(src, file, 0, &mut head);
     let blank = head.iter().all(|x| *x == 0);
     let fits = carve::agrees(&file.ext, &head);
-    file.health = if reused >= stored || blank || fits == Some(false) {
+    if reused >= stored || blank || fits == Some(false) {
         Health::Poor
     } else if reused > 0 || short {
         Health::Partial
     } else {
         Health::Good
-    };
+    }
 }
 
 /// Runs the whole scan on this thread and its helpers. Returns when it is done or stopped.
@@ -354,13 +352,42 @@ pub fn run(session: &Session) {
 }
 
 /// Grades the deleted files that were held back, and adds them to the session.
+///
+/// Grading reads the start of each file. Going through them by their place on the disk, on
+/// several threads, keeps a hard disk's head moving one way.
 fn release(session: &Session, src: &dyn Source, sink: &mut Collector) {
     let used = Ranges::build(sink.used.clone());
-    let held = std::mem::take(&mut sink.held);
-    for mut file in held {
+    let mut held = std::mem::take(&mut sink.held);
+    let mut order: Vec<(u64, usize)> = Vec::new();
+    for (i, file) in held.iter().enumerate() {
         if file.health == Health::Unknown {
-            grade(src, &mut file, &used);
+            order.push((file.runs.first().map(|r| r.off).unwrap_or(0), i));
         }
+    }
+    order.sort();
+    let next = AtomicUsize::new(0);
+    let grades: Mutex<Vec<(usize, Health)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..session.threads() {
+            scope.spawn(|| {
+                let mut mine: Vec<(usize, Health)> = Vec::new();
+                loop {
+                    let from = next.fetch_add(64, Ordering::Relaxed);
+                    if from >= order.len() || session.halted() {
+                        break;
+                    }
+                    for (_, i) in order[from..(from + 64).min(order.len())].iter() {
+                        mine.push((*i, grade(src, &held[*i], &used)));
+                    }
+                }
+                grades.lock().unwrap().append(&mut mine);
+            });
+        }
+    });
+    for (i, health) in std::mem::take(&mut *grades.lock().unwrap()) {
+        held[i].health = health;
+    }
+    for file in held {
         session.push(file);
     }
     sink.ranges = used;
@@ -523,8 +550,11 @@ fn rebuild(session: &Session, src: &dyn Source, sink: &Collector, hits: Vec<(u64
     // A file that a record already gives in good health needs no second copy.
     let mut known: HashSet<u64> = HashSet::new();
     for f in session.files().iter() {
-        if f.health == Health::Good && f.origin != Origin::Live {
-            if let Some(run) = f.runs.first() {
+        if f.origin == Origin::Live || f.codec != crate::model::Codec::Plain {
+            continue;
+        }
+        if let Some(run) = f.runs.first() {
+            if f.health == Health::Good {
                 known.insert(run.off);
             }
         }
