@@ -64,6 +64,7 @@ mod inflate;
 mod join;
 mod json;
 mod kernel;
+mod lzbitmap;
 mod lzfse;
 mod lznt1;
 mod lzvn;

@@ -1,0 +1,223 @@
+//! LZBITMAP, the codec that new versions of macOS compress apps with.
+//!
+//! Apple hasn't documented it. This was worked out from what Apple's library makes of
+//! chosen inputs. A stream is a chain of chunks. A chunk makes its output in groups of
+//! eight bytes. For each group a token of four bits stands for a bitmap, which says which
+//! of the bytes are new, and for how the distance changes that the others are copied from.
+//!
+//! ```text
+//! "ZBM" 9, then chunks up to one whose output is 0 bytes long:
+//!   u24 size of the chunk, u24 size of its output
+//!   if the first is the second plus 6, the output as it is. If not:
+//!   u24 place of the distances, u24 place of the bitmaps, u24 place of the tokens
+//!   new bytes, distances, bitmaps, tokens, and 17 bytes with the 12 usual bitmaps
+//! ```
+
+use crate::kernel::{le16, u8_at};
+
+pub const MAGIC: &[u8] = b"ZBM\x09";
+const HEAD: usize = 15;
+const TABLE: usize = 17;
+/// Repeats the token before it.
+const REPEAT: usize = 15;
+
+fn le24(b: &[u8], o: usize) -> usize {
+    le16(b, o) as usize | ((u8_at(b, o + 2) as usize) << 16)
+}
+
+/// The parts of a chunk, each read from its start.
+struct Chunk<'a> {
+    data: &'a [u8],
+    literal: usize,
+    distance: usize,
+    bitmap: usize,
+    token: usize,
+    end: usize,
+    /// For the tokens from 3 on, a bitmap in the low 8 bits, then how the distance changes.
+    usual: [usize; 12],
+    back: usize,
+}
+
+impl<'a> Chunk<'a> {
+    fn open(data: &'a [u8]) -> Option<Chunk<'a>> {
+        let end = data.len().checked_sub(TABLE)?;
+        let mut usual = [0usize; 12];
+        for (i, x) in usual.iter_mut().enumerate() {
+            *x = (le16(data, end + i * 10 / 8) as usize >> (i * 10 % 8)) & 0x3FF;
+        }
+        let (distance, bitmap, token) = (le24(data, 6), le24(data, 9), le24(data, 12));
+        if distance < HEAD || bitmap < distance || token < bitmap || end < token {
+            return None;
+        }
+        Some(Chunk { data, literal: HEAD, distance, bitmap, token: token * 2, end: end * 2, usual, back: 8 })
+    }
+
+    /// Takes the next token. They are counted in halves of a byte.
+    fn next(&mut self) -> Option<usize> {
+        if self.token >= self.end {
+            return None;
+        }
+        let x = u8_at(self.data, self.token / 2) as usize;
+        self.token += 1;
+        Some(if self.token % 2 == 1 { x & 15 } else { x >> 4 })
+    }
+
+    /// Makes the group of a token, up to a length of `end`. Returns false if it can't.
+    fn group(&mut self, token: usize, out: &mut Vec<u8>, end: usize) -> bool {
+        let (bitmap, change) = if token < 3 {
+            self.bitmap += 1;
+            (u8_at(self.data, self.bitmap - 1) as usize, token)
+        } else {
+            let x = self.usual[(token - 3).min(11)];
+            (x & 255, x >> 8)
+        };
+        if change == 1 {
+            self.back = u8_at(self.data, self.distance) as usize;
+            self.distance += 1;
+        } else if change == 2 {
+            self.back = le16(self.data, self.distance) as usize;
+            self.distance += 2;
+        }
+        for i in 0..8 {
+            if out.len() >= end {
+                return true;
+            }
+            if (bitmap >> i) & 1 == 1 {
+                out.push(u8_at(self.data, self.literal));
+                self.literal += 1;
+            } else if self.back == 0 || self.back > out.len() {
+                return false;
+            } else {
+                out.push(out[out.len() - self.back]);
+            }
+        }
+        true
+    }
+
+    fn decode(&mut self, out: &mut Vec<u8>, end: usize) -> Option<()> {
+        let mut last = REPEAT;
+        while out.len() < end {
+            let token = self.next()?;
+            if token != REPEAT {
+                last = token;
+                if !self.group(token, out, end) {
+                    return None;
+                }
+                continue;
+            }
+            let mut count = 3usize;
+            loop {
+                let more = self.next()?;
+                count += more;
+                if more < 15 {
+                    break;
+                }
+            }
+            if last == REPEAT {
+                return None;
+            }
+            for _ in 0..count {
+                if out.len() < end && !self.group(last, out, end) {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Takes the output of a stream, up to `limit` bytes. Damaged input ends it early.
+pub fn decode(input: &[u8], limit: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if !input.starts_with(MAGIC) {
+        return out;
+    }
+    let mut at = MAGIC.len();
+    while out.len() < limit {
+        let size = le24(input, at);
+        let raw = le24(input, at + 3);
+        let data = match input.get(at..at + size) {
+            Some(d) if size > 6 && raw > 0 => d,
+            _ => return out,
+        };
+        let end = out.len().saturating_add(raw).min(limit);
+        if size == raw + 6 {
+            out.extend_from_slice(&data[6..6 + end - out.len()]);
+        } else if Chunk::open(data).and_then(|mut c| c.decode(&mut out, end)).is_none() {
+            return out;
+        }
+        at += size;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Made with Apple's libcompression from the text of `lzvn`'s test.
+    const SAMPLE: &[u8] = &[
+        90, 66, 77, 9, 166, 3, 0, 141, 11, 0, 201, 2, 0, 233, 2, 0, 34, 3, 0, 99, 99, 54, 99, 53,
+        53, 51, 52, 32, 116, 104, 101, 32, 113, 117, 105, 99, 107, 98, 114, 111, 119, 110, 102, 111, 120, 106, 109, 112,
+        115, 111, 118, 101, 114, 32, 108, 97, 122, 121, 32, 100, 111, 103, 46, 32, 50, 54, 52, 101, 52, 102, 53, 100,
+        32, 50, 97, 55, 53, 48, 100, 50, 56, 57, 50, 57, 53, 97, 51, 55, 102, 49, 51, 57, 48, 97, 48, 56,
+        100, 50, 53, 56, 52, 53, 57, 55, 100, 50, 97, 56, 49, 101, 99, 50, 101, 101, 56, 102, 102, 49, 102, 51,
+        49, 49, 54, 99, 99, 97, 97, 97, 49, 48, 100, 53, 50, 98, 99, 100, 50, 50, 97, 101, 51, 49, 51, 49,
+        98, 55, 51, 98, 101, 100, 51, 98, 56, 101, 53, 49, 50, 54, 53, 57, 49, 56, 50, 101, 100, 57, 99, 102,
+        54, 49, 52, 50, 102, 56, 102, 55, 51, 55, 54, 57, 55, 51, 54, 52, 53, 99, 54, 54, 99, 57, 99, 100,
+        99, 97, 99, 101, 57, 50, 56, 50, 57, 100, 50, 52, 50, 100, 57, 51, 56, 48, 102, 99, 54, 49, 100, 48,
+        52, 56, 50, 51, 51, 53, 99, 57, 49, 51, 100, 55, 53, 52, 99, 101, 102, 51, 100, 97, 48, 102, 101, 102,
+        54, 56, 100, 99, 97, 102, 99, 51, 57, 50, 48, 54, 53, 56, 53, 55, 98, 57, 55, 101, 100, 97, 99, 55,
+        54, 49, 98, 99, 48, 98, 101, 55, 54, 97, 57, 97, 101, 56, 98, 48, 54, 100, 53, 48, 49, 98, 54, 57,
+        53, 50, 102, 97, 54, 51, 50, 101, 48, 100, 55, 54, 56, 99, 50, 55, 100, 57, 52, 57, 49, 56, 97, 99,
+        48, 51, 100, 54, 97, 100, 52, 97, 48, 51, 50, 100, 101, 48, 51, 97, 49, 56, 51, 100, 49, 51, 100, 102,
+        48, 48, 56, 100, 54, 56, 50, 51, 57, 97, 55, 50, 56, 56, 100, 55, 101, 102, 52, 100, 52, 50, 100, 102,
+        61, 61, 61, 61, 61, 61, 61, 61, 99, 101, 53, 55, 101, 98, 50, 99, 32, 98, 49, 57, 102, 53, 32, 56,
+        51, 51, 99, 48, 51, 56, 97, 102, 48, 53, 98, 100, 102, 98, 32, 57, 101, 49, 56, 32, 51, 100, 54, 101,
+        48, 55, 49, 98, 52, 101, 99, 101, 53, 54, 49, 98, 99, 48, 51, 100, 55, 57, 53, 52, 97, 55, 51, 99,
+        52, 57, 49, 51, 50, 97, 100, 51, 49, 49, 55, 57, 101, 50, 54, 56, 53, 102, 102, 49, 55, 51, 57, 101,
+        100, 48, 56, 51, 48, 52, 51, 98, 52, 99, 97, 57, 52, 100, 53, 49, 53, 50, 50, 101, 102, 48, 51, 101,
+        49, 99, 102, 53, 50, 99, 50, 55, 53, 99, 50, 97, 51, 48, 97, 54, 53, 49, 97, 52, 54, 51, 51, 97,
+        32, 52, 50, 49, 54, 49, 98, 101, 98, 32, 50, 50, 97, 100, 97, 100, 52, 99, 54, 101, 55, 101, 49, 98,
+        101, 101, 53, 57, 48, 54, 53, 51, 51, 56, 56, 98, 99, 55, 52, 57, 52, 102, 51, 99, 49, 49, 50, 49,
+        49, 100, 32, 99, 52, 100, 48, 49, 102, 57, 98, 51, 56, 49, 54, 53, 101, 57, 97, 100, 100, 54, 102, 97,
+        98, 50, 49, 97, 49, 52, 99, 97, 50, 100, 53, 99, 102, 53, 50, 99, 98, 54, 50, 99, 48, 54, 102, 56,
+        56, 48, 51, 52, 53, 54, 100, 99, 54, 55, 99, 48, 101, 101, 52, 50, 53, 57, 100, 53, 100, 99, 97, 102,
+        56, 55, 56, 102, 48, 56, 98, 53, 49, 55, 53, 56, 52, 50, 98, 54, 54, 99, 57, 53, 102, 52, 98, 55,
+        97, 56, 102, 51, 50, 52, 52, 49, 99, 54, 49, 56, 98, 56, 56, 49, 98, 57, 49, 52, 52, 102, 98, 50,
+        53, 53, 102, 101, 53, 48, 53, 101, 57, 55, 56, 53, 56, 55, 50, 100, 53, 55, 102, 56, 97, 55, 57, 56,
+        99, 51, 97, 98, 48, 48, 52, 100, 51, 98, 99, 32, 101, 57, 102, 57, 57, 102, 52, 53, 32, 10, 16, 31,
+        59, 68, 72, 71, 72, 8, 216, 1, 247, 4, 72, 176, 2, 144, 14, 6, 143, 72, 172, 7, 15, 6, 14, 6,
+        144, 63, 5, 158, 7, 251, 174, 251, 240, 123, 254, 0, 247, 128, 103, 127, 127, 63, 95, 96, 215, 126, 215, 119,
+        31, 249, 127, 126, 119, 96, 128, 159, 96, 95, 221, 187, 125, 96, 239, 221, 63, 208, 228, 176, 229, 207, 14, 243,
+        243, 224, 167, 239, 27, 7, 240, 235, 15, 232, 179, 152, 242, 31, 187, 17, 16, 187, 17, 49, 15, 87, 6, 243,
+        1, 101, 53, 31, 135, 176, 243, 113, 101, 49, 31, 148, 21, 243, 65, 89, 54, 31, 148, 96, 243, 65, 137, 54,
+        31, 4, 101, 243, 1, 80, 54, 31, 148, 5, 243, 65, 80, 48, 31, 20, 243, 255, 78, 6, 50, 31, 36, 28,
+        243, 1, 137, 54, 31, 2, 101, 243, 17, 80, 54, 31, 4, 0, 243, 65, 187, 62, 31, 1, 0, 243, 17, 178,
+        62, 31, 0, 32, 243, 193, 208, 58, 31, 12, 173, 243, 17, 0, 48, 31, 44, 243, 255, 15, 0, 50, 31, 0,
+        173, 243, 1, 208, 58, 31, 188, 48, 47, 0, 128, 243, 203, 31, 192, 220, 242, 205, 3, 255, 224, 115, 206, 135,
+        0, 0, 6, 0, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn decodes_what_macos_made() {
+        let text = crate::lzvn::tests::sample();
+        assert!(decode(SAMPLE, 1_000_000) == text.as_bytes());
+        assert!(decode(SAMPLE, 333) == text.as_bytes()[..333]);
+        assert_eq!(decode(b"ZBM\x09\x09\0\0\x03\0\0abc\x06\0\0\0\0\0", 100), b"abc");
+    }
+
+    #[test]
+    fn survives_damage() {
+        let mut x = 1u32;
+        for _ in 0..3000 {
+            let mut b = SAMPLE.to_vec();
+            for _ in 0..3 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let at = (x >> 8) as usize % b.len();
+                b[at] = x as u8;
+            }
+            assert!(decode(&b, 5000).len() <= 5000);
+        }
+    }
+}
