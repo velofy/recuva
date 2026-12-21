@@ -77,9 +77,9 @@ def main():
         intact = sum(1 for f in targets if f["intact"])
         named = everything if manifest.get("names", True) else None
         want = {
-            "copy": dict(intact=[intact, intact], gone=[everything, everything], name=named, path=named, damaged=0, junk=0),
-            "short": dict(intact=[0, intact], gone=[0, everything], name=0 if named else None, path=0 if named else None, damaged=everything, junk=0),
-            "noise": dict(intact=[0, intact], gone=[0, everything], damaged=0, junk=everything),
+            "copy": dict(intact=[intact, intact], gone=[everything, everything], name=named, path=named, damaged=0, junk=0, precision=1.0),
+            "short": dict(intact=[0, intact], gone=[0, everything], name=0 if named else None, path=0 if named else None, damaged=everything, junk=0, precision=0.0),
+            "noise": dict(intact=[0, intact], gone=[0, everything], damaged=0, junk=everything, precision=0.0),
         }
         for kind, expected in want.items():
             with tempfile.TemporaryDirectory(dir=a.work) as tmp:

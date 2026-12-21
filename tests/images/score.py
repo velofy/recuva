@@ -3,6 +3,8 @@
 
     python3 score.py RECUVA WORK [--images 'ext4-*,raw-*'] [--modes quick,deep] [--json FILE] [--keep]
 
+A file counts only if its SHA-256 is that of the original. Nothing is given for a part of a file.
+
 For each image in WORK/images it runs `RECUVA recover IMAGE --quick|--deep --to DIR` and compares
 every file in DIR with the manifest. The columns:
 
@@ -10,6 +12,8 @@ every file in DIR with the manifest. The columns:
   gone     the same, of all files that are gone. The difference is what new data destroyed.
   name     brought back files that have their name. A carver has no names to give.
   path     brought back files that have their name and folders
+  prec     precision: of the files written, the share that is byte for byte a file that was on the disk
+  MB out   how much was written, in all. A person has to look through it.
   damaged  written files that begin like a file of the corpus, or have its path, but have other bytes
   junk     written files that match nothing at all
   s, MB/s  wall time, writing included, with the image in the page cache, and the image's size over it
@@ -86,9 +90,10 @@ def judge(manifest, folder, corpus, ignore=()):
 
     found = collections.defaultdict(list)
     count = collections.Counter()
-    wrong_bytes = 0
+    wrong_bytes = all_bytes = 0
     for path, size, sha, head in written(folder, ignore):
         count["written"] += 1
+        all_bytes += size
         # A tool puts its output in folders of its own, so a path is right if it ends in the right one.
         is_path = any(path[i:] in paths for i in [0] + [n + 1 for n, c in enumerate(path) if c == "/"])
         if sha in gone:
@@ -123,6 +128,9 @@ def judge(manifest, folder, corpus, ignore=()):
         "path": sum(1 for f, where in hits if any(ends(w, f["path"]) for w in where)) if named else None,
         "bytes": [sum(f["size"] for f in intact if f["sha256"] in found), sum(f["size"] for f in intact)],
         "written": count["written"],
+        "written_bytes": all_bytes,
+        # Live files, other files that were there and whole embedded pictures are real files too.
+        "precision": round(1 - (count["damaged"] + count["junk"]) / count["written"], 4) if count["written"] else None,
         "copies": sum(len(w) - 1 for w in found.values()),
         "live": count["live"],
         "other": count["other"],
@@ -175,7 +183,7 @@ def timed(command, cwd=None, limit=1800, stdin=subprocess.DEVNULL):
     return code, seconds, round(peak, 1), text
 
 
-HEADER = f"{'image':<24} {'tool':<16} {'intact':>13} {'gone':>9} {'name':>5} {'path':>5} {'damaged':>8} {'junk':>6} {'s':>7} {'MB/s':>7}"
+HEADER = f"{'image':<24} {'tool':<16} {'intact':>13} {'gone':>9} {'name':>5} {'path':>5} {'prec':>5} {'MB out':>7} {'damaged':>8} {'junk':>6} {'s':>7} {'MB/s':>7}"
 
 
 def row(r):
@@ -186,7 +194,7 @@ def row(r):
     dash = lambda v: "-" if v is None else v
     note = "" if r["code"] == 0 else f"  exit {r['code']}"
     return (f"{r['image']:<24} {r['tool']:<16} {share(r['intact']):>8} {part:>3.0f}% {share(r['gone']):>9} {dash(r['name']):>5} "
-            f"{dash(r['path']):>5} {r['damaged']:>8} {r['junk']:>6} {r['seconds']:>7.2f} {r['speed']:>7.0f}{note}")
+            f"{dash(r['path']):>5} {'-' if r['precision'] is None else format(r['precision'], '.0%'):>5} {r['written_bytes'] / 1e6:>7.0f} {r['damaged']:>8} {r['junk']:>6} {r['seconds']:>7.2f} {r['speed']:>7.0f}{note}")
 
 
 def images(work, patterns):
@@ -204,7 +212,9 @@ def totals(rows):
     for tool in dict.fromkeys(r["tool"] for r in rows):
         mine = [r for r in rows if r["tool"] == tool]
         got, there = (sum(r["intact"][i] for r in mine) for i in (0, 1))
+        wrote, wrong = sum(r["written"] for r in mine), sum(r["damaged"] + r["junk"] for r in mine)
         print(f"{tool:<16} {len(mine):>3} images: {got} of {there} intact files ({got * 100 / max(there, 1):.1f}%), "
+              f"precision {100 - wrong * 100 / max(wrote, 1):.1f}% of {wrote} files, {sum(r['written_bytes'] for r in mine) / 1e9:.1f} GB written, "
               f"{sum(r['path'] or 0 for r in mine)} with their path, {sum(r['damaged'] for r in mine)} damaged, "
               f"{sum(r['junk'] for r in mine)} junk, {sum(r['seconds'] for r in mine):.1f} s")
 
