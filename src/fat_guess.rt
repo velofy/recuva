@@ -21,13 +21,15 @@ const TRIES: u32 = 256;
 const NEXT_TO: u32 = 64;
 const ALL_TRIES: u32 = 20_000;
 
-/// A deleted file that waits for its clusters.
+/// A deleted file that waits for its clusters, or one that was live before a format.
 pub struct Lost {
     /// The file, without its runs.
     pub file: Found,
     pub start: u32,
     /// Whether `start` is sure.
     pub sure: bool,
+    /// Whether it was live. The clusters of two such files are never the same.
+    pub firm: bool,
     /// How many of its bytes were written. The rest reads as zeros.
     pub stored: u64,
     /// Its clusters, if the volume still says which they were.
@@ -51,11 +53,11 @@ pub fn tick(sink: &mut dyn Sink, done: usize, total: usize) {
 pub fn settle(src: &dyn Source, grid: Grid, used: &Bits, live: Vec<Claim>, lost: Vec<Lost>, sink: &mut dyn Sink) {
     let mut old: Vec<Claim> = Vec::with_capacity(lost.len());
     for x in lost.iter().filter(|x| grid.has(x.start)) {
-        old.push(Claim { start: x.start, len: grid.clusters(x.stored), born: x.born });
+        old.push(Claim { start: x.start, len: grid.clusters(x.stored), born: x.born, firm: x.firm });
     }
     let guess = Guess { src, grid, used, live: Claims::build(live), old: Claims::build(old), tries: Cell::new(ALL_TRIES) };
     let mut order: Vec<usize> = (0..lost.len()).collect();
-    order.sort_by(|a, b| lost[*b].written.cmp(&lost[*a].written));
+    order.sort_by_key(|i| (!lost[*i].firm, std::cmp::Reverse(lost[*i].written)));
     // The clusters of the files that were looked at, and those that are only guessed.
     let mut budget = (grid.count as u64).saturating_mul(64).saturating_add(1 << 20);
     let mut taken = Bits::new(grid.count);
@@ -266,7 +268,7 @@ impl<'a> Guess<'a> {
     /// The clusters of a file that goes around some of the older ones.
     fn through(&self, x: &Lost, want: u32, around: &[(u32, u64)]) -> Pieces {
         let mut there = |from: u32, to: u32| {
-            self.old.starts(from, to).iter().find(|c| around.iter().any(|a| a.0 == c.start)).copied()
+            self.old.starts(from, to).iter().find(|c| must(x, c) || around.iter().any(|a| a.0 == c.start)).copied()
         };
         infer(x.start, want, x.written, self.used, &self.live, &mut there).pieces
     }
@@ -304,14 +306,14 @@ impl<'a> Guess<'a> {
                 if looks > 256 {
                     return None;
                 }
-                if c.born < x.born && self.begins(c.start) {
+                if must(x, c) || (c.born < x.born && self.begins(c.start)) {
                     return Some(*c);
                 }
             }
             None
         };
         let first = infer(x.start, want, x.written, self.used, &self.live, &mut whole);
-        let mut any = |from: u32, to: u32| self.old.starts(from, to).iter().find(|c| c.born < x.born).copied();
+        let mut any = |from: u32, to: u32| self.old.starts(from, to).iter().find(|c| must(x, c) || c.born < x.born).copied();
         let none = Claims::default();
         let more = [
             infer(x.start, want, x.written, self.used, &none, &mut |_, _| None),
@@ -332,6 +334,11 @@ impl<'a> Guess<'a> {
         let head = read_vec(self.src, self.grid.offset(cluster), 4096);
         carve::detect(&head).is_some()
     }
+}
+
+/// Whether a file has to go around another one, because that one kept its clusters.
+fn must(x: &Lost, other: &Claim) -> bool {
+    other.firm && (x.firm || other.born < x.born)
 }
 
 /// A file as if it were a disk of its own.

@@ -147,6 +147,11 @@ fn table_starts(src: &dyn Source, g: &Geometry) -> bool {
     false
 }
 
+/// Whether a sector could be a boot sector of a FAT volume.
+pub fn looks_like(b: &[u8]) -> bool {
+    u8_at(b, 510) == 0x55 && u8_at(b, 511) == 0xAA && b.len() >= 512 && parse(b, 0, u64::MAX).is_some()
+}
+
 /// Whether the sector at `at` can be the boot sector of the volume at `base`.
 fn read(src: &dyn Source, at: u64, base: u64, len: u64) -> Option<Geometry> {
     let b = read_vec(src, at, 512);

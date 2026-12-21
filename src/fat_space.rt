@@ -133,6 +133,8 @@ pub struct Claim {
     pub len: u32,
     /// Hundredths of a second since 1970.
     pub born: i64,
+    /// Whether the file was never deleted, so that nothing took its clusters.
+    pub firm: bool,
 }
 
 /// Claims in the order of their first clusters.
@@ -324,10 +326,10 @@ mod tests {
         used.set_all(10, 5);
         used.set_all(20, 2);
         let live = Claims::build(vec![
-            Claim { start: 20, len: 2, born: 100 },
-            Claim { start: 10, len: 5, born: 300 },
+            Claim { start: 20, len: 2, born: 100, firm: false },
+            Claim { start: 10, len: 5, born: 300, firm: false },
         ]);
-        assert_eq!(live.at(14), Some(Claim { start: 10, len: 5, born: 300 }));
+        assert_eq!(live.at(14), Some(Claim { start: 10, len: 5, born: 300, firm: false }));
         assert!(live.at(9).is_none() && live.at(15).is_none() && live.at(22).is_none());
         // The first owner is younger than the file, and the second older.
         let found = infer(8, 16, 200, &used, &live, &mut |_, _| None);
@@ -340,9 +342,9 @@ mod tests {
         let mut used = Bits::new(100);
         used.set_all(24, 3);
         let old = Claims::build(vec![
-            Claim { start: 8, len: 90, born: 0 },
-            Claim { start: 12, len: 4, born: 0 },
-            Claim { start: 20, len: 6, born: 0 },
+            Claim { start: 8, len: 90, born: 0, firm: false },
+            Claim { start: 12, len: 4, born: 0, firm: false },
+            Claim { start: 20, len: 6, born: 0, firm: false },
         ]);
         assert_eq!(old.starts(12, 20).len(), 1);
         assert_eq!(old.starts(13, 20).len(), 0);

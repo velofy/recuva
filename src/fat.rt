@@ -2,13 +2,14 @@
 //!
 //! - `fat_boot` reads the boot sector, `fat_table` the allocation table and `fat_dir`
 //!   directory entries.
-//! - `fat_tree` walks the folders.
-//! - `fat_space` keeps the clusters in use, and works out the ones that a deleted file
-//!   had. exFAT uses it too.
+//! - `fat_tree` walks the folders, and `fat_lost` finds those that nothing lists.
+//! - `fat_space` keeps the clusters in use, and `fat_guess` works out the ones that a
+//!   deleted file had. exFAT uses them too.
 
 use crate::disk::Source;
 use crate::fat_boot::{self, Geometry};
 use crate::fat_dir;
+use crate::fat_lost;
 use crate::fat_table::Table;
 use crate::fat_tree::Tree;
 use crate::kernel::fit;
@@ -51,12 +52,18 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
-pub fn sniff(_sector: &[u8]) -> Option<Hint> {
-    None
+pub fn sniff(sector: &[u8]) -> Option<Hint> {
+    match sector.first() {
+        Some(b'.') if fat_dir::folder_start(sector, true).is_some() => Some(Hint::FatDir),
+        Some(0xEB | 0xE9) if fat_boot::looks_like(sector) => Some(Hint::Boot),
+        _ => None,
+    }
 }
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
-pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    fat_lost::harvest(src, hints, vols, sink);
+}
 
 #[cfg(test)]
 pub mod tests {
