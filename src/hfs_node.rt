@@ -2,6 +2,7 @@
 //! B-tree nodes, and the records of the catalog, extents and attributes trees.
 //! Everything on the disk is big-endian.
 
+use crate::compose::compose;
 use crate::kernel::{be16, be32, be64, u8_at};
 use crate::model::{push_run, Run};
 use crate::text;
@@ -240,7 +241,7 @@ pub enum Record {
 /// Decodes a name. The disk keeps `/`, which macOS shows as `:` outside the Finder.
 fn name(b: &[u8], len: usize) -> Option<String> {
     let out = text::utf16be(b.get(..len.checked_mul(2)?)?);
-    Some(out.replace('/', ":").replace('\0', ""))
+    Some(compose(&out.replace('/', ":").replace('\0', "")))
 }
 
 /// Reads the catalog record that starts `b`, and returns its length too.
@@ -387,7 +388,7 @@ mod tests {
         let records = vec![
             forge::folder(1, "Disk", 2),
             forge::thread(2, 1, "Disk"),
-            forge::file(2, "24/12 é.jpg", 20, &data, &forge::fork(0, &[])),
+            forge::file(2, "24/12 e\u{301}.jpg", 20, &data, &forge::fork(0, &[])),
         ];
         let b = forge::node(4096, LEAF, 7, &records);
         assert_eq!(leaf_size(&b), Some(4096));

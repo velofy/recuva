@@ -38,6 +38,8 @@ mod carve_media;
 mod claims;
 #[path = "../src/cli.rt"]
 mod cli;
+#[path = "../src/compose.rt"]
+mod compose;
 #[path = "../src/content.rt"]
 mod content;
 #[path = "../src/crc32.rt"]
