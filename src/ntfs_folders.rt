@@ -1,0 +1,130 @@
+//! Names for directories whose own records are gone.
+//!
+//! A format writes over the first records of the old file table, and those are often the
+//! folders at the top. Their names are still in the index blocks of the directories that
+//! listed them.
+
+use crate::disk::{read_vec, Source};
+use crate::ntfs_mft::{place_runs, Boot, Map, Mft};
+use crate::ntfs_names::{self as names, Listed};
+use crate::ntfs_record::{self as record, number_of, Name, Record, INDEX, INDEX_ROOT};
+use crate::ntfs_tree::known_as;
+use std::collections::HashMap;
+
+/// The most index blocks that are read for names.
+const MAX_BLOCKS: usize = 100_000;
+
+/// What index blocks say of directories, by reference.
+#[derive(Default)]
+pub struct Library {
+    names: HashMap<u64, Vec<Name>>,
+}
+
+impl Library {
+    /// Reads the index blocks at these places, with several threads.
+    pub fn read(&mut self, src: &dyn Source, blocks: &[u64]) {
+        let blocks = &blocks[..blocks.len().min(MAX_BLOCKS)];
+        if blocks.is_empty() {
+            return;
+        }
+        let part = blocks.len().div_ceil(8);
+        let found: Vec<Vec<Listed>> = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for some in blocks.chunks(part) {
+                jobs.push(scope.spawn(move || {
+                    let mut out: Vec<Listed> = Vec::new();
+                    for at in some.iter() {
+                        if let Some(block) = names::block(&mut read_vec(src, *at, 4096)) {
+                            out.extend(block.names.into_iter().filter(|n| n.dir));
+                        }
+                    }
+                    out
+                }));
+            }
+            jobs.into_iter().map(|job| job.join().unwrap_or_default()).collect()
+        });
+        for one in found.into_iter().flatten() {
+            self.add(one);
+        }
+    }
+
+    /// Reads the indexes of the directories among a volume's records.
+    pub fn read_dirs(&mut self, src: &dyn Source, boot: &Boot, records: &[Record]) {
+        let mut blocks: Vec<u64> = Vec::new();
+        for r in records.iter().filter(|r| r.dir && r.live) {
+            let mut b = read_vec(src, r.at, r.size);
+            if record::parse(&mut b, r.at).is_some() {
+                for attr in record::attributes(&b).iter().filter(|a| a.kind == INDEX_ROOT) {
+                    for one in names::root(record::value(&b, attr)) {
+                        if one.dir && one.name.parent == known_as(r) {
+                            self.add(one);
+                        }
+                    }
+                }
+            }
+            for s in r.streams.iter().filter(|s| s.kind == INDEX) {
+                let map = Map::new(place_runs(boot, &s.runs).0);
+                for i in 0..(map.len() / 4096).min(MAX_BLOCKS as u64) {
+                    blocks.extend(map.place(i * 4096));
+                }
+            }
+            if blocks.len() >= MAX_BLOCKS {
+                break;
+            }
+        }
+        self.read(src, &blocks);
+    }
+
+    fn add(&mut self, one: Listed) {
+        let all = self.names.entry(one.reference).or_default();
+        if one.name.space != 2 && all.len() < 8 && !all.iter().any(|n| n.text == one.name.text) {
+            all.push(one.name);
+        }
+    }
+
+    /// The name of a directory that isn't the one that a table in use has under the same
+    /// reference: that one was made after the format.
+    pub fn find(&self, src: &dyn Source, tables: &[Mft], reference: u64) -> Option<Name> {
+        let all = self.names.get(&reference)?;
+        let newer: Vec<Record> = tables
+            .iter()
+            .filter(|t| !t.old)
+            .filter_map(|t| t.record(src, number_of(reference)))
+            .filter(|r| known_as(r) == reference)
+            .collect();
+        all.iter().find(|n| !newer.iter().any(|r| r.names.iter().any(|m| m.text == n.text))).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_make::{self as make, Disk};
+    use crate::ntfs_record::{reference, DATA, ROOT};
+
+    #[test]
+    fn a_format_took_the_top_folders() {
+        for deep in [false, true] {
+            let mut v = Disk::small();
+            v.system("Old");
+            let root = reference(ROOT, 5);
+            // The root's index lists folder 40, whose index lists folder 41, and so on to a file.
+            v.put(900, &make::index_block(root, 0, &[(reference(40, 1), "Family", true)], &[]));
+            let items = [(reference(70, 1), "Trips", true)];
+            v.file(66, 1, 3, reference(41, 1), "2019", &[make::resident(INDEX_ROOT, "$I30", &make::index_root(reference(66, 1), &items))]);
+            v.put(901, &make::index_block(reference(40, 1), 0, &[(reference(41, 1), "Holidays", true)], &[]));
+            v.file(67, 1, 1, reference(70, 1), "a.txt", &[make::resident(DATA, "", b"sea")]);
+            v.system("New");
+            // The new volume has a folder under the same number.
+            v.file(40, 1, 3, root, "New folder", &[]);
+            v.put(1200, &make::index_block(root, 0, &[(reference(40, 1), "New folder", true)], &[]));
+            if deep {
+                let bag = v.sweep();
+                assert_eq!(bag.paths(), ["Family/Holidays/2019/Trips/a.txt"]);
+            } else {
+                // Without a sweep, only what the old records lead to is known.
+                assert_eq!(v.scan().paths(), ["Lost folder 41/2019/Trips/a.txt"]);
+            }
+        }
+    }
+}

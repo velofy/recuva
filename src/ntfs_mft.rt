@@ -205,6 +205,8 @@ pub struct Mft {
     pub count: u64,
     /// When the volume was formatted, in Unix seconds, or 0.
     pub made: i64,
+    /// Whether the volume isn't in use any more.
+    pub old: bool,
 }
 
 impl Mft {
@@ -231,7 +233,7 @@ impl Mft {
         }
         let (runs, _) = place_runs(boot, &own.runs);
         let map = Map::new(runs);
-        let mut out = Mft { boot: *boot, map, count: 0, made: r.created };
+        let mut out = Mft { boot: *boot, map, count: 0, made: r.created, old: false };
         out.resize(own.size);
         Some(out)
     }

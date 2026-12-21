@@ -96,6 +96,7 @@ pub const LIST: u32 = 0x20;
 pub const NAME: u32 = 0x30;
 pub const VOLUME_NAME: u32 = 0x60;
 pub const DATA: u32 = 0x80;
+pub const INDEX_ROOT: u32 = 0x90;
 pub const INDEX: u32 = 0xA0;
 const END: u32 = 0xFFFF_FFFF;
 

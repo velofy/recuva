@@ -8,6 +8,7 @@ use crate::carve;
 use crate::disk::{read_vec, Source};
 use crate::kernel::{fit, le32};
 use crate::model::{ext_of, Sink};
+use crate::ntfs_folders::Library;
 use crate::ntfs_mft::{main_stream, Boot, Mft};
 use crate::ntfs_names as names;
 use crate::ntfs_record::{self as record, Record, COMPRESSED, ENCRYPTED, INDEX};
@@ -54,8 +55,22 @@ pub fn recover(src: &dyn Source, clues: &Clues, sink: &mut dyn Sink) {
         return;
     }
     let strays = read_records(src, &offs, sink);
+    let mut library = Library::default();
+    let mut read = false;
     for (boot, records) in settle(src, clues, groups(strays), sink) {
-        report(src, &boot, records, &mut Tree::new(), true, sink);
+        let mut tree = Tree::new();
+        for r in records.iter() {
+            tree.add(r);
+        }
+        if tree.mend(&records, &mut |_| None) > 0 {
+            if !read {
+                library.read(src, &clues.indexes);
+                read = true;
+            }
+            library.read_dirs(src, &boot, &records);
+            tree.mend(&records, &mut |reference| library.find(src, clues.tables, reference));
+        }
+        report(src, &boot, records, &mut tree, true, sink);
     }
 }
 
@@ -245,11 +260,17 @@ fn place(src: &dyn Source, base: u64, cluster: u64, size: usize) -> Boot {
 /// than 0 if they do. Stops at `goal`, or when it is clear that they don't.
 fn judge(src: &dyn Source, boot: &Boot, group: &Group, goal: i32, reads: &mut u32) -> i32 {
     let mut score = 0i32;
-    let last = reads.saturating_sub(MAX_CHECKS);
-    for r in group.records.iter().filter(|r| r.live) {
-        score += fits(src, boot, r, reads);
-        if score >= goal || score <= -SURE / 2 || *reads <= last {
-            break;
+    // Directories say more: their index blocks have their number.
+    for dirs in [true, false] {
+        let last = reads.saturating_sub(MAX_CHECKS / 2);
+        for r in group.records.iter().filter(|r| r.live && r.dir == dirs) {
+            score += fits(src, boot, r, reads);
+            if score >= goal || score <= -SURE / 2 {
+                return score;
+            }
+            if *reads <= last {
+                break;
+            }
         }
     }
     score
@@ -291,7 +312,7 @@ fn fits(src: &dyn Source, boot: &Boot, r: &Record, reads: &mut u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Hints, Origin, Run};
+    use crate::model::{Origin, Run};
     use crate::ntfs_make::{self as make, Bag, Disk, MADE};
     use crate::ntfs_record::{reference, DATA, ROOT};
 
@@ -347,20 +368,6 @@ mod tests {
         assert_eq!(v.scan().paths(), ["Photos/b.txt"]);
     }
 
-    /// What a deep scan finds when no volume is left.
-    fn swept(v: &Disk) -> Bag {
-        let src = v.source();
-        let mut hints: Hints = Vec::new();
-        for at in (0..v.data.len() - 4096).step_by(512) {
-            if let Some(hint) = crate::ntfs::sniff(&v.data[at..at + 4096]) {
-                hints.push((hint, at as u64));
-            }
-        }
-        let mut bag = Bag::default();
-        crate::ntfs::harvest(&src, &hints, &[], &mut bag);
-        bag
-    }
-
     /// The same volume in an odd place, with neither of its boot sectors.
     fn homeless(cut: usize) -> (Disk, Vec<u8>) {
         let base = 1_234_432;
@@ -376,7 +383,7 @@ mod tests {
     #[test]
     fn the_table_says_where_it_is() {
         let (v, photo) = homeless(512);
-        let bag = swept(&v);
+        let bag = v.sweep();
         assert_eq!(bag.paths(), ["Photos/a.dat", "Photos/b.txt"]);
         assert!(bag.content(&v.source(), "Photos/a.dat") == photo);
     }
@@ -385,14 +392,14 @@ mod tests {
     fn the_copy_says_where_it_is() {
         // The table's first 32 records are gone too.
         let (v, photo) = homeless(16 * 1024 + 32 * 1024);
-        assert!(swept(&v).content(&v.source(), "Photos/a.dat") == photo);
+        assert!(v.sweep().content(&v.source(), "Photos/a.dat") == photo);
     }
 
     #[test]
     fn an_index_says_where_it_is() {
         let (mut v, photo) = homeless(16 * 1024 + 32 * 1024);
         v.put(2000, &[0u8; 4096]);
-        assert!(swept(&v).content(&v.source(), "Photos/a.dat") == photo);
+        assert!(v.sweep().content(&v.source(), "Photos/a.dat") == photo);
     }
 
     #[test]
