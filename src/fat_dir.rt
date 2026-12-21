@@ -1,0 +1,213 @@
+//! FAT directory entries.
+
+use crate::kernel::{le16, le32, u8_at};
+use crate::text;
+
+pub const ENTRY: usize = 32;
+const DELETED: u8 = 0xE5;
+const LONG: u8 = 0x0F;
+const DIRECTORY: u8 = 0x10;
+const LABEL: u8 = 0x08;
+
+/// A file or a folder that a directory lists, or used to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub deleted: bool,
+    pub dir: bool,
+    /// The first cluster. Windows clears its upper half when it deletes a file on FAT32.
+    pub cluster: u32,
+    pub size: u32,
+    pub created: i64,
+    pub modified: i64,
+}
+
+/// Reads the entries of a directory. `wide` says that cluster numbers have an upper half.
+pub fn parse(raw: &[u8], wide: bool) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut ended = false;
+    for i in 0..raw.len() / ENTRY {
+        let e = &raw[i * ENTRY..(i + 1) * ENTRY];
+        if e[0] == 0 {
+            // The rest was never used, or a system left old entries there.
+            ended = true;
+            continue;
+        }
+        if e[11] & 0x3F == LONG || e[11] & LABEL != 0 || dots(e) || !sane(e) || (ended && !strict(e)) {
+            continue;
+        }
+        let deleted = e[0] == DELETED || ended;
+        out.push(Entry {
+            name: short_name(e),
+            deleted,
+            dir: e[11] & DIRECTORY != 0,
+            cluster: cluster(e, wide),
+            size: le32(e, 28),
+            created: created(e),
+            modified: text::dos_time(le16(e, 24), le16(e, 22)),
+        });
+    }
+    out
+}
+
+/// The volume's label, which is an entry of the root directory.
+pub fn label(raw: &[u8]) -> Option<String> {
+    for e in raw.chunks_exact(ENTRY) {
+        if e[0] == 0 {
+            return None;
+        }
+        if e[0] != DELETED && e[11] & 0x3F != LONG && e[11] & (LABEL | DIRECTORY) == LABEL {
+            let name = crate::fat_boot::clean_label(&e[..11]);
+            return if name.is_empty() { None } else { Some(name) };
+        }
+    }
+    None
+}
+
+pub fn cluster(e: &[u8], wide: bool) -> u32 {
+    let high = if wide { (le16(e, 20) & 0x0FFF) as u32 } else { 0 };
+    high << 16 | le16(e, 26) as u32
+}
+
+fn created(e: &[u8]) -> i64 {
+    let t = text::dos_time(le16(e, 16), le16(e, 14));
+    if t == 0 { 0 } else { t + (u8_at(e, 13) / 100) as i64 }
+}
+
+/// Whether an entry is `.` or `..`.
+fn dots(e: &[u8]) -> bool {
+    e[0] == b'.' && (e[1] == b'.' || e[1] == b' ') && e[2..11].iter().all(|x| *x == b' ')
+}
+
+/// Whether a byte can be in a short name. Some devices write lower-case letters.
+fn fits(x: u8) -> bool {
+    x >= 0x20 && x != 0x7F && !matches!(x, b'"' | b'*' | b'+' | b',' | b'.' | b'/' | b':' | b';' | b'<' | b'=' | b'>' | b'?' | b'[' | b'\\' | b']' | b'|')
+}
+
+/// Whether the name and the attributes can be a file's or a folder's.
+fn sane(e: &[u8]) -> bool {
+    let first = e[0] == DELETED || e[0] == 0x05 || (e[0] != b' ' && fits(e[0]));
+    first && e[11] & 0xC0 == 0 && e[1..11].iter().all(|x| fits(*x))
+}
+
+/// Whether every field makes sense. This is for entries that nothing else vouches for.
+pub fn strict(e: &[u8]) -> bool {
+    let dir = e[11] & DIRECTORY != 0;
+    sane(e)
+        && e[13] < 200
+        && day(le16(e, 16))
+        && day(le16(e, 24))
+        && hour(le16(e, 14))
+        && hour(le16(e, 22))
+        && (!dir || le32(e, 28) == 0)
+        && e[12] & !0x18 == 0
+}
+
+fn day(d: u16) -> bool {
+    d == 0 || ((1..=12).contains(&(d >> 5 & 15)) && d & 31 != 0)
+}
+
+fn hour(t: u16) -> bool {
+    t >> 11 < 24 && t >> 5 & 63 < 60 && t & 31 < 30
+}
+
+/// The 8.3 name. The case of its two parts is in the bits that Windows NT added.
+fn short_name(e: &[u8]) -> String {
+    let mut b = [0u8; 11];
+    b.copy_from_slice(&e[..11]);
+    if b[0] == DELETED {
+        b[0] = b'_';
+    } else if b[0] == 0x05 {
+        // A name that starts with 0xE5 would look deleted.
+        b[0] = DELETED;
+    }
+    let mut stem = text::cp437(trim(&b[..8]));
+    let mut ext = text::cp437(trim(&b[8..]));
+    if e[12] & 0x08 != 0 {
+        stem = stem.to_lowercase();
+    }
+    if e[12] & 0x10 != 0 {
+        ext = ext.to_lowercase();
+    }
+    if ext.is_empty() { stem } else { format!("{}.{}", stem, ext) }
+}
+
+fn trim(b: &[u8]) -> &[u8] {
+    let mut n = b.len();
+    while n > 0 && b[n - 1] == b' ' {
+        n -= 1;
+    }
+    &b[..n]
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::fat_boot::tests::{put16, put32};
+
+    /// 2026-12-21 15:04:06.
+    pub const DAY: u16 = (46 << 9) | (12 << 5) | 21;
+    pub const HOUR: u16 = (15 << 11) | (4 << 5) | 3;
+
+    /// An entry with a short name, such as `b"PHOTO   JPG"`.
+    pub fn short(name: &[u8], attr: u8, cluster: u32, size: u32) -> Vec<u8> {
+        let mut e = vec![0u8; 32];
+        e[..11].copy_from_slice(name);
+        e[11] = attr;
+        put16(&mut e, 14, HOUR);
+        put16(&mut e, 16, DAY);
+        put16(&mut e, 20, (cluster >> 16) as u16);
+        put16(&mut e, 22, HOUR);
+        put16(&mut e, 24, DAY);
+        put16(&mut e, 26, cluster as u16);
+        put32(&mut e, 28, size);
+        e
+    }
+
+    #[test]
+    fn short_names() {
+        let mut raw = short(b"PHOTO   JPG", 0x20, 0x12345, 77);
+        raw.extend(short(b"NOTES      ", 0x20, 5, 1));
+        raw.extend(short(b"DCIM       ", 0x10, 6, 0));
+        raw.extend(short(b"MIXED   TXT", 0x20, 7, 1));
+        raw[3 * 32 + 12] = 0x18;
+        raw.extend(short(b"HALF    TXT", 0x20, 7, 1));
+        raw[4 * 32 + 12] = 0x10;
+        raw.extend(short(b"\x05\x81\x82     TXT", 0x20, 8, 1));
+        raw.extend(short(b"\xE5MG_0001JPG", 0x20, 9, 1));
+        let all = parse(&raw, true);
+        let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["PHOTO.JPG", "NOTES", "DCIM", "mixed.txt", "HALF.txt", "σüé.TXT", "_MG_0001.JPG"]
+        );
+        assert_eq!((all[0].cluster, all[0].size), (0x12345, 77));
+        assert_eq!(text::show_time(all[0].modified), "2026-12-21 15:04:06");
+        assert!(all[2].dir && !all[2].deleted && all[6].deleted);
+        assert_eq!(parse(&raw, false)[0].cluster, 0x2345);
+    }
+
+    #[test]
+    fn skips_what_is_not_a_file() {
+        let mut raw = short(b"MY CARD    ", 0x08, 0, 0);
+        raw.extend(short(b".          ", 0x10, 5, 0));
+        raw.extend(short(b"..         ", 0x10, 0, 0));
+        raw.extend(short(b"BAD\x01    JPG", 0x20, 5, 0));
+        raw.extend(short(b"BADATTR JPG", 0xE0, 5, 0));
+        assert_eq!(parse(&raw, true), Vec::new());
+        assert_eq!(label(&raw).unwrap(), "MY CARD");
+        assert_eq!(label(&raw[32..]), None);
+    }
+
+    #[test]
+    fn old_entries_after_the_end_are_deleted_ones() {
+        let mut raw = short(b"NEW     JPG", 0x20, 5, 9);
+        raw.extend(vec![0u8; 32]);
+        raw.extend(short(b"OLD     JPG", 0x20, 6, 9));
+        raw.extend(short(b"NOISE   JPG", 0x20, 6, 9));
+        put16(&mut raw, 3 * 32 + 24, 0x01FF);
+        let all = parse(&raw, true);
+        assert_eq!(all.len(), 2);
+        assert!(!all[0].deleted && all[1].deleted && all[1].name == "OLD.JPG");
+    }
+}
