@@ -70,6 +70,12 @@ impl Claims {
                 }
             }
         }
+        // Bitmaps have no checksum to know them by, but their place is known.
+        for (first, count) in c.reserved.iter() {
+            let from = c.place.base.saturating_add(first.saturating_mul(c.place.block));
+            let owner = Owner { volume: usize::MAX, stream: 0, cloned: false };
+            out.claim(from, count.saturating_mul(c.place.block), 0, owner);
+        }
         for (volume, k) in known.iter().enumerate() {
             let mut cloned: HashSet<u64> = HashSet::new();
             for i in k.live.inodes.iter() {

@@ -24,6 +24,8 @@ pub struct Super {
     pub volumes: Vec<u64>,
     ring: u64,
     ring_blocks: u32,
+    /// Where the checkpoints keep what else they need, as a first block and a count.
+    memory: (u64, u64),
     ring_at: u32,
     ring_len: u32,
 }
@@ -58,6 +60,7 @@ impl Super {
             volumes,
             ring: le64(b, 112),
             ring_blocks: le32(b, 104),
+            memory: (le64(b, 120), le32(b, 108) as u64),
             ring_at: le32(b, 136),
             ring_len: le32(b, 140),
         })
@@ -83,6 +86,9 @@ pub struct Container {
     pub checkpoints: Vec<Super>,
     /// Superblocks of a container that was here before this one.
     pub foreign: Vec<Super>,
+    /// Block ranges that the container has kept for itself since it was formatted, as a
+    /// first block and a count.
+    pub reserved: Vec<(u64, u64)>,
 }
 
 impl Container {
@@ -127,9 +133,35 @@ impl Container {
         }
         mine.sort_by(|a, b| b.xid.cmp(&a.xid));
         foreign.sort_by(|a, b| b.xid.cmp(&a.xid));
-        let blocks = mine[0].blocks;
-        Some(Container { place: Place { blocks, ..place }, uuid: first.uuid, checkpoints: mine, foreign })
+        let place = Place { blocks: mine[0].blocks, ..place };
+        let reserved = reserved(src, &place, &mine[0]);
+        Some(Container { place, uuid: first.uuid, checkpoints: mine, foreign, reserved })
     }
+}
+
+/// The ranges that no file can be in: the checkpoints, and the space manager's own blocks.
+fn reserved(src: &dyn Source, place: &Place, at: &Super) -> Vec<(u64, u64)> {
+    let mut out = vec![(0, 1), (at.ring, at.ring_blocks as u64), at.memory];
+    let last = at.ring_at as u64 + at.ring_len as u64;
+    // The checkpoint's other blocks map the objects that are only in memory while mounted.
+    for i in at.ring_at as u64..last.saturating_sub(1) {
+        let map = match place.object(src, at.ring.saturating_add(i % at.ring_blocks as u64)) {
+            Some(b) if header(&b).kind == node::CHECKPOINT_MAP => b,
+            _ => continue,
+        };
+        for n in 0..(le32(&map, 36) as usize).min(map.len() / 40) {
+            let entry = 40 + n * 40;
+            if le32(&map, entry) & 0xFFFF != node::SPACEMAN {
+                continue;
+            }
+            if let Some(b) = place.object(src, le64(&map, entry + 32)) {
+                out.push((le64(&b, 168), le32(&b, 164) as u64));
+                out.push((le64(&b, 176), le64(&b, 152)));
+            }
+        }
+    }
+    out.retain(|r| r.0 < place.blocks && r.1 <= place.blocks - r.0);
+    out
 }
 
 /// Where a version of an object is.
