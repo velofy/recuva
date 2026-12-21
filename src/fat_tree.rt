@@ -1,0 +1,126 @@
+//! The folders of a FAT volume, and the files in them.
+
+use crate::disk::{read_vec, Source};
+use crate::fat_boot::Geometry;
+use crate::fat_dir::{self, Entry};
+use crate::fat_space::Bits;
+use crate::fat_table::{Pieces, Table};
+use crate::kernel::fit;
+use crate::model::{push_run, Found, Origin, Run, Sink};
+use std::collections::HashSet;
+
+/// The most that a folder can take: 65536 entries.
+const FOLDER: u64 = 2 * 1024 * 1024;
+/// Folders deeper than this are a circle that the check for circles missed.
+const DEEP: usize = 1024;
+
+/// A folder to read.
+struct Folder {
+    cluster: u32,
+    path: String,
+}
+
+pub struct Tree<'a> {
+    src: &'a dyn Source,
+    g: Geometry,
+    table: Table<'a>,
+    used: Bits,
+    /// The first clusters of the folders that were read, so that none is read twice.
+    seen: HashSet<u32>,
+}
+
+/// Puts a name behind a path.
+pub fn join(path: &str, name: &str) -> String {
+    if path.is_empty() { name.to_string() } else { format!("{}/{}", path, name) }
+}
+
+/// Says how far a loop is, but not at every step.
+pub fn tick(sink: &mut dyn Sink, done: usize, total: usize) {
+    if done % 1024 == 0 || (done < 1024 && done.is_power_of_two()) {
+        sink.progress(done as u64, total as u64);
+    }
+}
+
+impl<'a> Tree<'a> {
+    pub fn new(src: &'a dyn Source, g: &Geometry, sink: &mut dyn Sink) -> Tree<'a> {
+        let mut table = Table::new(src, g);
+        let used = table.used(sink);
+        Tree { src, g: g.clone(), table, used, seen: HashSet::new() }
+    }
+
+    /// The runs of a file's clusters. `most` cuts them at the end of the file.
+    fn runs(&self, pieces: &Pieces, most: u64) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        let mut left = most;
+        for (start, len) in pieces.iter() {
+            let bytes = (*len as u64).saturating_mul(self.g.cluster).min(left);
+            push_run(&mut runs, Run::new(self.g.offset(*start), bytes));
+            left -= bytes;
+        }
+        runs
+    }
+
+    /// Reads up to `FOLDER` bytes of a folder.
+    fn bytes(&self, pieces: &Pieces) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for run in self.runs(pieces, FOLDER) {
+            out.extend(read_vec(self.src, run.off, run.len as usize));
+        }
+        out
+    }
+
+    /// Reads a folder through its chain. Cluster 0 is the root.
+    fn folder(&mut self, cluster: u32) -> Vec<u8> {
+        if cluster == 0 && !self.g.wide() {
+            let len = fit(self.g.root, self.g.root_len, self.src.size());
+            return read_vec(self.src, self.g.root, len as usize);
+        }
+        let start = if cluster == 0 { self.g.root_cluster } else { cluster };
+        let (pieces, _) = self.table.chain(start, self.g.clusters(FOLDER));
+        self.bytes(&pieces)
+    }
+
+    /// The label in the root directory.
+    pub fn label(&mut self) -> Option<String> {
+        let raw = self.folder(0);
+        fat_dir::label(&raw)
+    }
+
+    /// Reports the files that the folders list.
+    pub fn live(&mut self, sink: &mut dyn Sink) {
+        let mut todo: Vec<Folder> = vec![Folder { cluster: 0, path: String::new() }];
+        self.seen.insert(self.g.root_cluster);
+        let mut done = 0usize;
+        while let Some(folder) = todo.pop() {
+            if sink.stopped() {
+                return;
+            }
+            tick(sink, done, done + todo.len());
+            done += 1;
+            let raw = self.folder(folder.cluster);
+            for e in fat_dir::parse(&raw, self.g.wide()) {
+                if e.deleted {
+                    continue;
+                }
+                if e.dir {
+                    if self.g.has(e.cluster) && folder.path.len() < DEEP * 4 && self.seen.insert(e.cluster) {
+                        todo.push(Folder { cluster: e.cluster, path: join(&folder.path, &e.name) });
+                    }
+                    continue;
+                }
+                let file = self.live_file(e, &folder.path);
+                sink.emit(file);
+            }
+        }
+    }
+
+    fn live_file(&mut self, e: Entry, path: &str) -> Found {
+        let mut file = Found::new(e.name, path.to_string(), e.size as u64, self.g.kind, Origin::Live);
+        file.created = e.created;
+        file.modified = e.modified;
+        let (pieces, _) = self.table.chain(e.cluster, self.g.clusters(file.size));
+        // All of the last cluster is in use, not just the file's part of it.
+        file.runs = self.runs(&pieces, u64::MAX);
+        file
+    }
+}
