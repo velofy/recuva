@@ -36,6 +36,8 @@ struct Gone {
     path: String,
     /// Whether it was live before a format.
     firm: bool,
+    /// Whether only a later part of it is left, if it is a folder.
+    headless: bool,
 }
 
 pub struct Tree<'a> {
@@ -49,6 +51,8 @@ pub struct Tree<'a> {
     seen: HashSet<u32>,
     /// The deleted entries, which have to wait until all live files are known.
     gone: Vec<Gone>,
+    /// Clusters in which the sweep saw a folder go on, in order.
+    more: Vec<u32>,
     /// The files among them, once the folders were read.
     files: Vec<Gone>,
 }
@@ -62,14 +66,14 @@ impl<'a> Tree<'a> {
     pub fn new(src: &'a dyn Source, g: &Geometry, sink: &mut dyn Sink) -> Tree<'a> {
         let mut table = Table::new(src, g);
         let used = table.used(sink);
-        Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new(), files: Vec::new() }
+        Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new(), more: Vec::new(), files: Vec::new() }
     }
 
     /// The folders of a volume that was formatted. Its tables are gone, and `used` has the
     /// clusters that were written since.
     pub fn old(src: &'a dyn Source, g: &Geometry, used: Bits) -> Tree<'a> {
         let table = Table::new(src, g);
-        Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new(), files: Vec::new() }
+        Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new(), more: Vec::new(), files: Vec::new() }
     }
 
     pub fn used(&self) -> &Bits {
@@ -102,7 +106,7 @@ impl<'a> Tree<'a> {
             None => return,
         };
         let entry = Entry { name, deleted: true, dir: true, cluster, size: 0, created: 0, modified: 0, born, cut: false, sure: true };
-        self.gone.push(Gone { entry, path: String::new(), firm: true });
+        self.gone.push(Gone { entry, path: String::new(), firm: true, headless: false });
     }
     /// Reads up to `FOLDER` bytes of a folder.
     fn bytes(&self, pieces: &Pieces) -> Vec<u8> {
@@ -147,7 +151,7 @@ impl<'a> Tree<'a> {
             self.restore(&mut list, folder.cluster);
             for e in list {
                 if e.deleted {
-                    self.gone.push(Gone { entry: e, path: folder.path.clone(), firm: false });
+                    self.gone.push(Gone { entry: e, path: folder.path.clone(), firm: false, headless: false });
                     continue;
                 }
                 if e.dir {
@@ -270,8 +274,9 @@ impl<'a> Tree<'a> {
                 places.push(e.cluster.saturating_add(self.g.grid.clusters(e.size as u64)));
             }
             let mut found = false;
-            for place in places {
-                let Some(next) = self.used.next_free(place) else { continue };
+            let mut nexts: Vec<u32> = places.into_iter().filter_map(|p| self.used.next_free(p)).collect();
+            nexts.extend(self.alike(last, &recent));
+            for next in nexts {
                 let more = read_vec(self.src, self.g.grid.offset(next), size);
                 if next != last && fat_dir::continues(&more) {
                     raw.extend(more);
@@ -285,6 +290,40 @@ impl<'a> Tree<'a> {
             if !found {
                 return;
             }
+        }
+    }
+
+    /// The next cluster that the sweep saw a folder go on in, if its files have names like
+    /// the last ones of this folder.
+    fn alike(&self, last: u32, recent: &[Entry]) -> Option<u32> {
+        let mine = recent.iter().rev().find_map(|e| fat_dir::pattern(&e.name))?;
+        let from = self.more.partition_point(|c| *c <= last);
+        for c in self.more[from..].iter().take(16) {
+            let raw = read_vec(self.src, self.g.grid.offset(*c), self.g.grid.cluster as usize);
+            let first = fat_dir::parse(&raw, self.g.wide()).iter().find_map(|e| fat_dir::pattern(&e.name));
+            if !self.used.get(*c) && first.as_ref() == Some(&mine) {
+                return Some(*c);
+            }
+        }
+        None
+    }
+
+    /// Says in which clusters the sweep saw a folder go on.
+    pub fn set_more(&mut self, more: Vec<u32>) {
+        self.more = more;
+    }
+
+    /// Adds the parts of folders that nothing led to.
+    pub fn add_rests(&mut self, sink: &mut dyn Sink) {
+        for cluster in self.more.clone() {
+            // A cluster that was read as a part of a folder is in use since.
+            if self.used.get(cluster) || sink.stopped() {
+                continue;
+            }
+            let name = format!("Lost folder {}", cluster);
+            let entry = Entry { name, deleted: true, dir: true, cluster, size: 0, created: 0, modified: 0, born: 0, cut: false, sure: true };
+            self.gone.push(Gone { entry, path: String::new(), firm: true, headless: true });
+            self.collect(sink);
         }
     }
 
@@ -311,8 +350,12 @@ impl<'a> Tree<'a> {
             if !self.g.grid.has(cluster) || self.seen.contains(&cluster) || old.path.len() >= DEEP * 4 {
                 continue;
             }
-            let Some(mut raw) = self.start(cluster) else { continue };
-            if first && fat_dir::born(&raw) != old.entry.born {
+            let mut raw = match self.start(cluster) {
+                Some(raw) => raw,
+                None if old.headless => read_vec(self.src, self.g.grid.offset(cluster), self.g.grid.cluster as usize),
+                None => continue,
+            };
+            if first && !old.headless && fat_dir::born(&raw) != old.entry.born {
                 late.push(old);
                 continue;
             }
@@ -325,7 +368,7 @@ impl<'a> Tree<'a> {
             self.restore(&mut list, cluster);
             for entry in list {
                 let firm = old.firm && !entry.deleted;
-                todo.push_back(Gone { entry, path: path.clone(), firm });
+                todo.push_back(Gone { entry, path: path.clone(), firm, headless: false });
             }
         }
     }
