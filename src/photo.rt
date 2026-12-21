@@ -5,7 +5,7 @@ use crate::disk::Source;
 use crate::jpeg::{Decoder, Stop};
 use crate::join;
 use crate::join_head::mend_head;
-use crate::kernel::be16;
+use crate::kernel::{be16, le32};
 use crate::model::Health;
 use crate::ranges::Ranges;
 use crate::reel::Reel;
@@ -57,11 +57,18 @@ struct Facts {
     taken: Option<Taken>,
     /// The offset and length of the small copy of the picture in the EXIF data.
     thumbnail: Option<(u64, u64)>,
+    /// The offset and length of the other JPEGs behind the picture: larger previews, gain maps
+    /// and depth maps, from the index that the MPF standard has.
+    others: Vec<(u64, u64)>,
+    /// How many bytes phones add behind the picture, from the XMP data: what the container list
+    /// has, and the length of a video.
+    added: u64,
+    video: u64,
 }
 
 /// Reads the segments up to the picture's data.
 fn facts(b: &[u8]) -> Facts {
-    let mut out = Facts { taken: None, thumbnail: None };
+    let mut out = Facts { taken: None, thumbnail: None, others: Vec::new(), added: 0, video: 0 };
     let mut at = 2usize;
     while at + 4 <= b.len() && b[at] == 0xFF && b[at + 1] != 0xDA {
         let end = at + 2 + be16(b, at + 2) as usize;
@@ -73,9 +80,119 @@ fn facts(b: &[u8]) -> Facts {
                 out.thumbnail = small_copy(&t).map(|(from, len)| (from + at as u64 + 4, len));
             }
         }
+        if b[at + 1] == 0xE2 && body.starts_with(b"MPF\0") {
+            let read = |from: u64, buf: &mut [u8]| copy(body, from, buf);
+            if let Some(t) = Tiff::open(&read, 4) {
+                out.others = second_images(&t).iter().map(|(o, n)| (o + at as u64 + 8, *n)).collect();
+            }
+        }
+        if b[at + 1] == 0xE1 && body.starts_with(b"http://ns.adobe.com/xap/1.0/") {
+            out.added = values(body, b"Item:Length=\"") + values(body, b"Item:Padding=\"");
+            out.video = values(body, b"MicroVideoOffset=\"");
+        }
         at = end;
     }
     out
+}
+
+/// The offsets, from the start of the index, and lengths of all images but the first.
+fn second_images(t: &Tiff) -> Vec<(u64, u64)> {
+    let list = match t.directory(t.first) {
+        Some(d) => match d.get(0xB002) {
+            Some(e) if e.len % 16 == 0 && e.len <= 16 * 16 => t.at(e.at).words(e.len as usize / 4),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    list.chunks_exact(4).skip(1).filter(|w| w[1] > 64 && w[2] > 0).map(|w| (w[2], w[1])).collect()
+}
+
+/// The sum of the numbers behind a name in a text.
+fn values(text: &[u8], name: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    for (i, w) in text.windows(name.len()).enumerate() {
+        if w == name {
+            let mut n = 0u64;
+            for x in text[i + name.len()..].iter().take(12) {
+                if !x.is_ascii_digit() {
+                    break;
+                }
+                n = n * 10 + (*x - b'0') as u64;
+            }
+            sum = sum.saturating_add(n);
+        }
+    }
+    sum
+}
+
+/// The most that is read behind a picture.
+const TAIL: usize = 128 * 1024 * 1024;
+
+/// Finds the end of what belongs to a photo behind its picture, which ends at `end`.
+fn tail(reel: &mut Reel, facts: &Facts, end: usize) -> usize {
+    let mut last = end;
+    for (from, len) in facts.others.iter().take(8) {
+        let from = *from as usize;
+        // An editor may have kept the index and dropped the images.
+        if from < end || from > last + TAIL || !reel.reach(from + 4) || !reel.buf[from..].starts_with(&[0xFF, 0xD8, 0xFF]) {
+            continue;
+        }
+        let mut decoder = Decoder::new(from + 2);
+        let stop = match join::resume(reel, &mut decoder) {
+            Stop::Bad(at) if decoder.data_at > 0 => match join::mend(reel, &mut decoder, at) {
+                (true, at) => Stop::End(at),
+                (false, at) => Stop::Bad(at),
+            },
+            other => other,
+        };
+        if let Stop::End(at) = stop {
+            let said = from.saturating_add(*len as usize);
+            last = last.max(at).max(if said < at + 65536 { said } else { at });
+        }
+    }
+    // A short video, as phones make with each photo.
+    if reel.reach(last + 12) && &reel.buf[last + 4..last + 8] == b"ftyp" {
+        let added = (end as u64).saturating_add(facts.added).max((last as u64).saturating_add(facts.video));
+        if added > last as u64 + 1024 && added < (last + TAIL) as u64 {
+            last = added as usize;
+        }
+    }
+    last.max(samsung(reel, last))
+}
+
+/// Samsung's phones add named blocks, and a list of them that ends in `SEFT`.
+fn samsung(reel: &mut Reel, at: usize) -> usize {
+    if !reel.reach(at + 32) {
+        return at;
+    }
+    let head = &reel.buf[at..at + 32];
+    let name = le32(head, 4) as usize;
+    let named = head[0] == 0
+        && head[1] == 0
+        && name >= 4
+        && name <= 40
+        && head[8..8 + name.min(24)].iter().all(|x| x.is_ascii_alphanumeric() || *x == b'_');
+    if !named {
+        return at;
+    }
+    let mut from = at;
+    while from < at + TAIL / 2 {
+        let part = &reel.buf[from..];
+        if let Some(i) = part.windows(4).position(|w| w == b"SEFT") {
+            let end = from + i;
+            let list = le32(&reel.buf, end.saturating_sub(4)) as usize;
+            if end >= at + 4 + list && reel.buf[end - 4 - list..].starts_with(b"SEFH") {
+                return end + 4;
+            }
+            from = end + 4;
+            continue;
+        }
+        from = (from + part.len()).saturating_sub(3).max(from);
+        if !reel.more() {
+            break;
+        }
+    }
+    at
 }
 
 /// Reads from a slice as from a file.
@@ -137,8 +254,11 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
         }
         Stop::More => return None,
     };
-    let taken = facts(&reel.buf).taken;
-    let (name, created) = match taken {
+    let facts = facts(&reel.buf);
+    let size = if health == Health::Good { tail(&mut reel, &facts, size as usize) as u64 } else { size };
+    // The file ends at the end of the disk at the latest.
+    let size = if reel.reach(size as usize) { size } else { reel.buf.len() as u64 };
+    let (name, created) = match facts.taken {
         Some(t) => (t.name, t.time),
         None => (String::new(), 0),
     };
@@ -183,6 +303,32 @@ mod tests {
         let small = hex(SEQUENTIAL);
         let (from, len) = thumbnail(&reader(&photo), photo.len() as u64).unwrap();
         assert_eq!(photo[from as usize..(from + len) as usize], small[..]);
+    }
+
+    #[test]
+    fn keeps_what_follows_the_picture() {
+        let photo = hex(SEQUENTIAL);
+        let gain = hex(PROGRESSIVE);
+        // An index with two images, then the second image, and Samsung's list behind it.
+        let mut entry = vec![0u8; 32];
+        entry[20..24].copy_from_slice(&(gain.len() as u32).to_le_bytes());
+        let index = build(&[vec![(0xB002, 7, 32, entry.clone())]], false).len();
+        let base = 2 + 8;
+        entry[24..28].copy_from_slice(&((2 + 8 + index + photo.len() - 2 - base) as u32).to_le_bytes());
+        let index = build(&[vec![(0xB002, 7, 32, entry)]], false);
+        let mut b = vec![0xFF, 0xD8, 0xFF, 0xE2];
+        b.extend((index.len() as u16 + 6).to_be_bytes());
+        b.extend(b"MPF\0");
+        b.extend(&index);
+        b.extend(&photo[2..]);
+        b.extend(&gain);
+        b.extend(b"\0\0\x01\x0A\x0E\0\0\0Image_UTC_Data1700000000000");
+        b.extend(b"SEFH\x6B\0\0\0\x01\0\0\0\0\0\x01\x0A\x23\0\0\0\x23\0\0\0\x18\0\0\0SEFT");
+        let len = b.len() as u64;
+        b.resize(20_000, 0x33);
+        let src = Memory { data: b };
+        let file = carve(&src, 0, 20_000, &Ranges::new()).unwrap();
+        assert_eq!((file.size, file.health), (len, Health::Good));
     }
 
     #[test]
