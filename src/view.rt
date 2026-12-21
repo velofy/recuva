@@ -6,6 +6,7 @@
 use crate::model::{Found, Group, Health, Origin, Volume};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// How many levels of folders the tree shows. A damaged disk can nest them without end.
 const DEPTH: usize = 64;
@@ -57,7 +58,62 @@ struct Fact {
     picked: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sort {
+    #[default]
+    Name,
+    Size,
+    Changed,
+    Kind,
+    Folder,
+    Health,
+    Origin,
+}
+
+/// Which files to show, and in what order. The default shows them all.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Query {
+    /// Bits for places in `GROUPS`, `ORIGINS` and `HEALTHS`. 0 keeps them all.
+    pub groups: u8,
+    pub origins: u8,
+    pub healths: u8,
+    /// Lower-case extensions, or none for all.
+    pub exts: Vec<String>,
+    /// Words that the path has to have, each of them. In lower case.
+    pub words: Vec<String>,
+    /// A folder, with all below it. 0 is the top.
+    pub folder: u32,
+    pub min: u64,
+    /// 0 has no limit.
+    pub max: u64,
+    /// Seconds since 1970, or 0 for no limit.
+    pub after: i64,
+    pub before: i64,
+    pub sort: Sort,
+    pub down: bool,
+}
+
+/// The files that fit a query, and how many would with one of its filters lifted.
+pub struct View {
+    query: Query,
+    /// How many files the index had when this was made.
+    pub seen: usize,
+    pub ids: Vec<u32>,
+    pub bytes: u64,
+    /// Counts by group, without the filters for groups and extensions.
+    pub groups: [u64; 8],
+    pub origins: [u64; 4],
+    pub healths: [u64; 4],
+    /// Counts by extension, for the places in the index's `exts`.
+    pub exts: Vec<u64>,
+    /// Counts by folder, with all below it.
+    pub folders: Vec<u64>,
+    made: Instant,
+    took: u128,
+}
+
 pub struct Index {
+    views: Vec<Arc<View>>,
     pub files: Vec<Arc<Found>>,
     facts: Vec<Fact>,
     pub folders: Vec<Folder>,
@@ -128,6 +184,7 @@ impl Index {
     pub fn new(source: u64) -> Index {
         let top = Folder { name: String::new(), parent: 0, place: Place::Top, children: Vec::new() };
         Index {
+            views: Vec::new(),
             files: Vec::new(),
             facts: Vec::new(),
             folders: vec![top],
@@ -272,6 +329,196 @@ impl Index {
     }
 }
 
+const GROUP: u32 = 1;
+const ORIGIN: u32 = 2;
+const HEALTH: u32 = 4;
+const EXT: u32 = 8;
+const FOLDER: u32 = 16;
+const REST: u32 = 32;
+
+/// How many filtered lists are kept. Pages, folders and counts ask for the same one.
+const VIEWS: usize = 4;
+
+fn has(name: &str, word: &str) -> bool {
+    if !name.is_ascii() {
+        return name.to_lowercase().contains(word);
+    }
+    let (a, b) = (name.as_bytes(), word.as_bytes());
+    let mut at = 0usize;
+    while at + b.len() <= a.len() {
+        if a[at..at + b.len()].eq_ignore_ascii_case(b) {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+impl Index {
+    /// The view for a query. A new one isn't made for each file that a running scan adds:
+    /// unless `fresh`, an old one is good for ten times as long as it took to make.
+    pub fn view(&mut self, query: &Query, fresh: bool) -> Arc<View> {
+        for i in 0..self.views.len() {
+            let v = self.views[i].clone();
+            if v.query != *query {
+                continue;
+            }
+            let young = !fresh && v.made.elapsed().as_millis() < (v.took * 10).max(700);
+            if v.seen == self.facts.len() || young {
+                return v;
+            }
+            self.views.remove(i);
+            break;
+        }
+        let made = Arc::new(self.look(query));
+        self.views.push(made.clone());
+        if self.views.len() > VIEWS {
+            self.views.remove(0);
+        }
+        made
+    }
+
+    /// Which filters keep a file out, as bits.
+    fn against(&self, f: &Fact, q: &Query, exts: &[bool], inside: &[bool], file: &Found) -> u32 {
+        let mut out = 0u32;
+        if q.groups != 0 && q.groups & (1 << f.group) == 0 {
+            out |= GROUP;
+        }
+        if q.origins != 0 && q.origins & (1 << f.origin) == 0 {
+            out |= ORIGIN;
+        }
+        if q.healths != 0 && q.healths & (1 << f.health) == 0 {
+            out |= HEALTH;
+        }
+        if !q.exts.is_empty() && !exts[f.ext as usize] {
+            out |= EXT;
+        }
+        if q.folder != 0 && !inside[f.folder as usize] {
+            out |= FOLDER;
+        }
+        let small = f.size < q.min || (q.max != 0 && f.size > q.max);
+        let early = (q.after != 0 && f.time < q.after) || (q.before != 0 && (f.time > q.before || f.time == 0));
+        if small || early {
+            return out | REST;
+        }
+        // Text is the slow test. A file that two other filters keep out is in no count.
+        if !q.words.is_empty() && (out.count_ones() < 2 || out == GROUP | EXT) {
+            for w in q.words.iter() {
+                if !has(&file.name, w) && !has(&file.path, w) {
+                    return out | REST;
+                }
+            }
+        }
+        out
+    }
+
+    fn look(&self, q: &Query) -> View {
+        let made = Instant::now();
+        let exts: Vec<bool> = self.exts.iter().map(|e| q.exts.iter().any(|x| x == e)).collect();
+        // A folder comes after its parent, so one pass finds all below `q.folder`.
+        let mut inside = vec![false; self.folders.len()];
+        for i in 0..self.folders.len() {
+            inside[i] = i as u32 == q.folder || (i > 0 && inside[self.folders[i].parent as usize]);
+        }
+        let mut out = View {
+            query: q.clone(),
+            seen: self.facts.len(),
+            ids: Vec::new(),
+            bytes: 0,
+            groups: [0; 8],
+            origins: [0; 4],
+            healths: [0; 4],
+            exts: vec![0u64; self.exts.len()],
+            folders: vec![0u64; self.folders.len()],
+            made,
+            took: 0,
+        };
+        for (i, f) in self.facts.iter().enumerate() {
+            let no = self.against(f, q, &exts, &inside, &self.files[i]);
+            if no == 0 {
+                out.ids.push(i as u32);
+                out.bytes = out.bytes.saturating_add(f.size);
+            }
+            if no & !(GROUP | EXT) == 0 {
+                out.groups[f.group as usize] += 1;
+            }
+            if no & !ORIGIN == 0 {
+                out.origins[f.origin as usize] += 1;
+            }
+            if no & !HEALTH == 0 {
+                out.healths[f.health as usize] += 1;
+            }
+            if no & !EXT == 0 {
+                out.exts[f.ext as usize] += 1;
+            }
+            if no & !FOLDER == 0 {
+                out.folders[f.folder as usize] += 1;
+            }
+        }
+        for i in (1..out.folders.len()).rev() {
+            let n = out.folders[i];
+            out.folders[self.folders[i].parent as usize] += n;
+        }
+        self.order(q, &mut out.ids);
+        out.took = made.elapsed().as_millis();
+        out
+    }
+
+    fn order(&self, q: &Query, ids: &mut Vec<u32>) {
+        let ranks = match q.sort {
+            Sort::Folder => {
+                let paths: Vec<Vec<u8>> =
+                    (0..self.folders.len()).map(|i| natural(&self.path_of(i as u32).join("/"))).collect();
+                ranks(&paths)
+            }
+            Sort::Kind => ranks(&self.exts.iter().map(|e| e.as_bytes().to_vec()).collect::<Vec<Vec<u8>>>()),
+            _ => Vec::new(),
+        };
+        let mut keys: Vec<(u128, u32)> = Vec::with_capacity(ids.len());
+        for id in ids.iter() {
+            let f = &self.facts[*id as usize];
+            let first = match q.sort {
+                Sort::Name => {
+                    keys.push((f.key, *id));
+                    continue;
+                }
+                Sort::Size => f.size,
+                Sort::Changed => (f.time as u64) ^ (1 << 63),
+                Sort::Kind => ranks[f.ext as usize],
+                Sort::Folder => ranks[f.folder as usize],
+                Sort::Health => f.health as u64,
+                Sort::Origin => f.origin as u64,
+            };
+            // Names stay in order among equals, whichever way the sort goes.
+            let first = if q.down { !first } else { first };
+            keys.push((((first as u128) << 64) | (f.key >> 64), *id));
+        }
+        keys.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| {
+                    natural(&self.files[a.1 as usize].name).cmp(&natural(&self.files[b.1 as usize].name))
+                })
+                .then(a.1.cmp(&b.1))
+        });
+        ids.clear();
+        ids.extend(keys.iter().map(|k| k.1));
+        if q.sort == Sort::Name && q.down {
+            ids.reverse();
+        }
+    }
+}
+
+/// The place of each item in the sorted list of them.
+fn ranks(items: &[Vec<u8>]) -> Vec<u64> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|a, b| items[*a].cmp(&items[*b]));
+    let mut out = vec![0u64; items.len()];
+    for (rank, i) in order.iter().enumerate() {
+        out[*i] = rank as u64;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +580,43 @@ mod tests {
         let mut x = Index::new(1);
         x.add(vec![Arc::new(file("a", &"d/".repeat(5000), 1, Origin::Deleted))], &volumes());
         assert_eq!(x.folders.len(), DEPTH + 2);
+    }
+
+    #[test]
+    fn filters_and_counts() {
+        let mut x = sample();
+        let all = x.view(&Query::default(), true);
+        let names: Vec<&str> = all.ids.iter().map(|i| x.files[*i as usize].name.as_str()).collect();
+        assert_eq!(names, ["Caf\u{e9}.pdf", "clip.mp4", "IMG_9.JPG", "IMG_10.jpg", "jpg-000001.jpg", "notes.txt"]);
+        assert_eq!((all.bytes, all.groups[0], all.groups[1], all.origins), (1875, 3, 1, [3, 1, 1, 1]));
+        // The counts say what lifting a filter would give.
+        let q = Query { groups: 1, origins: 0b0111, sort: Sort::Size, down: true, ..Query::default() };
+        let v = x.view(&q, true);
+        assert_eq!(v.ids, [4, 0, 1]);
+        assert_eq!((v.groups[0], v.groups[1], v.groups[3]), (3, 1, 1));
+        assert_eq!((v.origins, v.healths), ([2, 0, 1, 0], [3, 0, 0, 0]));
+        // 1 is the card, 2 is DCIM.
+        assert_eq!((v.folders[0], v.folders[1], v.folders[2]), (3, 2, 2));
+        let q = Query { folder: 2, exts: vec!["jpg".to_string()], ..Query::default() };
+        let v = x.view(&q, true);
+        assert_eq!((v.ids.clone(), v.exts[0]), (vec![1u32, 0], 2));
+        let words = |w: &str| Query { words: w.split(' ').map(|s| s.to_string()).collect(), ..Query::default() };
+        assert_eq!(x.view(&words("dcim 9"), true).ids, [1]);
+        assert_eq!(x.view(&words("caf\u{e9}"), true).ids, [5]);
+        assert_eq!(x.view(&words("nothing"), true).ids.len(), 0);
+        let q = Query { min: 100, max: 300, ..Query::default() };
+        assert_eq!(x.view(&q, true).ids, [1, 0]);
+        let q = Query { sort: Sort::Folder, ..Query::default() };
+        assert_eq!(x.view(&q, true).ids, [2, 1, 0, 5, 3, 4]);
+    }
+
+    #[test]
+    fn a_running_scan() {
+        let mut x = sample();
+        let before = x.view(&Query::default(), true);
+        x.add(vec![Arc::new(file("new.txt", "", 1, Origin::Deleted))], &volumes());
+        // Still good for a moment, unless the caller needs the newest.
+        assert_eq!(x.view(&Query::default(), false).seen, before.seen);
+        assert_eq!(x.view(&Query::default(), true).ids.len(), 7);
     }
 }
