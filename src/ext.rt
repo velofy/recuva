@@ -46,14 +46,17 @@ fn volume(sb: &Super, base: u64) -> Volume {
 
 /// Reports every live and deleted file that the volume's own records describe.
 pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
-    let fs = match Fs::open(src, vol.base, vol.len) {
+    let mut fs = match Fs::open(src, vol.base, vol.len) {
         Some(fs) => fs,
         None => return,
     };
     let mut budget = Budget::new();
+    let mut log = Log::open(&fs, &mut budget, sink);
+    if let Some(log) = log.as_mut() {
+        log.replay(&mut fs);
+    }
     let mut state = State::read(&fs, &mut budget, sink);
     state.report(&fs, &mut budget, sink);
-    let log = Log::open(&fs, &mut budget, sink);
     let mut old = Old::collect(&fs, &mut state, log.as_ref(), &mut budget, sink);
     old.report(&fs, &mut state, log.as_ref(), &mut budget, sink);
 }

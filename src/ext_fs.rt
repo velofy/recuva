@@ -3,8 +3,10 @@
 use crate::disk::{read_vec, Source};
 use crate::ext_crc::{crc16, Crc};
 use crate::ext_inode::Inode;
+use crate::ext_jbd::MAGIC;
 use crate::ext_sb::{self, Super};
 use crate::kernel::{le16, le32};
+use std::collections::HashMap;
 
 /// The group's inode table was never used, and the disk may have anything there.
 pub const INODE_UNINIT: u16 = 1;
@@ -29,6 +31,9 @@ pub struct Fs<'a> {
     pub base: u64,
     pub sb: Super,
     pub groups: Vec<Group>,
+    /// Blocks whose current content is in the journal: the place, and whether the first
+    /// four bytes are the journal's magic number.
+    newer: HashMap<u64, (u64, bool)>,
     pub crc: Crc,
     /// Where the CRC of each metadata checksum starts: the CRC of the volume's UUID.
     pub seed: u32,
@@ -52,7 +57,7 @@ impl<'a> Fs<'a> {
             Some(seed) => seed,
             None => crc.update(!0, &sb.uuid),
         };
-        let mut fs = Fs { src, base, sb, groups: Vec::new(), crc, seed };
+        let mut fs = Fs { src, base, sb, groups: Vec::new(), newer: HashMap::new(), crc, seed };
         fs.load_groups();
         fs
     }
@@ -73,7 +78,25 @@ impl<'a> Fs<'a> {
 
     /// Reads blocks. The caller bounds `count`.
     pub fn blocks(&self, block: u64, count: u64) -> Vec<u8> {
-        read_vec(self.src, self.at(block), (count.saturating_mul(self.sb.block)) as usize)
+        let mut data = read_vec(self.src, self.at(block), (count.saturating_mul(self.sb.block)) as usize);
+        if !self.newer.is_empty() {
+            for (i, b) in data.chunks_exact_mut(self.sb.block as usize).enumerate() {
+                if let Some((off, magic)) = self.newer.get(&(block + i as u64)) {
+                    self.src.read_at(*off, b);
+                    if *magic {
+                        b[..4].copy_from_slice(&MAGIC.to_be_bytes());
+                    }
+                }
+            }
+        }
+        data
+    }
+
+    /// Reads these blocks from the journal from now on.
+    pub fn set_newer(&mut self, newer: HashMap<u64, (u64, bool)>) {
+        self.newer = newer;
+        self.groups.clear();
+        self.load_groups();
     }
 
     /// Blocks in a group's inode table.
