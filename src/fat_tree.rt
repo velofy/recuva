@@ -10,7 +10,7 @@ use crate::fat_space::{Bits, Claim};
 use crate::fat_table::{Pieces, Table};
 use crate::kernel::fit;
 use crate::model::{ext_of, Found, Origin, Sink};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The most that a folder can take: 65536 entries.
 const FOLDER: u64 = 2 * 1024 * 1024;
@@ -450,9 +450,17 @@ impl<'a> Tree<'a> {
             owned.set_all(c.start, c.len);
         }
         let mut lost: Vec<Lost> = Vec::new();
-        for old in std::mem::take(&mut self.files) {
+        let files = std::mem::take(&mut self.files);
+        let mut last: HashMap<u32, i64> = HashMap::new();
+        for e in files.iter().map(|f| &f.entry) {
+            let at = last.entry(e.cluster).or_insert(e.written());
+            *at = e.written().max(*at);
+        }
+        for old in files {
             let e = old.entry;
-            let known = if e.size > 0 && self.g.grid.has(e.cluster) { self.chain_left(&e, &owned) } else { None };
+            // A chain is that of the last file that started there.
+            let mine = e.size > 0 && self.g.grid.has(e.cluster) && last.get(&e.cluster) == Some(&e.written());
+            let known = if mine { self.chain_left(&e, &owned) } else { None };
             for (start, len) in known.iter().flatten() {
                 self.used.clear(*start, *len);
             }
