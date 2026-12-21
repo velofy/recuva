@@ -77,7 +77,7 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>, limit: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn text(input: &[u8], limit: usize) -> String {
