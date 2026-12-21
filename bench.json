@@ -1,0 +1,18 @@
+{
+  "note": null,
+  "machine": null,
+  "version": null,
+  "date": null,
+  "columns": [
+    { "key": "disk", "label": "Disk" },
+    { "key": "fs", "label": "File system" },
+    { "key": "event", "label": "What happened" },
+    { "key": "deleted", "label": "Files lost", "number": true },
+    { "key": "whole", "label": "Back whole", "number": true },
+    { "key": "part", "label": "Back in part", "number": true },
+    { "key": "size_gb", "label": "Size", "unit": "GB", "number": true },
+    { "key": "scan_s", "label": "Scan", "unit": "s", "number": true },
+    { "key": "read_mb_s", "label": "Read speed", "unit": "MB/s", "number": true }
+  ],
+  "rows": []
+}
