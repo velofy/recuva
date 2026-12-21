@@ -323,7 +323,9 @@ pub fn run(session: &Session) {
         let (hints, hits) = sweep(session, src);
         if !session.halted() {
             session.enter(Stage::LostRecords, 0);
-            for vol in lost_volumes(src, &hints, &vols) {
+            // A volume inside a live file, such as a disk image, isn't lost.
+            let used = if session.options.everywhere { Ranges::new() } else { Ranges::build(sink.used.clone()) };
+            for vol in lost_volumes(src, &hints, &vols, &used) {
                 if session.halted() {
                     break;
                 }
@@ -482,7 +484,7 @@ fn sniff(sector: &[u8]) -> Option<Hint> {
 }
 
 /// Volumes whose first structure is still on the source, though no table lists them.
-fn lost_volumes(src: &dyn Source, hints: &Hints, known: &[Volume]) -> Vec<Volume> {
+fn lost_volumes(src: &dyn Source, hints: &Hints, known: &[Volume], used: &Ranges) -> Vec<Volume> {
     let mut out: Vec<Volume> = Vec::new();
     for (hint, off) in hints.iter() {
         let base = match hint {
@@ -491,7 +493,7 @@ fn lost_volumes(src: &dyn Source, hints: &Hints, known: &[Volume]) -> Vec<Volume
             _ => continue,
         };
         // A header inside a volume that was already read is its own copy.
-        let mut inside = false;
+        let mut inside = used.contains(*off);
         for v in known.iter().chain(out.iter()) {
             if v.base == base || (base > v.base && base < v.base.saturating_add(v.len) && *hint != Hint::Boot) {
                 inside = true;
