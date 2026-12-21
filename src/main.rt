@@ -100,6 +100,7 @@ mod reel;
 mod scan;
 mod seam;
 mod sha256;
+mod space;
 mod text;
 mod view;
 mod volume;
