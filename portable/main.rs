@@ -156,6 +156,8 @@ mod recover;
 mod scan;
 #[path = "../src/sha256.rt"]
 mod sha256;
+#[path = "../src/tape.rt"]
+mod tape;
 #[path = "../src/text.rt"]
 mod text;
 #[path = "../src/volume.rt"]
