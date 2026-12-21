@@ -21,6 +21,7 @@ mod carve_media;
 mod cli;
 mod content;
 mod crc32;
+mod decmpfs;
 mod disk;
 mod exfat;
 mod ext;
