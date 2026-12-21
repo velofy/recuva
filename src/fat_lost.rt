@@ -1,0 +1,207 @@
+//! The folders of a FAT volume that nothing lists any more.
+//!
+//! A quick format clears the tables and the root directory, and nothing else. The other
+//! folders are still there. Each starts with its own cluster number and its parent's, so
+//! the tree can be put together again.
+
+use crate::disk::{read_vec, Source};
+use crate::fat_boot::{self, Geometry};
+use crate::fat_dir;
+use crate::fat_tree::Tree;
+use crate::model::{Found, FsKind, Hint, Hints, Sink, Volume};
+use std::collections::{HashMap, HashSet};
+
+/// The most folders to look at.
+const MOST: usize = 1 << 20;
+
+/// A folder's first cluster, as the sweep found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Start {
+    /// Its offset on the source.
+    off: u64,
+    own: u32,
+    /// The parent's first cluster, or 0 for the root directory.
+    up: u32,
+}
+
+/// Passes on the questions and the progress, but not the files.
+struct Silent<'a> {
+    inner: &'a mut dyn Sink,
+}
+
+impl<'a> Sink for Silent<'a> {
+    fn emit(&mut self, _file: Found) {}
+    fn progress(&mut self, done: u64, total: u64) {
+        self.inner.progress(done, total);
+    }
+    fn stopped(&self) -> bool {
+        self.inner.stopped()
+    }
+    fn note(&mut self, text: String) {
+        self.inner.note(text);
+    }
+}
+
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    let mut starts: Vec<Start> = Vec::new();
+    for (hint, off) in hints.iter() {
+        if *hint == Hint::FatDir && starts.len() < MOST {
+            let raw = read_vec(src, *off, 2 * fat_dir::ENTRY);
+            if let Some((own, up)) = fat_dir::folder_start(&raw, true) {
+                starts.push(Start { off: *off, own, up });
+            }
+        }
+    }
+    if starts.is_empty() {
+        return;
+    }
+    for vol in vols.iter() {
+        if sink.stopped() {
+            return;
+        }
+        if !matches!(vol.fs, FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32) {
+            continue;
+        }
+        let Some(g) = fat_boot::open(src, vol.base, u64::MAX) else { continue };
+        let mine: Vec<Start> = starts.iter().filter(|s| fits(s, &g)).copied().collect();
+        if mine.is_empty() {
+            continue;
+        }
+        starts.retain(|s| !fits(s, &g));
+        // What the volume's own records lead to is known already.
+        let mut tree = Tree::new(src, &g, sink);
+        let mut silent = Silent { inner: sink };
+        tree.live(&mut silent);
+        tree.collect(&mut silent);
+        let left: Vec<Start> = mine.into_iter().filter(|s| !tree.read(s.own)).collect();
+        if !left.is_empty() {
+            rebuild(&mut tree, &left, sink);
+        }
+    }
+}
+
+/// Whether a folder is where its own number says, in a volume.
+fn fits(s: &Start, g: &Geometry) -> bool {
+    g.grid.has(s.own) && g.grid.offset(s.own) == s.off
+}
+
+/// Reports the files of the folders, under those that lead to them.
+fn rebuild(tree: &mut Tree, starts: &[Start], sink: &mut dyn Sink) {
+    let known: HashSet<u32> = starts.iter().map(|s| s.own).collect();
+    let ups: HashMap<u32, u32> = starts.iter().map(|s| (s.own, s.up)).collect();
+    // First the folders whose parent is gone. The others are read through theirs, which
+    // has their name.
+    for s in starts.iter().filter(|s| s.up == s.own || !known.contains(&s.up)) {
+        tree.add(s.own, format!("Lost folder {}", s.own));
+    }
+    tree.collect(sink);
+    // What is left has a parent that doesn't list it any more, or is in a circle.
+    for s in starts.iter() {
+        if !tree.read(s.own) {
+            let mut top = *s;
+            for _ in 0..64 {
+                match ups.get(&top.up) {
+                    Some(up) if !tree.read(top.up) => top = Start { off: 0, own: top.up, up: *up },
+                    _ => break,
+                }
+            }
+            tree.add(top.own, format!("Lost folder {}", top.own));
+            tree.collect(sink);
+        }
+    }
+    tree.lost(sink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::fat::tests::{at_time, dots, noise, read, Card, Kept};
+    use crate::fat::{probe, sniff};
+    use crate::fat_dir::tests::{delete, long, short};
+    use crate::model::{Health, Origin};
+
+    /// What the sweep would find.
+    pub fn sweep(disk: &[u8]) -> Hints {
+        let mut hints: Hints = Vec::new();
+        for (i, sector) in disk.chunks_exact(512).enumerate() {
+            if let Some(h) = sniff(sector) {
+                hints.push((h, i as u64 * 512));
+            }
+        }
+        hints
+    }
+
+    /// A card with two photos in `DCIM/100CANON`, one deleted before the format, and a
+    /// file in a folder of its own.
+    fn used_card() -> Card {
+        let mut card = Card::new(32, 2, 70000);
+        let mut root = short(b"DCIM       ", 0x10, 100, 0);
+        root.extend(long("A trip", short(b"ATRIP~1    ", 0x10, 5000, 0)));
+        card.root(&root);
+        let mut dcim = dots(100, 0);
+        dcim.extend(short(b"100CANON   ", 0x10, 101, 0));
+        let mut canon = dots(101, 100);
+        canon.extend(at_time(short(b"IMG_0001BIN", 0x20, 200, 3000), 1));
+        let mut old = at_time(short(b"IMG_0002BIN", 0x20, 203, 5000), 2);
+        delete(&mut old);
+        canon.extend(old);
+        // Written around the first one, which is still there.
+        canon.extend(at_time(short(b"IMG_0003BIN", 0x20, 199, 2500), 3));
+        card.fill(&[100], &dcim);
+        card.fill(&[101], &canon);
+        card.fill(&[200, 201, 202], &noise(1, 3000));
+        card.fill(&[203, 204, 205, 206, 207], &noise(2, 5000));
+        card.fill(&[199, 203, 204], &noise(3, 2500));
+        let mut trip = dots(5000, 0);
+        trip.extend(long("a letter.bin", short(b"ALETTE~1BIN", 0x20, 5001, 900)));
+        card.fill(&[5000], &trip);
+        card.fill(&[5001], &noise(4, 900));
+        card
+    }
+
+    #[test]
+    fn a_format_leaves_the_folders() {
+        let mut card = used_card();
+        card.root(&[0u8; 1024]);
+        let src = Memory { data: card.disk.clone() };
+        let vol = probe(&src, 0, src.size()).unwrap();
+        let mut sink = Kept { files: Vec::new() };
+        harvest(&src, &sweep(&card.disk), &[vol], &mut sink);
+        let mut names: Vec<String> = sink.files.iter().map(|f| format!("{}/{}", f.path, f.name)).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Lost folder 100/100CANON/IMG_0001.BIN",
+                "Lost folder 100/100CANON/IMG_0002.BIN",
+                "Lost folder 100/100CANON/IMG_0003.BIN",
+                "Lost folder 5000/a letter.bin",
+            ]
+        );
+        let get = |name: &str| sink.files.iter().find(|f| f.name == name).unwrap();
+        assert!(sink.files.iter().all(|f| f.origin == Origin::Lost));
+        assert!(read(&src, get("IMG_0001.BIN")) == noise(1, 3000));
+        assert!(read(&src, get("a letter.bin")) == noise(4, 900));
+        // The first photo was never deleted, so the third one went around it.
+        assert!(read(&src, get("IMG_0003.BIN")) == noise(3, 2500));
+        // The third took the start of the second.
+        assert!(get("IMG_0002.BIN").health != Health::Unknown);
+    }
+
+    #[test]
+    fn folders_that_are_listed_are_not_lost() {
+        let mut card = used_card();
+        card.link(&[100]);
+        card.link(&[101]);
+        card.link(&[5000]);
+        let src = Memory { data: card.disk.clone() };
+        let vol = probe(&src, 0, src.size()).unwrap();
+        let mut sink = Kept { files: Vec::new() };
+        let hints = sweep(&card.disk);
+        assert_eq!(hints.iter().filter(|h| h.0 == Hint::FatDir).count(), 3);
+        assert_eq!(hints.iter().filter(|h| h.0 == Hint::Boot).count(), 2);
+        harvest(&src, &hints, &[vol], &mut sink);
+        assert!(sink.files.is_empty());
+    }
+}

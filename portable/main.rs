@@ -38,6 +38,8 @@ mod fat_boot;
 mod fat_dir;
 #[path = "../src/fat_guess.rt"]
 mod fat_guess;
+#[path = "../src/fat_lost.rt"]
+mod fat_lost;
 #[path = "../src/fat_space.rt"]
 mod fat_space;
 #[path = "../src/fat_table.rt"]
