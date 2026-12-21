@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{lchown, FileExt, MetadataExt};
 
 /// A disk or a partition that can be scanned.
 #[derive(Clone, Debug, Default)]
@@ -228,5 +228,19 @@ pub fn random_bytes(buf: &mut [u8]) -> bool {
     match File::open("/dev/urandom") {
         Ok(mut f) => f.read_exact(buf).is_ok(),
         Err(_) => false,
+    }
+}
+
+/// Gives a file or folder that root made to the person who started it through sudo or pkexec.
+/// It never follows a link, which could lead to a system folder.
+pub fn hand_over(path: &str) {
+    if !elevated() {
+        return;
+    }
+    for (user, group) in [("SUDO_UID", "SUDO_GID"), ("PKEXEC_UID", "")] {
+        if let Some(uid) = std::env::var(user).ok().and_then(|x| x.parse::<u32>().ok()) {
+            let _ = lchown(path, Some(uid), std::env::var(group).ok().and_then(|x| x.parse::<u32>().ok()));
+            return;
+        }
     }
 }
