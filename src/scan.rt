@@ -248,6 +248,9 @@ impl<'a> Sink for Collector<'a> {
     fn stopped(&self) -> bool {
         self.session.halted()
     }
+    fn sweeps(&self) -> bool {
+        self.session.options.deep
+    }
     fn note(&mut self, text: String) {
         self.session.note(text);
     }
@@ -363,6 +366,9 @@ impl<'a, 'b> Sink for Demote<'a, 'b> {
     }
     fn stopped(&self) -> bool {
         self.inner.stopped()
+    }
+    fn sweeps(&self) -> bool {
+        self.inner.sweeps()
     }
     fn note(&mut self, text: String) {
         self.inner.note(text);
