@@ -1,0 +1,163 @@
+//! Names that directories keep of their files.
+//!
+//! An index entry has a file's reference and a copy of its `$FILE_NAME`. It can outlive the
+//! file's record, so it can give a lost directory its name back.
+
+use crate::kernel::{le16, le32, le64, u8_at};
+use crate::ntfs_record::{fix, name, number_of, Name, ROOT};
+use crate::text;
+
+/// What a directory says of one of its files.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub reference: u64,
+    pub name: Name,
+    pub dir: bool,
+}
+
+/// A block of a directory's index.
+#[derive(Clone, Debug)]
+pub struct Block {
+    /// Its place in the index, in clusters, or in sectors if a cluster is larger than a block.
+    pub vcn: u64,
+    /// The reference of the directory.
+    pub owner: u64,
+    pub names: Vec<Listed>,
+}
+
+/// Whether a sector starts an index block.
+pub fn is_block(b: &[u8]) -> bool {
+    let count = le16(b, 6) as usize;
+    let first = le32(b, 0x18) as usize;
+    let used = le32(b, 0x1C) as usize;
+    let size = le32(b, 0x20) as usize;
+    b.len() >= 512
+        && &b[..4] == b"INDX"
+        && (0x28..=0x40).contains(&le16(b, 4))
+        && (2..=129).contains(&count)
+        && (count - 1).is_power_of_two()
+        && first % 8 == 0
+        && first <= used
+        && used <= size
+        && size <= (count - 1) * 512
+}
+
+/// Reads an index block. Undoes its update sequence in `b`.
+pub fn block(b: &mut [u8]) -> Option<Block> {
+    if !is_block(b) {
+        return None;
+    }
+    let whole = fix(b)?;
+    let b = &b[..whole];
+    let mut names: Vec<Listed> = Vec::new();
+    let end = entries(b, 0x18, &mut names);
+    leftovers(b, end, &mut names);
+    let owner = names.first()?.name.parent;
+    names.retain(|n| n.name.parent == owner);
+    Some(Block { vcn: le64(b, 0x10), owner, names })
+}
+
+/// Reads the value of an `$INDEX_ROOT`, which holds a small directory's whole index.
+pub fn root(v: &[u8]) -> Vec<Listed> {
+    let mut names = Vec::new();
+    if le32(v, 0) == crate::ntfs_record::NAME {
+        entries(v, 0x10, &mut names);
+    }
+    names
+}
+
+/// Reads the entries of the index node whose header is at `node`. Returns where they end.
+fn entries(b: &[u8], node: usize, out: &mut Vec<Listed>) -> usize {
+    let mut at = node.saturating_add(le32(b, node) as usize);
+    let end = node.saturating_add(le32(b, node + 4) as usize).min(b.len());
+    while at.saturating_add(0x10) <= end {
+        let len = le16(b, at + 8) as usize;
+        let last = le16(b, at + 12) & 2 != 0;
+        if len < 0x10 || len % 8 != 0 || len > end - at {
+            return at;
+        }
+        if last {
+            return at + len;
+        }
+        out.extend(entry(&b[at..at + len]));
+        at += len;
+    }
+    at.min(b.len())
+}
+
+/// Reads one entry, whose first bytes are the file's reference.
+fn entry(e: &[u8]) -> Option<Listed> {
+    let key = le16(e, 10) as usize;
+    let v = e.get(0x10..0x10 + key)?;
+    let name = name(v)?;
+    let reference = le64(e, 0);
+    if number_of(reference) < ROOT || !text::plausible(&name.text) {
+        return None;
+    }
+    Some(Listed { reference, name, dir: le32(v, 0x38) & 0x1000_0000 != 0 })
+}
+
+/// Finds entries after the last one. When a file is deleted the later entries move up, and
+/// what they leave behind stays.
+fn leftovers(b: &[u8], from: usize, out: &mut Vec<Listed>) {
+    let owner = out.first().map(|n| n.name.parent);
+    let mut at = from.div_ceil(8) * 8;
+    while at + 0x54 <= b.len() {
+        let len = le16(b, at + 8) as usize;
+        let key = le16(b, at + 10) as usize;
+        let chars = u8_at(b, at + 0x50) as usize;
+        if chars > 0 && key == 0x42 + chars * 2 && len >= 0x10 + key && len <= 0x20 + key && len <= b.len() - at {
+            if let Some(found) = entry(&b[at..at + len]) {
+                if owner.is_none() || owner == Some(found.name.parent) {
+                    out.push(found);
+                    at += len.div_ceil(8) * 8;
+                    continue;
+                }
+            }
+        }
+        at += 8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_make as make;
+    use crate::ntfs_record::reference;
+
+    #[test]
+    fn a_block() {
+        let owner = reference(30, 2);
+        let files = [(reference(40, 1), "a.txt", false), (reference(41, 6), "Sub folder", true)];
+        let gone = [(reference(50, 1), "deleted.txt", false)];
+        let mut b = make::index_block(owner, 4, &files, &gone);
+        assert!(is_block(&b));
+        let got = block(&mut b).unwrap();
+        assert_eq!((got.vcn, got.owner, got.names.len()), (4, owner, 3));
+        assert_eq!((got.names[1].reference, got.names[1].name.text.as_str(), got.names[1].dir), (reference(41, 6), "Sub folder", true));
+        assert_eq!(got.names[2].name.text, "deleted.txt");
+    }
+
+    #[test]
+    fn a_small_directory() {
+        let v = make::index_root(reference(30, 2), &[(reference(40, 1), "a.txt", false)]);
+        let got = root(&v);
+        assert_eq!((got.len(), got[0].name.text.as_str(), got[0].name.parent), (1, "a.txt", reference(30, 2)));
+        assert!(root(&[]).is_empty());
+    }
+
+    #[test]
+    fn noise_never_panics() {
+        let good = make::index_block(reference(30, 2), 0, &[(reference(40, 1), "a.txt", false)], &[]);
+        let junk = crate::lznt1::tests::noise(60_000, 3);
+        for i in 0..20_000usize {
+            let mut b = good.clone();
+            let at = 8 + (junk[i] as usize * 256 + junk[i + 1] as usize) % 400;
+            if !(0x28..0x40).contains(&at) {
+                b[at] = junk[i + 2];
+            }
+            block(&mut b);
+            root(&junk[i..i + 200]);
+        }
+    }
+}
