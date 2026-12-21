@@ -1,15 +1,134 @@
 //! APFS: the current checkpoint, older ones, and orphaned nodes.
 
+use crate::apfs_container::{self as container, Container, Omap, Super};
+use crate::apfs_node::{self as node, header, Place};
 use crate::disk::Source;
-use crate::model::{Hint, Hints, Sink, Volume};
+use crate::kernel::{le16, le32, le64};
+use crate::model::{FsKind, Hint, Hints, Sink, Volume};
+use crate::text;
+use std::collections::HashSet;
+
+const UNENCRYPTED: u64 = 1;
+
+/// A volume superblock (`apfs_superblock_t`).
+#[derive(Clone, Debug)]
+pub struct Vol {
+    pub oid: u64,
+    pub xid: u64,
+    pub name: String,
+    pub uuid: [u8; 16],
+    pub encrypted: bool,
+    pub role: u16,
+    pub omap: u64,
+    pub root: u64,
+    /// Whether the tree's children are block addresses, as in a sealed system volume.
+    pub sealed: bool,
+    pub snapshots: u64,
+    pub files: u64,
+}
+
+impl Vol {
+    pub fn parse(b: &[u8]) -> Option<Vol> {
+        if b.len() < node::MIN_BLOCK || &b[32..36] != b"APSB" || header(b).kind != node::FS {
+            return None;
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&b[240..256]);
+        let name = &b[704..960];
+        let len = name.iter().position(|x| *x == 0).unwrap_or(name.len());
+        Some(Vol {
+            oid: header(b).oid,
+            xid: header(b).xid,
+            name: text::utf8(&name[..len]),
+            uuid,
+            encrypted: le64(b, 264) & UNENCRYPTED == 0,
+            role: le16(b, 964),
+            omap: le64(b, 128),
+            root: le64(b, 136),
+            sealed: le32(b, 116) & node::PHYSICAL != 0,
+            snapshots: le64(b, 152),
+            files: le64(b, 184),
+        })
+    }
+}
+
+/// The volumes of a checkpoint. A superblock that can't be read is left out.
+fn volumes(src: &dyn Source, place: &Place, at: &Super) -> Vec<Vol> {
+    let mut out: Vec<Vol> = Vec::new();
+    let map = match Omap::load(src, place, at.omap, &mut HashSet::new()) {
+        Some(m) => m,
+        None => return out,
+    };
+    for oid in at.volumes.iter() {
+        if let Some(m) = map.find(*oid, at.xid) {
+            if let Some(b) = place.object(src, m.address) {
+                if let Some(v) = Vol::parse(&b) {
+                    if v.oid == *oid {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The newest checkpoint whose volumes can be read, and those volumes.
+fn current(src: &dyn Source, c: &Container) -> (usize, Vec<Vol>) {
+    for (i, at) in c.checkpoints.iter().enumerate() {
+        let vols = volumes(src, &c.place, at);
+        if !vols.is_empty() || at.volumes.is_empty() {
+            return (i, vols);
+        }
+    }
+    (0, Vec::new())
+}
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
-pub fn probe(_src: &dyn Source, _base: u64, _len: u64) -> Option<Volume> {
-    None
+pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
+    let c = Container::open(src, base)?;
+    let (_, vols) = current(src, &c);
+    let label = match vols.first() {
+        Some(v) => v.name.clone(),
+        None => String::new(),
+    };
+    Some(Volume {
+        fs: FsKind::Apfs,
+        base,
+        len: c.place.blocks.saturating_mul(c.place.block).min(len),
+        label,
+        block: c.place.block as u32,
+        lost: false,
+    })
 }
 
 /// Reports every live and deleted file that the volume's own records describe.
-pub fn scan(_src: &dyn Source, _vol: &Volume, _sink: &mut dyn Sink) {}
+pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
+    let c = match Container::open(src, vol.base) {
+        Some(c) => c,
+        None => return,
+    };
+    if c.checkpoints[0].incompatible & container::FUSION != 0 {
+        sink.note(format!(
+            "The APFS container \"{}\" spans two disks (Fusion). Files on the other disk can't be read from this one.",
+            vol.label
+        ));
+    }
+    let (_, vols) = current(src, &c);
+    for v in vols.iter() {
+        if v.encrypted {
+            sink.note(locked(v));
+        }
+    }
+}
+
+/// Why an encrypted volume can't be read.
+fn locked(v: &Vol) -> String {
+    format!(
+        "The APFS volume \"{}\" is encrypted, so its files can't be read from the raw disk. This is so for every volume with FileVault, and always for the internal disk of a Mac with Apple silicon or a T2 chip. A local snapshot or a Time Machine backup may still have deleted files.",
+        v.name
+    )
+}
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
@@ -19,3 +138,143 @@ pub fn sniff(_sector: &[u8]) -> Option<Hint> {
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
 pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+
+#[cfg(test)]
+pub mod forge {
+    //! Builds small APFS containers for tests.
+    use crate::apfs_node::forge::*;
+    use crate::apfs_node::{self as node, PHYSICAL};
+    use crate::disk::Memory;
+
+    pub type Entry = (Vec<u8>, Vec<u8>);
+
+    /// A volume at one checkpoint: its name, its flags, and the leaves of its tree.
+    pub struct State {
+        pub name: &'static str,
+        pub flags: u64,
+        pub leaves: Vec<Vec<Entry>>,
+    }
+
+    pub struct Image {
+        pub data: Vec<u8>,
+        pub next: usize,
+        pub uuid: u8,
+        slot: usize,
+    }
+
+    fn mapping(oid: u64, xid: u64, address: u64) -> Entry {
+        let mut k = oid.to_le_bytes().to_vec();
+        k.extend_from_slice(&xid.to_le_bytes());
+        let mut v = vec![0u8, 0, 0, 0, 0, 16, 0, 0];
+        v.extend_from_slice(&address.to_le_bytes());
+        (k, v)
+    }
+
+    impl Image {
+        pub fn new(blocks: usize, uuid: u8) -> Image {
+            Image { data: vec![0u8; blocks * B], next: 16, uuid, slot: 0 }
+        }
+
+        /// Writes a block at the next free address and returns that.
+        pub fn write(&mut self, block: &[u8]) -> u64 {
+            let at = self.next;
+            put(&mut self.data, at * B, block);
+            self.next += block.len().div_ceil(B);
+            at as u64
+        }
+
+        fn omap(&mut self, xid: u64, entries: &[Entry]) -> u64 {
+            let mut tree = node(entries, 0, true, true);
+            seal(&mut tree, self.next as u64, xid, PHYSICAL | node::BTREE_ROOT, node::OMAP);
+            let tree = self.write(&tree);
+            let mut map = vec![0u8; B];
+            put(&mut map, 48, &tree.to_le_bytes());
+            seal(&mut map, self.next as u64, xid, PHYSICAL | node::OMAP, 0);
+            self.write(&map)
+        }
+
+        /// Writes a volume's tree and its superblock.
+        fn volume(&mut self, xid: u64, index: usize, state: &State) -> Entry {
+            let first = 2000 + index as u64 * 100;
+            let mut map: Vec<Entry> = Vec::new();
+            let mut children: Vec<Entry> = Vec::new();
+            for (i, leaf) in state.leaves.iter().enumerate() {
+                let oid = first + 1 + i as u64;
+                let mut b = node(leaf, 0, false, false);
+                seal(&mut b, oid, xid, node::BTREE_NODE, node::FS_TREE);
+                let at = self.write(&b);
+                map.push(mapping(oid, xid, at));
+                let key = leaf.first().map(|e| e.0.clone()).unwrap_or_default();
+                children.push((key, oid.to_le_bytes().to_vec()));
+            }
+            let mut root = node(&children, 1, true, false);
+            seal(&mut root, first, xid, node::BTREE_ROOT, node::FS_TREE);
+            let at = self.write(&root);
+            map.insert(0, mapping(first, xid, at));
+            let omap = self.omap(xid, &map);
+            let mut b = vec![0u8; B];
+            put(&mut b, 32, b"APSB");
+            put(&mut b, 116, &2u32.to_le_bytes());
+            put(&mut b, 128, &omap.to_le_bytes());
+            put(&mut b, 136, &first.to_le_bytes());
+            put(&mut b, 240, &[self.uuid + index as u8; 16]);
+            put(&mut b, 264, &state.flags.to_le_bytes());
+            put(&mut b, 704, state.name.as_bytes());
+            seal(&mut b, 1026 + index as u64, xid, node::FS, 0);
+            let at = self.write(&b);
+            mapping(1026 + index as u64, xid, at)
+        }
+
+        /// Writes a whole checkpoint, and its superblock in the ring and in block 0.
+        pub fn checkpoint(&mut self, xid: u64, states: &[State]) {
+            let mut map: Vec<Entry> = Vec::new();
+            for (i, s) in states.iter().enumerate() {
+                map.push(self.volume(xid, i, s));
+            }
+            let omap = self.omap(xid, &map);
+            let mut b = vec![0u8; B];
+            put(&mut b, 32, b"NXSB");
+            put(&mut b, 36, &4096u32.to_le_bytes());
+            put(&mut b, 40, &((self.data.len() / B) as u64).to_le_bytes());
+            put(&mut b, 72, &[self.uuid; 16]);
+            put(&mut b, 104, &8u32.to_le_bytes());
+            put(&mut b, 112, &1u64.to_le_bytes());
+            put(&mut b, 136, &((self.slot * 2) as u32).to_le_bytes());
+            put(&mut b, 140, &2u32.to_le_bytes());
+            put(&mut b, 160, &omap.to_le_bytes());
+            put(&mut b, 180, &100u32.to_le_bytes());
+            for i in 0..states.len() {
+                put(&mut b, 184 + i * 8, &(1026 + i as u64).to_le_bytes());
+            }
+            seal(&mut b, 1, xid, 0x8000_0001, 0);
+            put(&mut self.data, 0, &b);
+            put(&mut self.data, (2 + self.slot * 2) * B, &b);
+            self.slot = (self.slot + 1) % 4;
+        }
+
+        pub fn source(&self) -> Memory {
+            Memory { data: self.data.clone() }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forge::*;
+    use super::*;
+
+    #[test]
+    fn recognizes_a_container() {
+        let mut image = Image::new(256, 1);
+        image.checkpoint(3, &[State { name: "Holiday", flags: 1, leaves: Vec::new() }]);
+        image.checkpoint(4, &[State { name: "Holiday 2", flags: 1, leaves: Vec::new() }]);
+        let src = image.source();
+        let v = probe(&src, 0, src.size()).unwrap();
+        assert_eq!((v.label.as_str(), v.block, v.len), ("Holiday 2", 4096, 256 * 4096));
+        assert!(probe(&src, 4096, src.size() - 4096).is_none());
+        // If the newest object map is damaged, the checkpoint before it still counts.
+        let c = Container::open(&src, 0).unwrap();
+        image.data[c.checkpoints[0].omap as usize * 4096 + 100] ^= 1;
+        assert_eq!(probe(&image.source(), 0, src.size()).unwrap().label, "Holiday");
+    }
+}
