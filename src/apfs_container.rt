@@ -2,10 +2,12 @@
 
 use crate::apfs_node::{self as node, header, intact, Node, Place};
 use crate::disk::{read_vec, Source};
-use crate::kernel::{le32, le64};
+use crate::kernel::{le16, le32, le64};
+use crate::text;
 use std::collections::HashSet;
 
 const MAX_RING: u32 = 1 << 16;
+const UNENCRYPTED: u64 = 1;
 /// The tier-2 disk of a Fusion drive has a part of the blocks.
 pub const FUSION: u64 = 0x100;
 
@@ -204,6 +206,97 @@ impl Omap {
         let m = self.all[lo - 1];
         if m.oid == oid && !m.gone { Some(m) } else { None }
     }
+}
+
+/// A volume superblock (`apfs_superblock_t`).
+#[derive(Clone, Debug)]
+pub struct Vol {
+    pub oid: u64,
+    pub xid: u64,
+    pub name: String,
+    pub uuid: [u8; 16],
+    pub encrypted: bool,
+    pub role: u16,
+    pub omap: u64,
+    pub root: u64,
+    /// Whether the tree's children are block addresses, as in a sealed system volume.
+    pub sealed: bool,
+    pub snapshots: u64,
+    pub files: u64,
+}
+
+impl Vol {
+    /// Stands for a volume whose superblock is gone.
+    pub fn unknown() -> Vol {
+        Vol {
+            oid: 0,
+            xid: 0,
+            name: String::new(),
+            uuid: [0u8; 16],
+            encrypted: false,
+            role: 0,
+            omap: 0,
+            root: 0,
+            sealed: false,
+            snapshots: 0,
+            files: 0,
+        }
+    }
+
+    pub fn parse(b: &[u8]) -> Option<Vol> {
+        if b.len() < node::MIN_BLOCK || &b[32..36] != b"APSB" || header(b).kind != node::FS {
+            return None;
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&b[240..256]);
+        let name = &b[704..960];
+        let len = name.iter().position(|x| *x == 0).unwrap_or(name.len());
+        Some(Vol {
+            oid: header(b).oid,
+            xid: header(b).xid,
+            name: text::utf8(&name[..len]),
+            uuid,
+            encrypted: le64(b, 264) & UNENCRYPTED == 0,
+            role: le16(b, 964),
+            omap: le64(b, 128),
+            root: le64(b, 136),
+            sealed: le32(b, 116) & node::PHYSICAL != 0,
+            snapshots: le64(b, 152),
+            files: le64(b, 184),
+        })
+    }
+}
+
+/// The volumes of a checkpoint. A superblock that can't be read is left out.
+pub fn volumes(src: &dyn Source, place: &Place, at: &Super) -> Vec<Vol> {
+    let mut out: Vec<Vol> = Vec::new();
+    let map = match Omap::load(src, place, at.omap, &mut HashSet::new()) {
+        Some(m) => m,
+        None => return out,
+    };
+    for oid in at.volumes.iter() {
+        if let Some(m) = map.find(*oid, at.xid) {
+            if let Some(b) = place.object(src, m.address) {
+                if let Some(v) = Vol::parse(&b) {
+                    if v.oid == *oid {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The newest checkpoint whose volumes can be read, and those volumes.
+pub fn current(src: &dyn Source, c: &Container) -> (usize, Vec<Vol>) {
+    for (i, at) in c.checkpoints.iter().enumerate() {
+        let vols = volumes(src, &c.place, at);
+        if !vols.is_empty() || at.volumes.is_empty() {
+            return (i, vols);
+        }
+    }
+    (0, Vec::new())
 }
 
 #[cfg(test)]

@@ -22,8 +22,7 @@ struct Claim {
     end: u64,
     /// The place in the stream of the range's first byte.
     at: u64,
-    stream: u64,
-    cloned: bool,
+    owner: Owner,
 }
 
 /// Who wrote to which blocks last.
@@ -36,6 +35,8 @@ pub struct Claims {
 /// The owner of a layout.
 #[derive(Clone, Copy, Debug)]
 pub struct Owner {
+    /// The index of its volume: each volume has its own ids.
+    pub volume: usize,
     pub stream: u64,
     pub cloned: bool,
 }
@@ -69,7 +70,7 @@ impl Claims {
                 }
             }
         }
-        for k in known.iter() {
+        for (volume, k) in known.iter().enumerate() {
             let mut cloned: HashSet<u64> = HashSet::new();
             for i in k.live.inodes.iter() {
                 if i.cloned() {
@@ -82,7 +83,7 @@ impl Claims {
                 }
                 if let Some(off) = c.place.offset(e.block) {
                     if asked.covered(off, e.len) > 0 {
-                        let owner = Owner { stream: e.stream, cloned: cloned.contains(&e.stream) };
+                        let owner = Owner { volume, stream: e.stream, cloned: cloned.contains(&e.stream) };
                         out.claim(off, e.len, e.at, owner);
                     }
                 }
@@ -103,7 +104,7 @@ impl Claims {
             let (stop, resume) = next.unwrap_or((to, to));
             if stop > from {
                 let at = at.saturating_add(from - off);
-                self.map.insert(from, Claim { end: stop, at, stream: owner.stream, cloned: owner.cloned });
+                self.map.insert(from, Claim { end: stop, at, owner });
             }
             from = resume;
         }
@@ -158,7 +159,8 @@ impl Claims {
             }
             // The same byte of a stream at the same place on the disk.
             let aligned = claim.at.saturating_add(from - *start) == at + (from - off);
-            if aligned && (claim.stream == owner.stream || (claim.cloned && owner.cloned)) {
+            let related = claim.owner.stream == owner.stream || (claim.owner.cloned && owner.cloned);
+            if aligned && related && claim.owner.volume == owner.volume {
                 out.shared += end - from;
             } else {
                 out.lost += end - from;

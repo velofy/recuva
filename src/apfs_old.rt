@@ -4,7 +4,7 @@
 //! on the disk until something else needs their blocks. Older checkpoints and snapshots
 //! still point to some of them, and the rest can be recognized by their checksums.
 
-use crate::apfs_container::{Container, Mapping, Omap};
+use crate::apfs_container::{Container, Mapping, Omap, Vol};
 use crate::apfs_files::{self as files, Folders, Layout};
 use crate::apfs_grade::{self as grade, Claims, Owner};
 use crate::apfs_node::{self as node, header, Node};
@@ -25,6 +25,8 @@ const AREAS: usize = 256;
 pub struct Known {
     pub name: String,
     pub uuid: [u8; 16],
+    /// The id of its superblock.
+    oid: u64,
     /// Whether the container still has it.
     pub current: bool,
     /// Whether it was written before the container was formatted.
@@ -41,10 +43,11 @@ pub struct Known {
 }
 
 impl Known {
-    pub fn new(name: &str, uuid: [u8; 16]) -> Known {
+    pub fn new(name: &str, v: &Vol) -> Known {
         Known {
             name: name.to_string(),
-            uuid,
+            uuid: v.uuid,
+            oid: v.oid,
             current: false,
             before: false,
             live: Records::new(),
@@ -169,7 +172,7 @@ fn beside(homes: &BTreeMap<(u64, u64), usize>, s: &Stray) -> Option<usize> {
 
 /// Gives each leaf at `addresses` to the volume that it came from. What fits none was
 /// written before the container was formatted, and goes to a volume that this adds.
-pub fn adopt(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses: &[u64], seen: &mut HashSet<u64>) {
+fn adopt(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses: &[u64], seen: &mut HashSet<u64>) {
     let mut left = strays(src, c, addresses, seen);
     let newest = c.checkpoints[0].xid;
     let named = known.len();
@@ -185,14 +188,16 @@ pub fn adopt(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses:
         for s in left {
             let scores: Vec<i64> = known.iter().map(|k| fit(k, &s)).collect();
             let best = scores.iter().copied().max().unwrap_or(-1);
+            // A leaf that is newer than the container is from before it was formatted.
+            let fits = |i: usize| scores.get(i) == Some(&0) && (known[i].before || s.xid <= newest);
             let place = if best > 0 {
                 scores.iter().position(|x| *x == best)
-            } else if round > 0 && (best < 0 || s.xid > newest) {
+            } else if round > 0 && !(0..known.len()).any(|i| fits(i)) {
                 Some(named)
             } else if round == 2 {
-                beside(&homes, &s).filter(|i| scores.get(*i) == Some(&0))
+                beside(&homes, &s).filter(|i| fits(*i))
             } else if round == 3 {
-                let owner = known[..named].iter().position(|k| k.oids.contains(&s.oid));
+                let owner = (0..known.len()).find(|i| fits(*i) && known[*i].oids.contains(&s.oid));
                 Some(owner.unwrap_or(if named == 1 { 0 } else { named }))
             } else {
                 None
@@ -205,7 +210,7 @@ pub fn adopt(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses:
                 }
             };
             if i >= known.len() {
-                let mut k = Known::new("Older volume", [0u8; 16]);
+                let mut k = Known::new("Older volume", &Vol::unknown());
                 k.before = true;
                 known.push(k);
             }
@@ -218,13 +223,21 @@ pub fn adopt(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses:
     }
 }
 
-/// The leaves around the metadata that was already read. New nodes are written near each
+/// Metadata that nothing points to, by block address.
+#[derive(Clone, Debug, Default)]
+pub struct Strays {
+    pub leaves: Vec<u64>,
+    /// Volume superblocks.
+    pub volumes: Vec<u64>,
+}
+
+/// The metadata around the metadata that was already read. New nodes are written near each
 /// other, so this finds most of the recent ones without a look at the whole disk.
-pub fn near(src: &dyn Source, c: &Container, seen: &HashSet<u64>, sink: &dyn Sink) -> Vec<u64> {
+pub fn near(src: &dyn Source, c: &Container, seen: &HashSet<u64>, sink: &dyn Sink) -> Strays {
     let per = (AREA as u64 / c.place.block).max(1);
     let mut areas: Vec<u64> = seen.iter().map(|a| a / per).collect();
     let mut done: HashSet<u64> = HashSet::new();
-    let mut out: Vec<u64> = Vec::new();
+    let mut out = Strays::default();
     let mut buf = vec![0u8; AREA];
     while !areas.is_empty() {
         areas.sort();
@@ -238,14 +251,19 @@ pub fn near(src: &dyn Source, c: &Container, seen: &HashSet<u64>, sink: &dyn Sin
                 continue;
             }
             src.read_at(c.place.base.saturating_add(*area * AREA as u64), &mut buf);
-            let before = out.len();
+            let before = out.leaves.len();
             for (i, block) in buf.chunks_exact(c.place.block as usize).enumerate() {
                 let address = *area * per + i as u64;
-                if address < c.place.blocks && !seen.contains(&address) && is_leaf(block) {
-                    out.push(address);
+                if address >= c.place.blocks || seen.contains(&address) {
+                    continue;
+                }
+                if is_leaf(block) {
+                    out.leaves.push(address);
+                } else if Vol::parse(block).is_some() && node::intact(block) {
+                    out.volumes.push(address);
                 }
             }
-            if out.len() > before {
+            if out.leaves.len() > before {
                 next.push(*area + 1);
                 next.push(area.saturating_sub(1));
             }
@@ -253,6 +271,39 @@ pub fn near(src: &dyn Source, c: &Container, seen: &HashSet<u64>, sink: &dyn Sin
         areas = next;
     }
     out
+}
+
+/// Reads volumes from old superblocks. If the container still has the volume, this can add
+/// versions of its tree. If not, it adds the volume.
+fn revive(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses: &[u64], seen: &mut HashSet<u64>, sink: &dyn Sink) {
+    let newest = c.checkpoints[0].xid;
+    let mut all: Vec<Vol> = Vec::new();
+    for address in addresses.iter() {
+        if let Some(v) = c.place.object(src, *address).and_then(|b| Vol::parse(&b)) {
+            if !v.encrypted {
+                all.push(v);
+            }
+        }
+    }
+    all.sort_by(|a, b| b.xid.cmp(&a.xid));
+    for v in all.iter() {
+        if sink.stopped() {
+            return;
+        }
+        // Ids aren't used twice in a container, so a clash means that it was formatted.
+        let before = v.xid > newest || known.iter().any(|k| !k.before && k.oid == v.oid && k.uuid != v.uuid);
+        let i = match known.iter().position(|k| k.uuid == v.uuid) {
+            Some(i) => i,
+            None => {
+                known.push(Known::new(&v.name, v));
+                known.len() - 1
+            }
+        };
+        known[i].before |= before;
+        if let Some(map) = Omap::load(src, &c.place, v.omap, seen) {
+            follow(src, c, &mut known[i], &map, seen, sink);
+        }
+    }
 }
 
 /// A file that the current tree doesn't have, before it is graded.
@@ -296,7 +347,7 @@ fn versions(c: &Container, known: &Known, all: &[Inode], folders: &mut Folders, 
         given.push(start);
         let (parent, name) = place_of(all, n);
         let file = files::build(v, &at, &name, folders.path(parent), origin);
-        let owner = Owner { stream: v.stream, cloned: v.cloned() };
+        let owner = Owner { volume: 0, stream: v.stream, cloned: v.cloned() };
         out.push(Candidate { xid: v.xid, before: known.before, file, at, owner });
         if given.len() > VERSIONS {
             return;
@@ -319,13 +370,31 @@ fn deleted(c: &Container, known: &mut Known, top: &str, origin: Origin, sink: &d
     out
 }
 
+/// Adds metadata that nothing points to, and reports what the volumes have lost.
+pub fn rebuild(
+    src: &dyn Source,
+    c: &Container,
+    known: &mut Vec<Known>,
+    strays: &Strays,
+    seen: &mut HashSet<u64>,
+    origin: Origin,
+    sink: &mut dyn Sink,
+) {
+    revive(src, c, known, &strays.volumes, seen, sink);
+    adopt(src, c, known, &strays.leaves, seen);
+    report(src, c, known, seen, origin, sink);
+}
+
 /// Reports the deleted files of every volume, newest first.
-pub fn report(src: &dyn Source, c: &Container, known: &mut [Known], seen: &HashSet<u64>, origin: Origin, sink: &mut dyn Sink) {
+fn report(src: &dyn Source, c: &Container, known: &mut [Known], seen: &HashSet<u64>, origin: Origin, sink: &mut dyn Sink) {
     let mut all: Vec<Candidate> = Vec::new();
     let many = known.iter().filter(|k| k.current).count() > 1;
-    for k in known.iter_mut() {
+    for (volume, k) in known.iter_mut().enumerate() {
         let top = if many || !k.current { k.name.clone() } else { String::new() };
-        all.append(&mut deleted(c, k, &top, origin, sink));
+        for mut f in deleted(c, k, &top, origin, sink) {
+            f.owner.volume = volume;
+            all.push(f);
+        }
     }
     all.sort_by(|a, b| (a.before, b.xid).cmp(&(b.before, a.xid)));
     let mut asked: Vec<(u64, u64)> = Vec::new();
