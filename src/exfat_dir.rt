@@ -172,11 +172,25 @@ fn time(stamp: u32, hundredths: u8, zone: u8) -> i64 {
     (t - quarters * 900) * 100 + (hundredths.min(199)) as i64
 }
 
+fn known_kind(e: &[u8]) -> bool {
+    matches!(e[0] | LIVE, 0x81..=0x83 | FILE | 0xA0..=0xA2 | STREAM | NAME | 0xE0 | 0xE1)
+}
+
 /// Whether a cluster goes on with a folder's entries: what is in it, up to the end mark,
 /// are entries, and one set is whole.
 pub fn continues(raw: &[u8]) -> bool {
-    let fine = |e: &[u8]| matches!(e[0] | LIVE, 0x81..=0x83 | FILE | 0xA0..=0xA2 | STREAM | NAME | 0xE0 | 0xE1);
-    raw.chunks_exact(ENTRY).take_while(|e| e[0] != 0).all(fine) && !parse(raw).is_empty()
+    raw.chunks_exact(ENTRY).take_while(|e| e[0] != 0).all(known_kind) && !parse(raw).is_empty()
+}
+
+/// Whether a sector can be in a folder. This is for every sector of a disk, so the first
+/// two entries have to look right before the others are read. A set can go on in the
+/// next sector, so `sector` can have more than one.
+pub fn in_folder(sector: &[u8]) -> bool {
+    matches!(u8_at(sector, 0) & 0x7F, 0x05 | 0x40 | 0x41)
+        && matches!(u8_at(sector, ENTRY) & 0x7F, 0x05 | 0x40 | 0x41 | 0)
+        && sector.len() >= 512
+        && sector[..512].chunks_exact(ENTRY).take_while(|e| e[0] != 0).all(known_kind)
+        && parse(&sector[..sector.len().min(1024)]).iter().any(|e| e.born != 0)
 }
 
 /// The volume's label, which is an entry of the root directory.

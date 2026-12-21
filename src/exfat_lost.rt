@@ -1,0 +1,226 @@
+//! The folders of an exFAT volume that nothing lists any more, such as after a format.
+//!
+//! A folder's clusters don't say which they are, as on FAT. But its entries say where
+//! other folders and files start, so the geometry is right if folders and files are there.
+
+use crate::carve;
+use crate::disk::{read_vec, Source};
+use crate::exfat_boot;
+use crate::exfat_dir;
+use crate::exfat_tree::Tree;
+use crate::fat_lost::{in_use, Silent};
+use crate::fat_space::{Bits, Grid};
+use crate::model::{FsKind, Hint, Hints, Sink, Volume};
+use std::collections::HashSet;
+
+/// The most sectors of folders to look at.
+const MOST: usize = 1 << 23;
+/// How many places of folders and how many of their entries are used to check a geometry.
+const PLACES: usize = 1024;
+const VOTERS: usize = 256;
+
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    let mut left: Vec<u64> = hints.iter().filter(|h| h.0 == Hint::ExFatDir).map(|h| h.1).take(MOST).collect();
+    let mut known: Vec<(Grid, Tree)> = Vec::new();
+    for vol in vols.iter().filter(|v| v.fs == FsKind::ExFat) {
+        if left.is_empty() || sink.stopped() {
+            return;
+        }
+        let Some(boot) = exfat_boot::open(src, vol.base, u64::MAX) else { continue };
+        // What the volume's own records lead to is known already.
+        let mut tree = Tree::new(src, &boot);
+        let mut silent = Silent { inner: sink };
+        tree.live(&mut silent);
+        tree.collect(&mut silent);
+        left.retain(|off| cluster_of(*off, &boot.grid).is_none_or(|c| !tree.read(c)));
+        known.push((boot.grid, tree));
+    }
+    if left.is_empty() {
+        return;
+    }
+    let used = in_use(src, vols, sink);
+    // Each round explains some of the folders. A source has a few old volumes at most.
+    for _ in 0..8 {
+        let seen = Seen::new(src, &left);
+        let mut best: Option<(u32, Grid)> = None;
+        for grid in known.iter().map(|k| k.0) {
+            let score = seen.score(src, &grid);
+            if best.is_none_or(|b| score > b.0) {
+                best = Some((score, grid));
+            }
+        }
+        let Some((_, grid)) = best else { return };
+        let mine: Vec<u32> = {
+            let mut all: Vec<u32> = left.iter().filter_map(|off| cluster_of(*off, &grid)).collect();
+            all.dedup();
+            all
+        };
+        if mine.is_empty() || sink.stopped() {
+            return;
+        }
+        let mut tree = match known.iter().position(|k| k.0 == grid) {
+            Some(i) => known.swap_remove(i).1,
+            None => Tree::old(src, grid, Bits::from_ranges(&grid, &used)),
+        };
+        rebuild(src, &mut tree, &grid, &mine, sink);
+        let before = left.len();
+        left.retain(|off| cluster_of(*off, &grid).is_none_or(|c| !tree.read(c)));
+        if left.is_empty() || left.len() == before {
+            return;
+        }
+    }
+}
+
+/// The cluster that an offset is in.
+fn cluster_of(off: u64, grid: &Grid) -> Option<u32> {
+    let index = off.checked_sub(grid.data)? / grid.cluster;
+    if index < grid.count as u64 { Some(index as u32 + 2) } else { None }
+}
+
+/// Folders that wait for a geometry, and what some of their entries say.
+struct Seen {
+    all: HashSet<u64>,
+    /// Where one can start: the sectors with no sector of a folder before them.
+    tops: Vec<u64>,
+    folders: Vec<u32>,
+    files: Vec<u32>,
+}
+
+impl Seen {
+    fn new(src: &dyn Source, left: &[u64]) -> Seen {
+        let all: HashSet<u64> = left.iter().copied().collect();
+        let tops: Vec<u64> = left.iter().filter(|off| **off < 512 || !all.contains(&(**off - 512))).copied().collect();
+        let mut folders: Vec<u32> = Vec::new();
+        let mut files: Vec<u32> = Vec::new();
+        for off in tops.iter().take(PLACES) {
+            for e in exfat_dir::parse(&read_vec(src, *off, 4096)) {
+                let list = if e.dir { &mut folders } else { &mut files };
+                if list.len() < VOTERS && e.size > 0 && e.cluster >= 2 {
+                    list.push(e.cluster);
+                }
+            }
+        }
+        Seen { all, tops, folders, files }
+    }
+
+    /// How many of the entries lead to the start of a folder or a file.
+    fn score(&self, src: &dyn Source, grid: &Grid) -> u32 {
+        let mut score = 0u32;
+        for c in self.folders.iter().filter(|c| grid.has(**c)) {
+            score += 4 * self.all.contains(&grid.offset(*c)) as u32;
+        }
+        for c in self.files.iter().filter(|c| grid.has(**c)).take(64) {
+            score += carve::detect(&read_vec(src, grid.offset(*c), 4096)).is_some() as u32;
+        }
+        score
+    }
+}
+
+/// Reports the files of the folders that are in `mine`, under those that lead to them.
+fn rebuild(src: &dyn Source, tree: &mut Tree, grid: &Grid, mine: &[u32], sink: &mut dyn Sink) {
+    // The folders that others list, which have their names. They are read through those.
+    let mut listed: HashSet<u32> = HashSet::new();
+    for c in mine.iter() {
+        let raw = read_vec(src, grid.offset(*c), grid.cluster.min(1 << 20) as usize);
+        for e in exfat_dir::parse(&raw).iter().filter(|e| e.dir && e.cluster != *c) {
+            let more = if e.straight { grid.clusters(e.size).min(64) } else { 1 };
+            for i in 0..more.max(1) {
+                listed.insert(e.cluster.saturating_add(i));
+            }
+        }
+    }
+    for pass in 0..2 {
+        for c in mine.iter() {
+            if sink.stopped() {
+                return;
+            }
+            if !tree.read(*c) && !tree.used().get(*c) && (pass == 1 || !listed.contains(c)) {
+                tree.add(*c);
+                tree.collect(sink);
+            }
+        }
+    }
+    tree.lost(sink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::exfat::tests::Card;
+    use crate::exfat::{probe, sniff};
+    use crate::exfat_dir::tests::{delete, file};
+    use crate::fat::tests::{noise, read, Kept};
+    use crate::model::{Found, Origin};
+
+    /// What the sweep would find.
+    fn sweep(disk: &[u8]) -> Hints {
+        let mut hints: Hints = Vec::new();
+        for at in (0..disk.len() - 4096).step_by(512) {
+            if let Some(h) = sniff(&disk[at..at + 4096]) {
+                hints.push((h, at as u64));
+            }
+        }
+        hints
+    }
+
+    /// Two folders below `DCIM`, one with a deleted file, and a folder that has a name too.
+    fn used_card() -> Card {
+        let mut card = Card::new(3000);
+        let mut dcim = file("100CANON", true, 101, 4096, 4096, true);
+        dcim.extend(file("101CANON", true, 300, 8192, 8192, true));
+        card.fill(&[100], &dcim);
+        let mut first = file("IMG_0001.BIN", false, 110, 9000, 9000, true);
+        let mut old = file("IMG_0002.BIN", false, 113, 5000, 5000, true);
+        delete(&mut old);
+        first.extend(old);
+        card.fill(&[101], &first);
+        card.fill(&[110, 111, 112], &noise(1, 9000));
+        card.fill(&[113, 114], &noise(2, 5000));
+        // This one has more entries than fit in a cluster.
+        let mut second = Vec::new();
+        for i in 0..50u32 {
+            second.extend(file(&format!("IMG_{:04}.BIN", 100 + i), false, 400 + i, 600, 600, true));
+            card.fill(&[400 + i], &noise(100 + i, 600));
+        }
+        card.fill(&[300, 301], &second);
+        card.fill(&[1000], &file("a letter.bin", false, 1001, 900, 900, true));
+        card.fill(&[1001], &noise(4, 900));
+        card
+    }
+
+    fn check(disk: &[u8], files: &[Found]) {
+        let src = Memory { data: disk.to_vec() };
+        assert_eq!(files.len(), 53);
+        assert!(files.iter().all(|f| f.origin == Origin::Lost));
+        let get = |name: &str| files.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(get("IMG_0001.BIN").path, "DCIM/100CANON");
+        assert_eq!(get("IMG_0149.BIN").path, "DCIM/101CANON");
+        assert!(get("a letter.bin").path.starts_with("Lost folder "));
+        assert!(read(&src, get("IMG_0001.BIN")) == noise(1, 9000));
+        assert!(read(&src, get("IMG_0002.BIN")) == noise(2, 5000));
+        assert!(read(&src, get("IMG_0149.BIN")) == noise(149, 600));
+        assert!(read(&src, get("a letter.bin")) == noise(4, 900));
+    }
+
+    #[test]
+    fn a_format_leaves_the_folders() {
+        let card = used_card();
+        let src = Memory { data: card.disk.clone() };
+        let vol = probe(&src, 0, src.size()).unwrap();
+        let mut sink = Kept { files: Vec::new() };
+        harvest(&src, &sweep(&card.disk), &[vol], &mut sink);
+        check(&card.disk, &sink.files);
+    }
+
+    #[test]
+    fn folders_that_are_listed_are_not_lost() {
+        let mut card = used_card();
+        card.root.extend(file("DCIM", true, 100, 4096, 4096, true));
+        card.root.extend(file("letters", true, 1000, 4096, 4096, true));
+        let (vol, _, src) = card.scan();
+        let mut sink = Kept { files: Vec::new() };
+        harvest(&src, &sweep(&src.data), &[vol], &mut sink);
+        assert!(sink.files.is_empty());
+    }
+}
