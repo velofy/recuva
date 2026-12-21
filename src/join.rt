@@ -29,6 +29,11 @@ pub trait Walk: Clone {
     /// Where the next element starts.
     fn at(&self) -> u64;
     fn step(&mut self, w: &mut Window) -> Step;
+    /// Finds the next piece in the format's own way, when the walk can't go on from here.
+    /// `None` leaves it to `next_piece`.
+    fn search(&self, _w: &Window, _rules: &Rules) -> Option<Option<Next>> {
+        None
+    }
     /// Whether what comes next, after a gap, belongs to this file and not to one like it.
     fn same(&self, _w: &mut Window) -> bool {
         true
@@ -84,7 +89,11 @@ pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
         let from = if torn { here.clone() } else { last.clone() };
         let to = if torn { walk.clone() } else { here.clone() };
         if path.joins < MAX_JOINS {
-            if let Some((tape, sure)) = rejoin(w, &from, &to, torn, rules) {
+            let next = match here.search(w, rules) {
+                Some(found) => found,
+                None => next_piece(w, &from, &to, torn, rules),
+            };
+            if let Some((tape, sure)) = next.map(|next| cut_out(w, &next, rules)) {
                 w.set(tape);
                 path.joins += 1;
                 path.guessed |= !sure;
@@ -111,14 +120,13 @@ pub fn over(w: &mut Window, at: u64) -> Step {
     if at % 512 != 0 || w.at(at, 512).iter().all(|x| *x == 0) { Step::End } else { Step::Maybe }
 }
 
-/// Finds where the file goes on, when it stops somewhere from `from` to `to`.
-fn rejoin<'a, W: Walk>(w: &Window<'a>, from: &W, to: &W, torn: bool, rules: &Rules) -> Option<(Tape<'a>, bool)> {
-    let next = next_piece(w, from, to, torn, rules)?;
+/// Cuts the gap out, at the likeliest place. Says whether that is proved.
+fn cut_out<'a>(w: &Window<'a>, next: &Next, rules: &Rules) -> (Tape<'a>, bool) {
     if next.places.len() == 1 {
-        return Some((w.tape.cut(next.places[0], next.gap), true));
+        return (w.tape.cut(next.places[0], next.gap), true);
     }
     let (at, sure) = choose(&w.tape, &next.places, next.gap, next.unit, rules.used);
-    Some((w.tape.cut(at, next.gap), sure))
+    (w.tape.cut(at, next.gap), sure)
 }
 
 /// Where a file goes on: the size of the gap, and every place where it could start.
@@ -128,6 +136,7 @@ pub struct Next {
     pub unit: u64,
 }
 
+/// Finds where the file goes on, when it stops somewhere from `from` to `to`.
 pub fn next_piece<W: Walk>(w: &Window, from: &W, to: &W, torn: bool, rules: &Rules) -> Option<Next> {
     let (a, b) = (from.at(), to.at());
     let mut budget = BUDGET;

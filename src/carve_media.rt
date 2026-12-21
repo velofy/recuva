@@ -5,6 +5,7 @@ use crate::bmff;
 use crate::carve::Carved;
 use crate::disk::Source;
 use crate::ebml;
+use crate::flac;
 use crate::flv;
 use crate::frames;
 use crate::kernel::be32;
@@ -31,6 +32,8 @@ pub enum Kind {
     Windows,
     /// MP3 and AAC, with or without a tag before them.
     Frames,
+    /// FLAC.
+    Flac,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -47,6 +50,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         0x30 if asf::starts(sector) => Some(Kind::Windows),
         0xFF if frames::starts(sector).is_some() => Some(Kind::Frames),
         b'I' if frames::tag_size(sector).is_some() => Some(Kind::Frames),
+        b'f' if flac::starts(sector) => Some(Kind::Flac),
         _ => mpeg::packets(sector).map(|size| Kind::Packets(size as u16)),
     }
 }
@@ -61,6 +65,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Flash => flv::carve(src, off, end, used),
         Kind::Windows => asf::carve(src, off, end, used),
         Kind::Frames => frames::carve(src, off, end, used),
+        Kind::Flac => flac::carve(src, off, end, used),
     }
 }
 
@@ -85,6 +90,7 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
             let sound = head.starts_with(b"ID3") || head.windows(2).take(2048).any(|x| x[0] == 0xFF && x[1] & 0xE0 == 0xE0);
             Some(sound && !head.starts_with(&[0xFF, 0xD8]))
         }
+        "flac" => Some(head.starts_with(b"fLaC") || head.starts_with(b"ID3")),
         _ => None,
     }
 }

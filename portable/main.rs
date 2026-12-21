@@ -93,6 +93,8 @@ mod ext_sb;
 mod ext_scan;
 #[path = "../src/fat.rt"]
 mod fat;
+#[path = "../src/flac.rt"]
+mod flac;
 #[path = "../src/flv.rt"]
 mod flv;
 #[path = "../src/frames.rt"]

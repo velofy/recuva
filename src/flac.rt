@@ -1,0 +1,416 @@
+//! FLAC (RFC 9639). Each frame has a number, and a CRC at its end.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, title, Gaps, Next, Rules, Step, Walk};
+use crate::kernel::{be16, be32, le32, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{whole_blocks, Tape, Window};
+use crate::text::utf8;
+
+/// The CRC-16 of each byte, with the polynomial 0x8005.
+static TABLE: [u16; 256] = [
+    0x0000, 0x8005, 0x800F, 0x000A, 0x801B, 0x001E, 0x0014, 0x8011, 0x8033, 0x0036, 0x003C, 0x8039, 0x0028, 0x802D, 0x8027, 0x0022,
+    0x8063, 0x0066, 0x006C, 0x8069, 0x0078, 0x807D, 0x8077, 0x0072, 0x0050, 0x8055, 0x805F, 0x005A, 0x804B, 0x004E, 0x0044, 0x8041,
+    0x80C3, 0x00C6, 0x00CC, 0x80C9, 0x00D8, 0x80DD, 0x80D7, 0x00D2, 0x00F0, 0x80F5, 0x80FF, 0x00FA, 0x80EB, 0x00EE, 0x00E4, 0x80E1,
+    0x00A0, 0x80A5, 0x80AF, 0x00AA, 0x80BB, 0x00BE, 0x00B4, 0x80B1, 0x8093, 0x0096, 0x009C, 0x8099, 0x0088, 0x808D, 0x8087, 0x0082,
+    0x8183, 0x0186, 0x018C, 0x8189, 0x0198, 0x819D, 0x8197, 0x0192, 0x01B0, 0x81B5, 0x81BF, 0x01BA, 0x81AB, 0x01AE, 0x01A4, 0x81A1,
+    0x01E0, 0x81E5, 0x81EF, 0x01EA, 0x81FB, 0x01FE, 0x01F4, 0x81F1, 0x81D3, 0x01D6, 0x01DC, 0x81D9, 0x01C8, 0x81CD, 0x81C7, 0x01C2,
+    0x0140, 0x8145, 0x814F, 0x014A, 0x815B, 0x015E, 0x0154, 0x8151, 0x8173, 0x0176, 0x017C, 0x8179, 0x0168, 0x816D, 0x8167, 0x0162,
+    0x8123, 0x0126, 0x012C, 0x8129, 0x0138, 0x813D, 0x8137, 0x0132, 0x0110, 0x8115, 0x811F, 0x011A, 0x810B, 0x010E, 0x0104, 0x8101,
+    0x8303, 0x0306, 0x030C, 0x8309, 0x0318, 0x831D, 0x8317, 0x0312, 0x0330, 0x8335, 0x833F, 0x033A, 0x832B, 0x032E, 0x0324, 0x8321,
+    0x0360, 0x8365, 0x836F, 0x036A, 0x837B, 0x037E, 0x0374, 0x8371, 0x8353, 0x0356, 0x035C, 0x8359, 0x0348, 0x834D, 0x8347, 0x0342,
+    0x03C0, 0x83C5, 0x83CF, 0x03CA, 0x83DB, 0x03DE, 0x03D4, 0x83D1, 0x83F3, 0x03F6, 0x03FC, 0x83F9, 0x03E8, 0x83ED, 0x83E7, 0x03E2,
+    0x83A3, 0x03A6, 0x03AC, 0x83A9, 0x03B8, 0x83BD, 0x83B7, 0x03B2, 0x0390, 0x8395, 0x839F, 0x039A, 0x838B, 0x038E, 0x0384, 0x8381,
+    0x0280, 0x8285, 0x828F, 0x028A, 0x829B, 0x029E, 0x0294, 0x8291, 0x82B3, 0x02B6, 0x02BC, 0x82B9, 0x02A8, 0x82AD, 0x82A7, 0x02A2,
+    0x82E3, 0x02E6, 0x02EC, 0x82E9, 0x02F8, 0x82FD, 0x82F7, 0x02F2, 0x02D0, 0x82D5, 0x82DF, 0x02DA, 0x82CB, 0x02CE, 0x02C4, 0x82C1,
+    0x8243, 0x0246, 0x024C, 0x8249, 0x0258, 0x825D, 0x8257, 0x0252, 0x0270, 0x8275, 0x827F, 0x027A, 0x826B, 0x026E, 0x0264, 0x8261,
+    0x0220, 0x8225, 0x822F, 0x022A, 0x823B, 0x023E, 0x0234, 0x8231, 0x8213, 0x0216, 0x021C, 0x8219, 0x0208, 0x820D, 0x8207, 0x0202,
+];
+
+fn crc16(crc: u16, data: &[u8]) -> u16 {
+    let mut c = crc;
+    for x in data.iter() {
+        c = c << 8 ^ TABLE[((c >> 8) as u8 ^ *x) as usize];
+    }
+    c
+}
+
+fn crc8(data: &[u8]) -> u8 {
+    let mut c = 0u8;
+    for x in data.iter() {
+        c ^= *x;
+        for _ in 0..8 {
+            c = if c & 0x80 != 0 { c << 1 ^ 7 } else { c << 1 };
+        }
+    }
+    c
+}
+
+pub fn starts(b: &[u8]) -> bool {
+    b.starts_with(b"fLaC") && be32(b, 4) & 0x7FFF_FFFF == 34 && be16(b, 8) >= 16 && be32(b, 18) >> 12 > 0
+}
+
+/// A frame's header: its number (or its first sample's), how many samples it has, and its length.
+#[derive(Clone, Copy)]
+struct Head {
+    number: u64,
+    samples: u32,
+    len: usize,
+}
+
+fn head(b: &[u8]) -> Option<Head> {
+    let (size, rate, form) = (u8_at(b, 2) >> 4, u8_at(b, 2) & 15, u8_at(b, 3));
+    if be16(b, 0) & 0xFFFE != 0xFFF8 || size == 0 || rate == 15 || form >> 4 > 10 || form & 1 != 0 {
+        return None;
+    }
+    // The number is written like a character in UTF-8, in up to seven bytes.
+    let first = u8_at(b, 4);
+    let more = match first.leading_ones() {
+        0 => 0usize,
+        1 | 8 => return None,
+        n => n as usize - 1,
+    };
+    let mut number = if more == 0 { first as u64 } else { (first & (0x7F >> (more + 1))) as u64 };
+    for i in 0..more {
+        let x = u8_at(b, 5 + i);
+        if x & 0xC0 != 0x80 {
+            return None;
+        }
+        number = number << 6 | (x & 0x3F) as u64;
+    }
+    let mut at = 5 + more;
+    let samples = match size {
+        1 => 192,
+        2..=5 => 576u32 << (size - 2),
+        6 => {
+            at += 1;
+            u8_at(b, at - 1) as u32 + 1
+        }
+        7 => {
+            at += 2;
+            be16(b, at - 2) as u32 + 1
+        }
+        _ => 256u32 << (size - 8),
+    };
+    at += match rate {
+        12 => 1,
+        13 | 14 => 2,
+        _ => 0,
+    };
+    if at >= b.len() || crc8(&b[..at]) != b[at] { None } else { Some(Head { number, samples, len: at + 1 }) }
+}
+
+#[derive(Clone)]
+struct Frames {
+    at: u64,
+    /// Whether the blocks before the frames are over, and where the last one started.
+    sound: bool,
+    block: u64,
+    /// The number that the next frame has to have.
+    number: u64,
+    samples: u64,
+    total: u64,
+    /// The most bytes that a frame can have.
+    most: usize,
+    /// Whether frames are numbered by their first sample.
+    by_sample: bool,
+}
+
+impl Frames {
+    fn step_to(&mut self, h: &Head, end: u64) {
+        self.number += if self.by_sample { h.samples as u64 } else { 1 };
+        self.samples += h.samples as u64;
+        self.at = end;
+    }
+
+    /// Where the frame with this header ends: where its CRC comes out as 0 and the next frame
+    /// starts, or the file does.
+    fn end(&self, w: &mut Window, h: &Head) -> Option<u64> {
+        let last = self.total > 0 && self.samples + h.samples as u64 >= self.total;
+        let next = self.number + if self.by_sample { h.samples as u64 } else { 1 };
+        let b = w.at(self.at, self.most + 16).to_vec();
+        let mut crc = crc16(0, &b[..h.len]);
+        let mut at = h.len;
+        while at < self.most && self.at + at as u64 <= w.len() {
+            if crc == 0 && at > h.len + 2 {
+                let end = self.at + at as u64;
+                if !last && head(&b[at..]).is_some_and(|n| n.number == next) {
+                    return Some(end);
+                }
+                if (last || self.total == 0) && (w.ends_at(end) || b[at..].starts_with(b"TAG")) {
+                    return Some(end);
+                }
+            }
+            crc = crc << 8 ^ TABLE[((crc >> 8) as u8 ^ b[at]) as usize];
+            at += 1;
+        }
+        None
+    }
+}
+
+impl Walk for Frames {
+    fn at(&self) -> u64 {
+        self.at
+    }
+
+    fn step(&mut self, w: &mut Window) -> Step {
+        if !self.sound {
+            let x = w.be32(self.at);
+            let end = self.at + 4 + (x & 0xFF_FFFF) as u64;
+            if x >> 24 & 0x7F > 6 || end > w.len() {
+                return Step::Bad;
+            }
+            // Padding is all zeros.
+            if x >> 24 & 0x7F == 1 && end - self.at < 1 << 20 && w.tape.vec(self.at + 4, (end - self.at - 4) as usize).iter().any(|x| *x != 0) {
+                return Step::Bad;
+            }
+            self.sound = x >> 31 == 1;
+            self.block = self.at;
+            self.at = end;
+            return Step::More;
+        }
+        if self.total > 0 && self.samples >= self.total {
+            if w.at(self.at, 3) == b"TAG" {
+                self.at += 128;
+            }
+            return Step::End;
+        }
+        let h = match head(w.at(self.at, 24)) {
+            Some(h) => h,
+            None => return Step::Bad,
+        };
+        if self.samples == 0 {
+            self.by_sample = w.u8(self.at + 1) & 1 == 1;
+        }
+        if h.number != self.number {
+            return Step::Bad;
+        }
+        match self.end(w, &h) {
+            Some(end) => {
+                self.step_to(&h, end);
+                Step::More
+            }
+            None => Step::Bad,
+        }
+    }
+
+    /// A frame doesn't say how long it is, so look for the one with the next number.
+    fn search(&self, w: &Window, rules: &Rules) -> Option<Option<Next>> {
+        let mut here = Window::narrow(w.tape.clone());
+        let block = here.be32(self.at);
+        if !self.sound && block >> 31 == 1 {
+            // The last block before the frames says where they start.
+            let at = self.at + 4 + (block & 0xFF_FFFF) as u64;
+            return Frames { at, sound: true, block: self.at, ..self.clone() }.search(w, rules);
+        }
+        let torn = head(here.at(self.at, 24)).filter(|h| self.sound && h.number == self.number);
+        let want = match torn {
+            Some(h) => self.number + if self.by_sample { h.samples as u64 } else { 1 },
+            None => self.number,
+        };
+        if let Some(h) = torn
+            && let Some(next) = self.across(w, &h, want, rules)
+        {
+            return Some(Some(next));
+        }
+        let from = whole_blocks(self.at + 1, 0, 512);
+        let mut buf = vec![0u8; 1 << 20];
+        let mut at = from;
+        while at < w.len() && at - from < rules.reach {
+            w.tape.read(at, &mut buf);
+            for i in 0..buf.len() - 24 {
+                if buf[i] != 0xFF || buf[i + 1] & 0xFE != 0xF8 {
+                    continue;
+                }
+                if head(&buf[i..i + 24]).is_some_and(|h| h.number == want)
+                    && let Some(next) = self.places(w, at + i as u64, torn.is_some())
+                {
+                    return Some(Some(next));
+                }
+            }
+            at += (buf.len() - 24) as u64;
+        }
+        Some(None)
+    }
+}
+
+impl Frames {
+    /// For a gap that starts inside the next frame's header, a few bytes after this frame's end.
+    fn across(&self, w: &Window, h: &Head, want: u64, rules: &Rules) -> Option<Next> {
+        let b = w.tape.vec(self.at, self.most);
+        let mut crc = crc16(0, b.get(..h.len)?);
+        for (i, x) in b.iter().enumerate().skip(h.len) {
+            let end = self.at + i as u64;
+            let at = whole_blocks(end, 0, 512);
+            if crc == 0 && at > end && at - end < 16 {
+                let unit = if at % 4096 == 0 { 4096 } else { 512 };
+                let mut gaps = Gaps::new(&w.tape, at, at, unit, rules.reach, rules.used);
+                while let Some(gap) = gaps.next(rules.used) {
+                    let mut probe = Window::narrow(w.tape.cut(at, gap));
+                    if head(probe.at(end, 24)).is_some_and(|h| h.number == want) {
+                        return Some(Next { gap, places: vec![at], unit });
+                    }
+                }
+            }
+            crc = crc << 8 ^ TABLE[((crc >> 8) as u8 ^ *x) as usize];
+        }
+        None
+    }
+
+    /// The gaps that would make the frame at `found` the next one. The CRC says which is right.
+    fn places(&self, w: &Window, found: u64, torn: bool) -> Option<Next> {
+        if !torn {
+            // The gap is before this frame's header, in a frame that was checked or in a picture.
+            let gap = found.checked_sub(self.at).filter(|g| *g > 0 && g % 512 == 0)?;
+            let unit = if gap % 4096 == 0 { 4096 } else { 512 };
+            let before = if self.number == 0 { Frames { at: self.block, sound: false, ..self.clone() } } else { self.clone() };
+            let mut places: Vec<u64> = Vec::new();
+            let mut at = whole_blocks(if self.number == 0 { self.block } else { self.at - self.at % unit }, 0, unit).max(unit);
+            while at <= self.at {
+                let mut probe = Window::new(w.tape.cut(at, gap));
+                let mut walk = before.clone();
+                while walk.at < found - gap && walk.step(&mut probe) == Step::More {}
+                if walk.at == found - gap && walk.step(&mut probe) == Step::More {
+                    places.push(at);
+                }
+                at += unit;
+            }
+            return if places.is_empty() { None } else { Some(Next { gap, places, unit }) };
+        }
+        for unit in [4096u64, 512] {
+            let mut at = whole_blocks(self.at + 1, 0, unit);
+            while at < self.at + self.most as u64 && at <= found {
+                // The next frame can't start before the gap.
+                let first = (found - at) / unit * unit;
+                let mut gap = first;
+                while gap > 0 && found - gap < self.at + self.most as u64 {
+                    let mut probe = Window::new(w.tape.cut(at, gap));
+                    if self.clone().step(&mut probe) == Step::More {
+                        return Some(Next { gap, places: vec![at], unit });
+                    }
+                    gap -= unit;
+                }
+                at += unit;
+            }
+        }
+        None
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let b = w.at(0, 42).to_vec();
+    let channels = (b[20] >> 1 & 7) as usize + 1;
+    let bits = ((b[20] & 1) as usize) << 4 | (b[21] >> 4) as usize;
+    let most = be32(&b, 14) as usize & 0xFF_FFFF;
+    let raw = be16(&b, 10) as usize * channels * (bits + 1).div_ceil(8) + 64;
+    let mut walk = Frames {
+        at: 4,
+        sound: false,
+        block: 4,
+        number: 0,
+        samples: 0,
+        total: (b[21] as u64 & 15) << 32 | be32(&b, 22) as u64,
+        most: if most > 0 { most + 1 } else { raw.min(1 << 20) },
+        by_sample: false,
+    };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 128 << 20, steps: 1 });
+    if walk.samples == 0 {
+        return None;
+    }
+    let name = name(&mut w);
+    made(&w, walk.at, path, used, "flac", name, 0)
+}
+
+/// The artist and the title from the comments.
+fn name(w: &mut Window) -> String {
+    let mut at = 4u64;
+    for _ in 0..64 {
+        let x = w.be32(at);
+        let size = (x & 0xFF_FFFF) as u64;
+        if x >> 24 & 0x7F == 4 {
+            return comments(&w.tape.vec(at + 4, size.min(1 << 20) as usize));
+        }
+        if x >> 31 == 1 {
+            break;
+        }
+        at += 4 + size;
+    }
+    String::new()
+}
+
+/// The artist and the title from a list of Vorbis comments, which Ogg files have too.
+pub fn comments(b: &[u8]) -> String {
+    let mut at = 4usize.saturating_add(le32(b, 0) as usize);
+    let count = le32(b, at);
+    at = at.saturating_add(4);
+    let (mut song, mut by) = (String::new(), String::new());
+    for _ in 0..count.min(1000) {
+        let n = le32(b, at) as usize;
+        let line = match b.get(at.saturating_add(4)..at.saturating_add(4).saturating_add(n)) {
+            Some(line) => utf8(line),
+            None => break,
+        };
+        if let Some((key, value)) = line.split_once('=') {
+            match key.to_ascii_uppercase().as_str() {
+                "TITLE" => song = title(value),
+                "ARTIST" => by = title(value),
+                _ => {}
+            }
+        }
+        at = at.saturating_add(4 + n);
+    }
+    if song.is_empty() || by.is_empty() { song } else { format!("{} - {}", by, song) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    fn file(frames: u8) -> Vec<u8> {
+        let total = frames as u32 * 4096;
+        let mut out = b"fLaC\0\0\0\x22\x10\0\x10\0\0\0\0\0\x0B\xB8\x0A\xC4\x42\xF0".to_vec();
+        out.extend_from_slice(&total.to_be_bytes());
+        out.resize(42, 0);
+        let mut list = vec![0, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0];
+        list.extend_from_slice(b"title=Dawn");
+        out.extend_from_slice(&[0x84, 0, 0, list.len() as u8]);
+        out.extend(list);
+        for i in 0..frames {
+            let start = out.len();
+            out.extend_from_slice(&[0xFF, 0xF8, 0xC9, 0x18, i]);
+            out.push(crc8(&out[start..]));
+            for k in 0..2000u32 + i as u32 * 7 {
+                out.push((k * 31 % 253) as u8);
+            }
+            let crc = crc16(0, &out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn known_checks() {
+        assert_eq!(crc16(0, b"123456789"), 0xFEE8);
+        assert_eq!(crc8(b"123456789"), 0xF4);
+    }
+
+    #[test]
+    fn frames_across_a_gap() {
+        let file = file(50);
+        assert!(starts(&file));
+        for (at, gap) in [(0usize, 0usize), (40960, 20480), (4096, 1024 * 1024)] {
+            let mut data = file[..at].to_vec();
+            data.resize(at + gap, 0x20);
+            data.extend_from_slice(&file[at..]);
+            data.resize(data.len().next_multiple_of(4096) + 8192, 0);
+            let src = Memory { data };
+            let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+            assert_eq!(c.runs.last(), Some(&Run::new(if gap > 0 { (at + gap) as u64 } else { 0 }, (file.len() - at) as u64)));
+            assert_eq!((c.size, c.health, c.name.as_str()), (file.len() as u64, Health::Good, "Dawn"));
+        }
+    }
+}
