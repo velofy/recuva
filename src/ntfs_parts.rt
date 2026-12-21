@@ -56,13 +56,12 @@ fn adopt(src: &dyn Source, boot: &Boot, file: &mut Record, mut mine: Vec<Record>
     if mine.is_empty() {
         return;
     }
-    // The clusters of a deleted file's list can have been used again.
+    // Those that the list names come first, and `join` takes the first part for a place. The
+    // rest still count: a deleted file's list can be cut short, or its clusters used again.
     let list: HashSet<u64> = list_of(src, boot, file).iter().map(|e| number_of(e.holder)).collect();
-    let listed = list.contains(&file.number);
+    mine.sort_by_key(|r| !list.contains(&r.number));
     for r in mine {
-        if !listed || list.contains(&r.number) {
-            take(file, r);
-        }
+        take(file, r);
     }
 }
 
@@ -144,15 +143,27 @@ mod tests {
             let mut v = Disk::small();
             v.system("");
             spread(&mut v, live, &data);
-            // Record 43 was the file's once too.
+            // Record 39 was the file's too, before it shrank and grew again.
             let old = make::stored(DATA, "", 0, 0, 3, &[Run::new(900, 9)], 0, 0, CS);
-            v.record(43, &make::record(1024, 43, 9, if live { 0 } else { 1 }, reference(40, 3), &[old]));
+            v.record(39, &make::record(1024, 39, 9, 0, reference(40, 3), &[old]));
             let bag = v.scan();
             assert_eq!(bag.paths(), ["big.bin", "big.bin:s"]);
             assert!(bag.content(&v.source(), "big.bin") == data);
             assert_eq!(bag.content(&v.source(), "big.bin:s"), b"stream");
             assert_eq!(bag.get("big.bin").origin, if live { Origin::Live } else { Origin::Deleted });
         }
+    }
+
+    #[test]
+    fn a_list_that_was_cut_short() {
+        let data = crate::lznt1::tests::noise(8 * 1024 + 100, 4);
+        let mut v = Disk::small();
+        v.system("");
+        spread(&mut v, false, &data);
+        let list = make::entry(DATA, "", 0, reference(40, 3));
+        let first = make::stored(DATA, "", 0, 0, 0, &[Run::new(200, 3)], 8292, 8292, CS);
+        v.file(40, 4, 0, reference(ROOT, 5), "big.bin", &[make::resident(LIST, "", &list), first]);
+        assert!(v.scan().content(&v.source(), "big.bin") == data);
     }
 
     #[test]
