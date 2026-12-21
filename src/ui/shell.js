@@ -59,7 +59,8 @@ export function ready() {
 
 document.getElementById('app').append(
   h('header', { id: 'bar' },
-    h('img', { class: 'mark', src: '/logo.svg', alt: '' }),
+    h('img', { class: 'mark light', src: '/logo.svg', alt: '' }),
+    h('img', { class: 'mark dark', src: '/logo-dark.svg', alt: '' }),
     h('span', { class: 'name' }, 'Recuva'),
     where,
     themeButton()),

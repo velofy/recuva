@@ -220,6 +220,8 @@ dialog > footer button { height: 32px; padding: 0 16px; }
 #app { display: flex; flex-direction: column; }
 #bar { flex: none; display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--line); background: var(--surface); }
 #bar .mark { width: 20px; height: 20px; }
+#bar .mark.dark, :root[data-theme="dark"] #bar .mark.light { display: none; }
+:root[data-theme="dark"] #bar .mark.dark { display: block; }
 #bar .name { font-weight: 600; }
 #bar .where { display: flex; align-items: center; gap: 4px; min-width: 0; }
 #bar .where .icon { color: var(--faint); }
