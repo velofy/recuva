@@ -144,33 +144,8 @@ mod movie;
 mod mpeg;
 #[path = "../src/ntfs.rt"]
 mod ntfs;
-#[path = "../src/ntfs_bin.rt"]
-mod ntfs_bin;
-#[path = "../src/ntfs_claims.rt"]
-mod ntfs_claims;
-#[path = "../src/ntfs_folders.rt"]
-mod ntfs_folders;
-#[path = "../src/ntfs_guests.rt"]
-mod ntfs_guests;
-#[path = "../src/ntfs_journal.rt"]
-mod ntfs_journal;
-#[path = "../src/ntfs_lost.rt"]
-mod ntfs_lost;
-#[cfg(test)]
-#[path = "../src/ntfs_make.rt"]
-mod ntfs_make;
-#[path = "../src/ntfs_mft.rt"]
-mod ntfs_mft;
-#[path = "../src/ntfs_names.rt"]
-mod ntfs_names;
-#[path = "../src/ntfs_parts.rt"]
-mod ntfs_parts;
-#[path = "../src/ntfs_record.rt"]
-mod ntfs_record;
-#[path = "../src/ntfs_start.rt"]
-mod ntfs_start;
-#[path = "../src/ntfs_tree.rt"]
-mod ntfs_tree;
+#[path = "../src/ogg.rt"]
+mod ogg;
 #[path = "../src/parts.rt"]
 mod parts;
 #[path = "../src/photo.rt"]
