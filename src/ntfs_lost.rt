@@ -11,6 +11,7 @@ use crate::model::{ext_of, Sink};
 use crate::ntfs_mft::{main_stream, Boot, Mft};
 use crate::ntfs_names as names;
 use crate::ntfs_record::{self as record, Record, COMPRESSED, ENCRYPTED, INDEX};
+use crate::ntfs_start;
 use crate::ntfs_tree::{known_as, report, Tree};
 use crate::ranges::Ranges;
 use std::collections::BTreeMap;
@@ -28,16 +29,17 @@ pub struct Clues<'a> {
     pub tables: &'a [Mft],
     /// Places where some volume starts or started.
     pub starts: Vec<u64>,
-    /// Where the records are, in ascending order.
+    /// Where the records and the index blocks are, in ascending order.
     pub records: Vec<u64>,
+    pub indexes: Vec<u64>,
 }
 
 /// Records that follow each other in one piece of a file table.
-struct Group {
-    size: usize,
+pub struct Group {
+    pub size: usize,
     /// The size of a cluster, or 0 if no record says it.
-    cluster: u64,
-    records: Vec<Record>,
+    pub cluster: u64,
+    pub records: Vec<Record>,
 }
 
 /// Reports the files of the records that are in no table in use.
@@ -163,19 +165,51 @@ fn cluster_of(r: &Record) -> Option<u64> {
     None
 }
 
+/// The records of one volume.
+type Lot = (Boot, Vec<Record>);
+
 /// Finds the volume that each group belongs to. Files whose clusters can't be found that way
 /// are left out, but not the small ones that are inside their records.
-fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink) -> Vec<(Boot, Vec<Record>)> {
-    let mut found: BTreeMap<(u64, u64, usize), Vec<Record>> = BTreeMap::new();
-    let mut last: Option<u64> = None;
+fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink) -> Vec<Lot> {
+    let mut lots: BTreeMap<(u64, u64, usize), Vec<Record>> = BTreeMap::new();
     let mut starts: Vec<u64> = clues.tables.iter().map(|t| t.boot.base).collect();
     starts.extend_from_slice(&clues.starts);
-    for group in all {
-        if sink.stopped() {
-            break;
+    starts.extend(ntfs_start::from_tables(&all));
+    // Where partitions start on most disks: at once, after one track, or at 1 MB.
+    starts.extend_from_slice(&[0, 63 * 512, 1 << 20]);
+    let mut left = assign(src, &starts, all, &mut lots, sink);
+    if !left.is_empty() && !sink.stopped() {
+        let starts = ntfs_start::from_indexes(src, &left, &clues.indexes);
+        left = assign(src, &starts, left, &mut lots, sink);
+    }
+    for group in left {
+        let mut records = group.records;
+        for r in records.iter_mut() {
+            r.streams.retain(|s| s.resident);
         }
+        // Their paths can still lead through a volume that was found.
+        let near = lots.iter().max_by_key(|lot| lot.1.len()).map_or((0, group.cluster, group.size), |lot| *lot.0);
+        lots.entry(near).or_default().append(&mut records);
+    }
+    lots.into_iter().map(|((base, cluster, size), records)| (place(src, base, cluster, size), records)).collect()
+}
+
+/// Gives each group to the volume that it fits best. Returns the groups that fit none.
+fn assign(
+    src: &dyn Source,
+    starts: &[u64],
+    all: Vec<Group>,
+    lots: &mut BTreeMap<(u64, u64, usize), Vec<Record>>,
+    sink: &mut dyn Sink,
+) -> Vec<Group> {
+    let mut left: Vec<Group> = Vec::new();
+    let mut last: Option<u64> = None;
+    for mut group in all {
         let mut best: Option<(i32, u64)> = None;
         for start in last.iter().chain(starts.iter()) {
+            if sink.stopped() {
+                return left;
+            }
             let score = judge(src, &place(src, *start, group.cluster, group.size), &group);
             if score > best.map_or(0, |b| b.0) {
                 best = Some((score, *start));
@@ -184,19 +218,14 @@ fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink)
                 break;
             }
         }
-        let mut records = group.records;
-        match best {
-            Some((_, start)) => last = Some(start),
-            None => {
-                for r in records.iter_mut() {
-                    r.streams.retain(|s| s.resident);
-                }
-            }
+        if let Some((_, start)) = best {
+            last = Some(start);
+            lots.entry((start, group.cluster, group.size)).or_default().append(&mut group.records);
+        } else {
+            left.push(group);
         }
-        let key = (best.map_or(last.unwrap_or(0), |b| b.1), group.cluster, group.size);
-        found.entry(key).or_default().append(&mut records);
     }
-    found.into_iter().map(|((base, cluster, size), records)| (place(src, base, cluster, size), records)).collect()
+    left
 }
 
 /// A volume that starts at `base`, as far as it is known.
@@ -247,7 +276,7 @@ fn fits(src: &dyn Source, boot: &Boot, r: &Record) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Origin, Run};
+    use crate::model::{Hints, Origin, Run};
     use crate::ntfs_make::{self as make, Bag, Disk, MADE};
     use crate::ntfs_record::{reference, DATA, ROOT};
 
@@ -303,6 +332,54 @@ mod tests {
         assert_eq!(v.scan().paths(), ["Photos/b.txt"]);
     }
 
+    /// What a deep scan finds when no volume is left.
+    fn swept(v: &Disk) -> Bag {
+        let src = v.source();
+        let mut hints: Hints = Vec::new();
+        for at in (0..v.data.len() - 4096).step_by(512) {
+            if let Some(hint) = crate::ntfs::sniff(&v.data[at..at + 4096]) {
+                hints.push((hint, at as u64));
+            }
+        }
+        let mut bag = Bag::default();
+        crate::ntfs::harvest(&src, &hints, &[], &mut bag);
+        bag
+    }
+
+    /// The same volume in an odd place, with neither of its boot sectors.
+    fn homeless(cut: usize) -> (Disk, Vec<u8>) {
+        let base = 1_234_432;
+        let boot = Boot { base, sector: 512, cluster: 1024, record: 1024, sectors: 8191, mft: 16, mirror: 2000 };
+        let mut v = Disk::new(6 << 20, boot);
+        let photo = used(&mut v);
+        let end = (base + boot.bytes()) as usize;
+        v.data[base as usize..][..cut].iter_mut().for_each(|x| *x = 0);
+        v.data[end - 4096..].iter_mut().for_each(|x| *x = 0);
+        (v, photo)
+    }
+
+    #[test]
+    fn the_table_says_where_it_is() {
+        let (v, photo) = homeless(512);
+        let bag = swept(&v);
+        assert_eq!(bag.paths(), ["Photos/a.dat", "Photos/b.txt"]);
+        assert!(bag.content(&v.source(), "Photos/a.dat") == photo);
+    }
+
+    #[test]
+    fn the_copy_says_where_it_is() {
+        // The table's first 32 records are gone too.
+        let (v, photo) = homeless(16 * 1024 + 32 * 1024);
+        assert!(swept(&v).content(&v.source(), "Photos/a.dat") == photo);
+    }
+
+    #[test]
+    fn an_index_says_where_it_is() {
+        let (mut v, photo) = homeless(16 * 1024 + 32 * 1024);
+        v.put(2000, &[0u8; 4096]);
+        assert!(swept(&v).content(&v.source(), "Photos/a.dat") == photo);
+    }
+
     #[test]
     fn nothing_after_the_table() {
         let mut v = Disk::small();
@@ -310,7 +387,7 @@ mod tests {
         let src = v.source();
         assert!(after_table(&src, &Mft::open(&src, &v.boot).unwrap()).is_empty());
         let mut bag = Bag::default();
-        recover(&src, &Clues { tables: &[], starts: vec![u64::MAX], records: vec![1, 5 << 20, u64::MAX - 1] }, &mut bag);
+        recover(&src, &Clues { tables: &[], starts: vec![u64::MAX], records: vec![1, 5 << 20, u64::MAX - 1], indexes: vec![7] }, &mut bag);
         assert!(bag.files.is_empty());
     }
 }

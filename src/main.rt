@@ -34,6 +34,7 @@ mod ntfs_mft;
 mod ntfs_names;
 mod ntfs_parts;
 mod ntfs_record;
+mod ntfs_start;
 mod ntfs_tree;
 mod parts;
 mod platform;

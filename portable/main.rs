@@ -64,6 +64,8 @@ mod ntfs_names;
 mod ntfs_parts;
 #[path = "../src/ntfs_record.rt"]
 mod ntfs_record;
+#[path = "../src/ntfs_start.rt"]
+mod ntfs_start;
 #[path = "../src/ntfs_tree.rt"]
 mod ntfs_tree;
 #[path = "../src/parts.rt"]
