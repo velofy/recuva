@@ -3,10 +3,10 @@
 use crate::disk::{read_vec, Source};
 use crate::fat_boot::Geometry;
 use crate::fat_dir::{self, Entry};
-use crate::fat_space::Bits;
+use crate::fat_space::{infer, Bits};
 use crate::fat_table::{Pieces, Table};
 use crate::kernel::fit;
-use crate::model::{push_run, Found, Origin, Run, Sink};
+use crate::model::{push_run, Found, Health, Origin, Run, Sink};
 use std::collections::HashSet;
 
 /// The most that a folder can take: 65536 entries.
@@ -20,6 +20,12 @@ struct Folder {
     path: String,
 }
 
+/// A deleted entry, and the folder that it is in.
+struct Gone {
+    entry: Entry,
+    path: String,
+}
+
 pub struct Tree<'a> {
     src: &'a dyn Source,
     g: Geometry,
@@ -27,6 +33,8 @@ pub struct Tree<'a> {
     used: Bits,
     /// The first clusters of the folders that were read, so that none is read twice.
     seen: HashSet<u32>,
+    /// The deleted entries, which have to wait until all live files are known.
+    gone: Vec<Gone>,
 }
 
 /// Puts a name behind a path.
@@ -45,7 +53,7 @@ impl<'a> Tree<'a> {
     pub fn new(src: &'a dyn Source, g: &Geometry, sink: &mut dyn Sink) -> Tree<'a> {
         let mut table = Table::new(src, g);
         let used = table.used(sink);
-        Tree { src, g: g.clone(), table, used, seen: HashSet::new() }
+        Tree { src, g: g.clone(), table, used, seen: HashSet::new(), gone: Vec::new() }
     }
 
     /// The runs of a file's clusters. `most` cuts them at the end of the file.
@@ -86,7 +94,7 @@ impl<'a> Tree<'a> {
         fat_dir::label(&raw)
     }
 
-    /// Reports the files that the folders list.
+    /// Reports the files that the folders list, and keeps the deleted ones for `deleted`.
     pub fn live(&mut self, sink: &mut dyn Sink) {
         let mut todo: Vec<Folder> = vec![Folder { cluster: 0, path: String::new() }];
         self.seen.insert(self.g.root_cluster);
@@ -100,6 +108,7 @@ impl<'a> Tree<'a> {
             let raw = self.folder(folder.cluster);
             for e in fat_dir::parse(&raw, self.g.wide()) {
                 if e.deleted {
+                    self.gone.push(Gone { entry: e, path: folder.path.clone() });
                     continue;
                 }
                 if e.dir {
@@ -121,6 +130,35 @@ impl<'a> Tree<'a> {
         let (pieces, _) = self.table.chain(e.cluster, self.g.clusters(file.size));
         // All of the last cluster is in use, not just the file's part of it.
         file.runs = self.runs(&pieces, u64::MAX);
+        file
+    }
+    /// Reports the deleted files.
+    pub fn deleted(&mut self, sink: &mut dyn Sink) {
+        let gone = std::mem::take(&mut self.gone);
+        let total = gone.len();
+        for (i, old) in gone.into_iter().enumerate() {
+            if sink.stopped() {
+                return;
+            }
+            tick(sink, i, total);
+            if !old.entry.dir && old.entry.size > 0 && self.g.has(old.entry.cluster) {
+                sink.emit(self.deleted_file(old));
+            }
+        }
+    }
+
+    fn deleted_file(&self, old: Gone) -> Found {
+        let e = old.entry;
+        let mut file = Found::new(e.name, old.path, e.size as u64, self.g.kind, Origin::Deleted);
+        file.created = e.created;
+        file.modified = e.modified;
+        let layout = infer(e.cluster, self.g.clusters(file.size), &self.used);
+        file.runs = self.runs(&layout.pieces, file.size);
+        if layout.lost {
+            file.health = Health::Poor;
+        } else if layout.jumped {
+            file.health = Health::Partial;
+        }
         file
     }
 }
