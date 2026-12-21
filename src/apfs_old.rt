@@ -10,7 +10,7 @@ use crate::apfs_grade::{self as grade, Claims, Owner};
 use crate::apfs_node::{self as node, header, Node};
 use crate::apfs_records::{Inode, Records, PRIVATE};
 use crate::disk::Source;
-use crate::model::{Found, Origin, Sink};
+use crate::model::{Found, Health, Origin, Sink};
 use crate::ranges::Ranges;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -330,25 +330,26 @@ fn place_of(versions: &[Inode], at: usize) -> (u64, String) {
 /// Builds the versions of a file that the current tree doesn't have.
 fn versions(c: &Container, known: &Known, all: &[Inode], folders: &mut Folders, origin: Origin, out: &mut Vec<Candidate>) {
     let mut given: Vec<u64> = Vec::new();
-    for now in known.live.inodes_of(all[0].id).iter() {
-        let at = files::layout(&c.place, known.live.extents_of(now.stream), now.size, now.xid);
-        given.push(files::start(&at.runs));
+    let live = known.live.inodes_of(all[0].id);
+    for now in live.iter() {
+        given.push(files::body(&c.place, &known.live, None, now).mark());
     }
+    // A leaf that hasn't changed since is still part of the current tree.
+    let more = if live.is_empty() { None } else { Some(&known.live) };
     for (n, v) in all.iter().enumerate() {
-        if !v.is_file() || v.size == 0 || v.flags & TRUNCATING != 0 {
+        if !v.is_file() || v.flags & TRUNCATING != 0 {
             continue;
         }
-        let at = files::layout(&c.place, known.old.extents_of(v.stream), v.size, v.xid);
-        let start = files::start(&at.runs);
+        let body = files::body(&c.place, &known.old, more, v);
         // The same start means that it is the same file with fewer or more bytes.
-        if given.contains(&start) {
+        if body.is_empty() || given.contains(&body.mark()) {
             continue;
         }
-        given.push(start);
+        given.push(body.mark());
         let (parent, name) = place_of(all, n);
-        let file = files::build(v, &at, &name, folders.path(parent), origin);
+        let file = files::build(v, &body, &name, folders.path(parent), origin);
         let owner = Owner { volume: 0, stream: v.stream, cloned: v.cloned() };
-        out.push(Candidate { xid: v.xid, before: known.before, file, at, owner });
+        out.push(Candidate { xid: v.xid, before: known.before, file, at: body.at, owner });
         if given.len() > VERSIONS {
             return;
         }
@@ -411,7 +412,9 @@ fn report(src: &dyn Source, c: &Container, known: &mut [Known], seen: &HashSet<u
             return;
         }
         let verdict = claims.check(src, c, &f.at, f.owner);
-        f.file.health = grade::health(&verdict, f.file.size, f.at.missing);
+        if f.file.health == Health::Unknown {
+            f.file.health = grade::health(&verdict, f.file.size, f.at.missing);
+        }
         sink.emit(f.file);
     }
 }
