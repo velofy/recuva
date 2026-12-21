@@ -35,7 +35,7 @@ MB = 1 << 20
 SECTOR = 512
 LINUX = ["ext2", "ext3", "ext4", "ntfs", "ntfs3", "fat16", "fat32", "exfat"]
 MAC = ["apfs", "hfs", "mac-fat32", "mac-exfat"]
-SCENARIOS = ["deleted", "fragmented", "formatted", "wiped"]
+SCENARIOS = ["deleted", "fragmented", "formatted", "wiped", "overwritten"]
 # Folders that are deleted whole. A third of the other files is deleted one by one.
 FOLDERS = ["Photos/2024/Goa trip", "Documents/Taxes", "Documents/日本語", "Music/Phone", "Projects/app/level1", "Library/sizes"]
 
@@ -252,6 +252,24 @@ def fragmented(disk):
         disk.delete(at)
 
 
+def overwritten(disk):
+    """Like `deleted`, but the disk was nearly full and was used again, until a third of the files were damaged.
+
+    Where new files go is up to the driver: some start in the holes, others in space that was never used.
+    """
+    deleted(disk)
+    noise = Noise(f"{disk.volume.system}:new")
+    gone = [f for f in disk.files if disk.state[f["path"]] == "deleted"]
+    while True:
+        with disk.volume.mounted() as at:
+            if free(at) < 8 * MB:
+                return
+            disk.write_noise(at, noise, "Downloads", free(at) // 8, (20 << 10, 4 * MB), "new")
+        found = locate.locate(disk.volume.image, disk.root, [{"path": f["path"]} for f in gone])
+        if sum(1 for f in found if f["intact"] is False) * 3 >= len(gone):
+            return
+
+
 def formatted(disk):
     """The volume was used, some files were deleted, and then it was formatted again in the quick way."""
     deleted(disk)
@@ -337,7 +355,8 @@ def partition(image, system, size):
 
 def size_for(total, scenario):
     """A size in whole megabytes for the image, for a corpus of `total` bytes."""
-    need = total * 2.4
+    # When it is nearly full, new files have to take the place of deleted ones.
+    need = total * (1.25 if scenario == "overwritten" else 2.4)
     return max(64, int(need / MB) // 16 * 16) * MB
 
 
