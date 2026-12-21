@@ -1,1 +1,189 @@
 //! A small HTTP server for the interface, on the loopback address only.
+//!
+//! It takes what a browser sends to a program on the same machine, and refuses the rest:
+//! heads and bodies have a limit, and there are no chunked or compressed requests.
+
+/// The longest request head, and the longest body.
+pub const MAX_HEAD: usize = 16 * 1024;
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+pub struct Request {
+    pub method: String,
+    /// The path, decoded, without the query.
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    /// Header names are in lower case.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Whether the connection stays open after the reply.
+    pub keep: bool,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> &str {
+        for (k, v) in self.headers.iter() {
+            if k == name {
+                return v.as_str();
+            }
+        }
+        ""
+    }
+
+    /// A value of the query, or an empty string.
+    pub fn arg(&self, name: &str) -> &str {
+        for (k, v) in self.query.iter() {
+            if k == name {
+                return v.as_str();
+            }
+        }
+        ""
+    }
+
+    pub fn num(&self, name: &str) -> u64 {
+        self.arg(name).parse::<u64>().unwrap_or(0)
+    }
+
+    pub fn cookie(&self, name: &str) -> &str {
+        for part in self.header("cookie").split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k == name {
+                    return v;
+                }
+            }
+        }
+        ""
+    }
+}
+
+fn hex(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes `%XX`, and `+` as a space if `plus`. Bytes that aren't UTF-8 are replaced.
+pub fn decode(s: &str, plus: bool) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c == b'%' && i + 1 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i]), hex(b[i + 1])) {
+                out.push(h * 16 + l);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(if c == b'+' && plus { b' ' } else { c });
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Where the head ends, just past its blank line.
+pub fn head_end(b: &[u8]) -> Option<usize> {
+    let mut i = 3usize;
+    while i < b.len() {
+        if b[i] == b'\n' && b[i - 1] == b'\r' && b[i - 2] == b'\n' && b[i - 3] == b'\r' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reads a request's head. Gives the length of its body too, or the status to refuse it with.
+pub fn parse(head: &[u8]) -> Result<(Request, usize), u16> {
+    let text = match std::str::from_utf8(head) {
+        Ok(t) => t,
+        Err(_) => return Err(400),
+    };
+    let mut lines = text.split("\r\n");
+    let first: Vec<&str> = lines.next().unwrap_or("").split(' ').collect();
+    if first.len() != 3 || !first[1].starts_with('/') {
+        return Err(400);
+    }
+    if first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0" {
+        return Err(505);
+    }
+    let mut out = Request { method: first[0].to_string(), ..Request::default() };
+    let (path, query) = first[1].split_once('?').unwrap_or((first[1], ""));
+    out.path = decode(path, false);
+    for pair in query.split('&') {
+        if !pair.is_empty() {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            out.query.push((decode(k, true), decode(v, true)));
+        }
+    }
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = match line.split_once(':') {
+            Some(x) => x,
+            None => return Err(400),
+        };
+        // A space here is how one request is hidden in another.
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c.is_control()) || out.headers.len() >= 100 {
+            return Err(400);
+        }
+        out.headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
+    }
+    if !out.header("transfer-encoding").is_empty() {
+        return Err(501);
+    }
+    let mut length = 0usize;
+    let mut lengths = 0u32;
+    for (k, v) in out.headers.iter() {
+        if k == "content-length" {
+            lengths += 1;
+            length = match v.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => return Err(400),
+            };
+        }
+    }
+    if lengths > 1 {
+        return Err(400);
+    }
+    if length > MAX_BODY {
+        return Err(413);
+    }
+    out.keep = first[2] == "HTTP/1.1" && !out.header("connection").eq_ignore_ascii_case("close");
+    Ok((out, length))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request() {
+        let text = b"GET /api/a%20b?q=caf%C3%A9+au&x HTTP/1.1\r\nHost: 127.0.0.1:1\r\nCookie: a=1; t=xyz\r\nContent-Length: 3\r\n\r\nabc";
+        let end = head_end(text).unwrap();
+        assert_eq!(&text[end..], b"abc");
+        let (r, body) = parse(&text[..end]).unwrap();
+        assert_eq!((r.method.as_str(), r.path.as_str(), body, r.keep), ("GET", "/api/a b", 3, true));
+        assert_eq!((r.arg("q"), r.arg("x"), r.arg("y")), ("caf\u{e9} au", "", ""));
+        assert_eq!((r.header("host"), r.cookie("t"), r.cookie("z")), ("127.0.0.1:1", "xyz", ""));
+    }
+
+    #[test]
+    fn refusals() {
+        let status = |s: &str| parse(s.as_bytes()).err().unwrap_or(0);
+        assert_eq!(status("GET /\r\n\r\n"), 400);
+        assert_eq!(status("GET http://x/ HTTP/1.1\r\n\r\n"), 400);
+        assert_eq!(status("GET / HTTP/2\r\n\r\n"), 505);
+        assert_eq!(status("GET / HTTP/1.1\r\nA : b\r\n\r\n"), 400);
+        assert_eq!(status("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"), 501);
+        assert_eq!(status("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"), 400);
+        assert_eq!(status("POST / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n"), 413);
+        assert!(head_end(b"GET / HTTP/1.1\r\nHost: x\r\n").is_none());
+        assert_eq!(decode("%zz%4", false), "%zz%4");
+    }
+}
