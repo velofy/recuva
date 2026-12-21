@@ -54,10 +54,9 @@ def same_length(a, at, b, bt, most):
         elif step > SECTOR or n > SECTOR:
             step = max(SECTOR, n // 4)
         else:
+            # `b` can end first, at the end of the image.
             x, y = a[at + done : at + done + n], b[bt + done : bt + done + n]
-            while done < most and x and x[0] == y[0]:
-                x, y, done = x[1:], y[1:], done + 1
-            break
+            return done + next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
     return done
 
 
