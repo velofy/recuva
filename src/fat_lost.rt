@@ -7,8 +7,11 @@
 use crate::disk::{read_vec, Source};
 use crate::fat_boot::{self, Geometry};
 use crate::fat_dir;
+use crate::fat_space::{Bits, Grid};
+use crate::fat_table::Table;
 use crate::fat_tree::Tree;
 use crate::model::{Found, FsKind, Hint, Hints, Sink, Volume};
+use crate::ranges::Ranges;
 use std::collections::{HashMap, HashSet};
 
 /// The most folders to look at.
@@ -55,6 +58,8 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
     if starts.is_empty() {
         return;
     }
+    // The clusters that files have now, as ranges of the source.
+    let mut used: Vec<(u64, u64)> = Vec::new();
     for vol in vols.iter() {
         if sink.stopped() {
             return;
@@ -63,6 +68,11 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
             continue;
         }
         let Some(g) = fat_boot::open(src, vol.base, u64::MAX) else { continue };
+        if !vol.lost {
+            // What is before the clusters was written by the format.
+            used.push((g.base, g.grid.data.saturating_sub(g.base)));
+            Table::new(src, &g).used(sink).ranges(&g.grid, &mut used);
+        }
         let mine: Vec<Start> = starts.iter().filter(|s| fits(s, &g)).copied().collect();
         if mine.is_empty() {
             continue;
@@ -78,6 +88,52 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
             rebuild(&mut tree, &left, sink);
         }
     }
+    let used = Ranges::build(used);
+    while let Some(grid) = infer_grid(&starts, src.size()) {
+        if sink.stopped() {
+            return;
+        }
+        let g = Geometry::of_grid(grid);
+        let mine: Vec<Start> = starts.iter().filter(|s| fits(s, &g)).copied().collect();
+        starts.retain(|s| !fits(s, &g));
+        let mut tree = Tree::old(src, &g, Bits::from_ranges(&grid, &used));
+        rebuild(&mut tree, &mine, sink);
+    }
+}
+
+/// Works out where the clusters of a volume were whose boot sector is gone. Two folders
+/// are enough: the distance between them and the difference of their numbers give the
+/// size of a cluster, and that gives the place of the first one. The answer that the most
+/// folders agree on is the right one.
+fn infer_grid(starts: &[Start], size: u64) -> Option<Grid> {
+    let mut votes: HashMap<(u64, u64), (u32, u32)> = HashMap::new();
+    for s in starts.iter() {
+        let mut cluster = 512u64;
+        while cluster <= 256 * 1024 {
+            let before = (s.own as u64).saturating_sub(2).saturating_mul(cluster);
+            if let Some(data) = s.off.checked_sub(before) {
+                // Folders from two copies of a volume have the same numbers.
+                let vote = votes.entry((cluster, data)).or_insert((0, 0));
+                if vote.1 != s.own {
+                    *vote = (vote.0 + 1, s.own);
+                }
+            }
+            cluster *= 2;
+        }
+    }
+    let mut best: Option<((u64, u64), u32)> = None;
+    for (key, vote) in votes.iter() {
+        let better = match best {
+            None => true,
+            Some((k, n)) => vote.0 > n || (vote.0 == n && *key < k),
+        };
+        if vote.0 >= 2 && better {
+            best = Some((*key, vote.0));
+        }
+    }
+    let ((cluster, data), _) = best?;
+    let count = (size.saturating_sub(data) / cluster).min(0x0FFF_FFF5) as u32;
+    Some(Grid { data, cluster, count })
 }
 
 /// Whether a folder is where its own number says, in a volume.
@@ -198,6 +254,29 @@ mod tests {
         assert!(read(&src, get("IMG_0003.BIN")) == noise(3, 2500));
         // The third took the start of the second.
         assert!(get("IMG_0002.BIN").health != Health::Unknown);
+    }
+
+    #[test]
+    fn another_format_leaves_them_too() {
+        // The card had clusters of 1024 bytes, and has clusters of 4096 now.
+        let old = used_card();
+        let mut card = Card::new(32, 8, 9000);
+        let from = old.g.grid.data as usize;
+        let to = old.disk.len().min(card.disk.len());
+        card.disk[from + 4096..to].copy_from_slice(&old.disk[from + 4096..to]);
+        assert_ne!(card.g.grid.data, old.g.grid.data);
+        let src = Memory { data: card.disk.clone() };
+        let vol = probe(&src, 0, src.size()).unwrap();
+        let mut hints = sweep(&card.disk);
+        hints.retain(|h| h.0 == Hint::FatDir);
+        assert_eq!(hints.len(), 3);
+        let mut sink = Kept { files: Vec::new() };
+        harvest(&src, &hints, &[vol], &mut sink);
+        assert_eq!(sink.files.len(), 4);
+        let get = |name: &str| sink.files.iter().find(|f| f.name == name).unwrap();
+        assert!(read(&src, get("IMG_0001.BIN")) == noise(1, 3000));
+        assert!(read(&src, get("a letter.bin")) == noise(4, 900));
+        assert_eq!(get("IMG_0001.BIN").path, "DCIM/100CANON");
     }
 
     #[test]

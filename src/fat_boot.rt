@@ -34,6 +34,26 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    /// A volume of which only the clusters are known.
+    pub fn of_grid(grid: Grid) -> Geometry {
+        Geometry {
+            kind: FsKind::Fat32,
+            base: grid.data,
+            len: grid.cluster.saturating_mul(grid.count as u64),
+            sector: 512,
+            grid,
+            table: grid.data,
+            table_len: 0,
+            tables: 1,
+            active: None,
+            media: 0xF8,
+            root: grid.data,
+            root_len: 0,
+            root_cluster: 2,
+            label: String::new(),
+        }
+    }
+
     pub fn wide(&self) -> bool {
         self.kind == FsKind::Fat32
     }
