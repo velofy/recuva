@@ -1,0 +1,760 @@
+//! MP4 and its family (ISO 14496-12, QuickTime): MOV, M4V, M4A, 3GP.
+//!
+//! A file is a chain of boxes. The `moov` box has the tables that say where each video frame
+//! and each piece of sound is in the `mdat` box, so they also say what has to be there.
+
+use crate::kernel::{be16, be32, be64, u8_at};
+use crate::join::{Step, Walk};
+use crate::moof::Setup;
+use crate::tape::Window;
+use crate::text::utf8;
+
+pub const FTYP: u32 = 0x6674_7970;
+pub const MOOV: u32 = 0x6D6F_6F76;
+pub const MDAT: u32 = 0x6D64_6174;
+pub const MOOF: u32 = 0x6D6F_6F66;
+const WIDE: u32 = 0x7769_6465;
+const FREE: u32 = 0x6672_6565;
+const SKIP: u32 = 0x736B_6970;
+const STYP: u32 = 0x7374_7970;
+const PNOT: u32 = 0x706E_6F74;
+const UUID: u32 = 0x7575_6964;
+/// Seconds from 1904 to 1970.
+const EPOCH: u64 = 2_082_844_800;
+const MAX_MOOV: u64 = 128 * 1024 * 1024;
+const MAX_SAMPLES: usize = 6_000_000;
+
+fn code(name: &[u8; 4]) -> u32 {
+    be32(name, 0)
+}
+
+/// Whether a file of this kind starts here.
+pub fn starts(b: &[u8]) -> bool {
+    let size = be32(b, 0) as usize;
+    match be32(b, 4) {
+        FTYP => {
+            if size < 16 || size > 1024 || size % 4 != 0 || !printable(be32(b, 8)) || of_an_image(b) {
+                return false;
+            }
+            let next = be32(b, size + 4);
+            top_level(next) && next != FTYP
+        }
+        MOOV => (be32(b, 8) == 108 || be32(b, 8) == 120) && be32(b, 12) == code(b"mvhd"),
+        WIDE => size == 8 && be32(b, 12) == MDAT,
+        MDAT => size == 1 && be32(b, 8) < 256 && be64(b, 8) > 16 || size > 4096,
+        _ => false,
+    }
+}
+
+/// Whether the brands say that this is a picture, which `carve_image` rebuilds.
+fn of_an_image(b: &[u8]) -> bool {
+    matches!(
+        &b[8..12],
+        b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"hevm" | b"hevs" | b"mif1" | b"msf1" | b"miaf" | b"avif" | b"avis" | b"crx " | b"jxl "
+    )
+}
+
+fn printable(kind: u32) -> bool {
+    kind.to_be_bytes().iter().all(|x| (0x20..0x7F).contains(x) || *x == 0xA9)
+}
+
+/// The boxes that a file has at its top level.
+fn top_level(kind: u32) -> bool {
+    matches!(kind, FTYP | MOOV | MDAT | MOOF | WIDE | FREE | SKIP | STYP | PNOT | UUID)
+        || matches!(
+            &kind.to_be_bytes(),
+            b"meta" | b"mfra" | b"sidx" | b"ssix" | b"emsg" | b"prft" | b"udta" | b"PICT" | b"junk" | b"pdin" | b"bloc" | b"beam"
+        )
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Atom {
+    pub kind: u32,
+    pub at: u64,
+    /// The size of its header: 8, or 16 if its size has 64 bits.
+    pub head: u64,
+    pub size: u64,
+}
+
+impl Atom {
+    pub fn end(&self) -> u64 {
+        self.at.saturating_add(self.size)
+    }
+}
+
+/// Reads the header of a top-level box. A box may say that it goes on to the end of the file,
+/// which gives a size of 0.
+pub fn atom(w: &mut Window, at: u64) -> Option<Atom> {
+    let b = w.at(at, 16);
+    let (small, kind, large) = (be32(b, 0) as u64, be32(b, 4), be64(b, 8));
+    if !top_level(kind) || at.saturating_add(8) > w.len() {
+        return None;
+    }
+    let (head, size) = if small == 1 { (16, large) } else { (8, small) };
+    if size != 0 && (size < head || at.saturating_add(size) > w.len()) {
+        return None;
+    }
+    if size == 0 && kind != MDAT {
+        return None;
+    }
+    Some(Atom { kind, at, head, size })
+}
+
+/// Reads the chain of top-level boxes from `at`, until something else comes or another file starts.
+pub fn chain(w: &mut Window, from: u64) -> Vec<Atom> {
+    let mut out: Vec<Atom> = Vec::new();
+    let mut at = from;
+    while let Some(a) = atom(w, at) {
+        if at > 0 && matches!(a.kind, FTYP | PNOT) {
+            break;
+        }
+        out.push(a);
+        at = a.end();
+        if a.size == 0 || out.len() >= 1_000_000 {
+            break;
+        }
+    }
+    out
+}
+
+/// How a sample's first bytes can be checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Codec {
+    /// H.264 and HEVC: units that each have their length in this many bytes, up to the sample's end.
+    Nal(u8),
+    Prores,
+    Jpeg,
+    /// MPEG-4 part 2, which has start codes.
+    Visual,
+    /// AV1: units with a header, their length and their content.
+    Av1,
+    /// AAC and ALAC frames start with an element's number and end with the end mark.
+    Aac,
+    /// Nothing to check.
+    Opaque,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub at: u64,
+    pub size: u32,
+    pub track: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub video: bool,
+    pub audio: bool,
+    pub codec: Codec,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Movie {
+    pub tracks: Vec<Track>,
+    /// Every sample, in the file's order. A chunk of samples of one size counts as one.
+    pub samples: Vec<Sample>,
+    pub created: i64,
+    pub title: String,
+}
+
+/// The boxes in `b`, as their kind and where their content starts and ends. `None` if they don't
+/// fill it.
+pub fn inside(b: &[u8], from: usize, to: usize) -> Option<Vec<(u32, usize, usize)>> {
+    let mut out: Vec<(u32, usize, usize)> = Vec::new();
+    let mut at = from;
+    while at + 8 <= to {
+        let small = be32(b, at) as u64;
+        let (head, size) = if small == 1 { (16u64, be64(b, at + 8)) } else { (8u64, small) };
+        // QuickTime ends some lists with a zero.
+        if size == 0 && to - at <= 12 {
+            break;
+        }
+        if size < head || size > (to - at) as u64 {
+            return None;
+        }
+        out.push((be32(b, at + 4), at + head as usize, at + size as usize));
+        at += size as usize;
+    }
+    if to - at < 8 || be32(b, at) == 0 { Some(out) } else { None }
+}
+
+fn child(b: &[u8], of: (usize, usize), name: &[u8; 4]) -> Option<(usize, usize)> {
+    for (kind, from, to) in inside(b, of.0, of.1)? {
+        if kind == code(name) {
+            return Some((from, to));
+        }
+    }
+    None
+}
+
+/// A walk over the boxes inside a `moov` box, to find where a gap cuts it.
+#[derive(Clone)]
+pub struct Tree {
+    at: u64,
+    ends: Vec<u64>,
+}
+
+impl Tree {
+    pub fn new(a: &Atom) -> Tree {
+        Tree { at: a.at + a.head, ends: vec![a.end()] }
+    }
+}
+
+impl Walk for Tree {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        while self.ends.last().is_some_and(|end| self.at >= *end) {
+            self.ends.pop();
+        }
+        let end = match self.ends.last() {
+            Some(end) => *end,
+            None => return Step::End,
+        };
+        let b = w.at(self.at, 8);
+        let (size, kind) = (be32(b, 0) as u64, be32(b, 4));
+        if size < 8 || self.at + size > end || !printable(kind) {
+            return Step::Bad;
+        }
+        if matches!(&kind.to_be_bytes(), b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf") {
+            self.ends.push(self.at + size);
+            self.at += 8;
+        } else {
+            self.at += size;
+        }
+        Step::More
+    }
+}
+
+/// Reads a `moov` box. `None` if it is broken.
+pub fn movie(w: &mut Window, a: &Atom) -> Option<Movie> {
+    if a.kind != MOOV || a.size < 16 || a.size > MAX_MOOV {
+        return None;
+    }
+    let b = w.tape.vec(a.at, a.size as usize);
+    let mut out = Movie::default();
+    let mut any = false;
+    for (kind, from, to) in inside(&b, a.head as usize, b.len())? {
+        match &kind.to_be_bytes() {
+            b"mvhd" => {
+                let t = if u8_at(&b, from) == 1 { be64(&b, from + 4) } else { be32(&b, from + 4) as u64 };
+                out.created = if t > EPOCH && t < EPOCH * 3 { (t - EPOCH) as i64 } else { 0 };
+                any = true;
+            }
+            b"trak" => track(&b, (from, to), &mut out)?,
+            b"udta" => {
+                if let Some(t) = title(&b, (from, to)) {
+                    out.title = t;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !any {
+        return None;
+    }
+    out.samples.sort_by(|x, y| x.at.cmp(&y.at));
+    Some(out)
+}
+
+/// Whether the file's `moov` box says that the tables come in fragments after it.
+pub fn in_fragments(w: &mut Window) -> bool {
+    let mut at = 0u64;
+    while let Some(a) = atom(w, at) {
+        if a.kind == MOOV && a.size < MAX_MOOV {
+            let b = w.tape.vec(a.at, a.size as usize);
+            return inside(&b, a.head as usize, b.len()).is_some_and(|all| all.iter().any(|x| x.0 == code(b"mvex")));
+        }
+        if a.kind == MDAT || a.size == 0 {
+            return false;
+        }
+        at = a.end();
+    }
+    false
+}
+
+/// The tracks of a movie in fragments: their numbers, codecs and usual sample sizes.
+pub fn setup(w: &mut Window, a: &Atom) -> Option<Vec<Setup>> {
+    if a.size > MAX_MOOV {
+        return None;
+    }
+    let b = w.tape.vec(a.at, a.size as usize);
+    let mut out: Vec<Setup> = Vec::new();
+    let all = inside(&b, a.head as usize, b.len())?;
+    for (kind, from, to) in all.iter().copied() {
+        if kind == code(b"trak") {
+            let tkhd = child(&b, (from, to), b"tkhd")?.0;
+            let id = be32(&b, tkhd + if u8_at(&b, tkhd) == 1 { 20 } else { 12 });
+            let mut one = Movie::default();
+            track(&b, (from, to), &mut one)?;
+            out.push(Setup { id, codec: one.tracks[0].codec, size: 0 });
+        }
+    }
+    let mvex = all.iter().find(|x| x.0 == code(b"mvex"))?;
+    for (kind, from, _) in inside(&b, mvex.1, mvex.2)? {
+        if kind == code(b"trex") {
+            for t in out.iter_mut().filter(|t| t.id == be32(&b, from + 4)) {
+                t.size = be32(&b, from + 16);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The title that iTunes and ffmpeg write.
+fn title(b: &[u8], udta: (usize, usize)) -> Option<String> {
+    let meta = child(b, udta, b"meta")?;
+    let list = child(b, (meta.0 + 4, meta.1), b"ilst")?;
+    let name = child(b, list, &[0xA9, b'n', b'a', b'm'])?;
+    let data = child(b, name, b"data")?;
+    b.get(data.0 + 8..data.1).map(utf8)
+}
+
+fn track(b: &[u8], trak: (usize, usize), out: &mut Movie) -> Option<()> {
+    let mdia = child(b, trak, b"mdia")?;
+    let hdlr = child(b, mdia, b"hdlr")?;
+    let kind = be32(b, hdlr.0 + 8);
+    let minf = child(b, mdia, b"minf")?;
+    let stbl = child(b, minf, b"stbl")?;
+    let stsd = child(b, stbl, b"stsd")?;
+    let (video, audio) = (kind == code(b"vide"), kind == code(b"soun"));
+    let codec = codec(b, stsd, video);
+    let number = out.tracks.len() as u16;
+    out.tracks.push(Track { video, audio, codec });
+    samples(b, stbl, number, &mut out.samples)
+}
+
+fn codec(b: &[u8], stsd: (usize, usize), video: bool) -> Codec {
+    let entry = stsd.0 + 8;
+    let end = stsd.1.min(entry.saturating_add(be32(b, entry) as usize));
+    match &be32(b, entry + 4).to_be_bytes() {
+        b"avc1" | b"avc2" | b"avc3" | b"avc4" | b"dva1" | b"dvav" => match child(b, (entry + 86, end), b"avcC") {
+            Some((from, _)) => Codec::Nal((u8_at(b, from + 4) & 3) + 1),
+            None => Codec::Nal(4),
+        },
+        b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => match child(b, (entry + 86, end), b"hvcC") {
+            Some((from, _)) => Codec::Nal((u8_at(b, from + 21) & 3) + 1),
+            None => Codec::Nal(4),
+        },
+        b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Codec::Prores,
+        b"jpeg" | b"mjpa" | b"AVDJ" => Codec::Jpeg,
+        b"mp4v" if video => Codec::Visual,
+        b"av01" => Codec::Av1,
+        b"mp4a" if !video && is_aac(b.get(entry..end).unwrap_or(&[])) => Codec::Aac,
+        b"alac" if !video => Codec::Aac,
+        _ => Codec::Opaque,
+    }
+}
+
+/// Whether a sample entry describes plain AAC. It could be MP3, or the newer USAC.
+fn is_aac(entry: &[u8]) -> bool {
+    let at = match entry.windows(4).position(|x| x == b"esds") {
+        Some(at) => at + 8,
+        None => return false,
+    };
+    // Descriptors inside each other: a tag, a length of up to four bytes, the content.
+    let open = |at: usize| {
+        let mut at = at + 1;
+        let mut i = 0;
+        while i < 3 && u8_at(entry, at) >= 0x80 {
+            at += 1;
+            i += 1;
+        }
+        at + 1
+    };
+    let config = open(at) + 3;
+    let coder = open(config);
+    let special = coder + 13;
+    if u8_at(entry, at) != 3 || u8_at(entry, config) != 4 || u8_at(entry, special) != 5 {
+        return false;
+    }
+    let kind = u8_at(entry, open(special)) >> 3;
+    matches!(u8_at(entry, coder), 0x40 | 0x66..=0x68) && kind < 31
+}
+
+/// Reads the four tables that place a track's samples.
+fn samples(b: &[u8], stbl: (usize, usize), track: u16, out: &mut Vec<Sample>) -> Option<()> {
+    let (offsets, wide) = match child(b, stbl, b"stco") {
+        Some(t) => (t, false),
+        None => (child(b, stbl, b"co64")?, true),
+    };
+    let chunks = be32(b, offsets.0 + 4) as usize;
+    let each = if wide { 8 } else { 4 };
+    if chunks > offsets.1.saturating_sub(offsets.0 + 8) / each {
+        return None;
+    }
+    if chunks == 0 {
+        return Some(());
+    }
+    let map = child(b, stbl, b"stsc")?;
+    let maps = be32(b, map.0 + 4) as usize;
+    if maps == 0 || maps > map.1.saturating_sub(map.0 + 8) / 12 {
+        return None;
+    }
+    let (sizes, bits) = match child(b, stbl, b"stsz") {
+        Some(t) => (t, 32usize),
+        None => {
+            let t = child(b, stbl, b"stz2")?;
+            (t, u8_at(b, t.0 + 7) as usize)
+        }
+    };
+    let one = if bits == 32 { be32(b, sizes.0 + 4) } else { 0 };
+    let count = be32(b, sizes.0 + 8) as usize;
+    if !matches!(bits, 4 | 8 | 16 | 32) || (one == 0 && count > sizes.1.saturating_sub(sizes.0 + 12).saturating_mul(8) / bits) {
+        return None;
+    }
+    let (mut entry, mut sample) = (0usize, 0usize);
+    for chunk in 0..chunks {
+        while entry + 1 < maps && be32(b, map.0 + 8 + (entry + 1) * 12) as usize <= chunk + 1 {
+            entry += 1;
+        }
+        let per = be32(b, map.0 + 8 + entry * 12 + 4) as usize;
+        let n = per.min(count - sample);
+        let o = offsets.0 + 8 + chunk * each;
+        let mut at = if wide { be64(b, o) } else { be32(b, o) as u64 };
+        if one > 0 {
+            let size = (n as u64).saturating_mul(one as u64).min(u32::MAX as u64) as u32;
+            out.push(Sample { at, size, track });
+            sample += n;
+        } else {
+            for _ in 0..n {
+                let o = sizes.0 + 12;
+                let size = match bits {
+                    32 => be32(b, o + sample * 4),
+                    16 => be16(b, o + sample * 2) as u32,
+                    8 => u8_at(b, o + sample) as u32,
+                    _ => ((u8_at(b, o + sample / 2) >> (4 - 4 * (sample % 2))) & 15) as u32,
+                };
+                out.push(Sample { at, size, track });
+                at = at.saturating_add(size as u64);
+                sample += 1;
+            }
+        }
+        if out.len() > MAX_SAMPLES {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Whether a sample is where the tables say. `None` if its codec can't tell.
+pub fn fits(w: &mut Window, s: &Sample, codec: Codec) -> Option<bool> {
+    let end = s.at.saturating_add(s.size as u64);
+    if s.size < 4 {
+        return None;
+    }
+    if end > w.len() {
+        return Some(false);
+    }
+    match codec {
+        Codec::Nal(bytes) => {
+            let n = bytes as u64;
+            let mut at = s.at;
+            while at < end {
+                let b = w.at(at, 5);
+                let len = (be32(b, 0) >> (8 * (4 - bytes as u32).min(3))) as u64;
+                // The first bit of a unit is always 0.
+                if len == 0 || u8_at(b, bytes as usize) & 0x80 != 0 || at + n + len > end {
+                    return Some(false);
+                }
+                at += n + len;
+            }
+            Some(true)
+        }
+        Codec::Prores => {
+            let b = w.at(s.at, 8);
+            Some(be32(b, 4) == code(b"icpf") && be32(b, 0) <= s.size)
+        }
+        Codec::Jpeg => Some(w.be32(s.at) >> 8 == 0xFF_D8FF),
+        Codec::Visual => Some(w.be32(s.at) >> 8 == 1),
+        Codec::Av1 => {
+            let mut at = s.at;
+            while at < end {
+                let b = w.at(at, 10);
+                let head = 1 + (b[0] >> 2 & 1) as usize;
+                if b[0] & 0x81 != 0 || b[0] >> 3 == 0 {
+                    return Some(false);
+                }
+                // The last unit may leave its length out.
+                if b[0] & 2 == 0 {
+                    return Some(at > s.at);
+                }
+                let (mut len, mut i) = (0u64, 0usize);
+                while i < 5 {
+                    let x = b[head + i];
+                    len |= ((x & 0x7F) as u64) << (7 * i);
+                    i += 1;
+                    if x < 0x80 {
+                        break;
+                    }
+                }
+                at += (head + i) as u64 + len;
+            }
+            Some(at == end)
+        }
+        Codec::Aac => {
+            let first = w.u8(s.at) >> 5;
+            let last = w.be16(end - 2) as u32;
+            let tail = last >> last.trailing_zeros().min(8);
+            Some((first < 2 || first == 6 || first == 4) && tail & 7 == 7)
+        }
+        Codec::Opaque => None,
+    }
+}
+
+/// Whether all of a sample's bytes could be its codec's, for the samples next to a gap. Slower
+/// than `fits`, and it only finds what the codec never writes.
+pub fn clean(w: &mut Window, s: &Sample, codec: Codec) -> bool {
+    if s.size > 64 * 1024 * 1024 {
+        return true;
+    }
+    let b = w.tape.vec(s.at, s.size as usize);
+    match codec {
+        Codec::Nal(bytes) => {
+            // Inside a unit, two zeros are followed by 3 or more.
+            let mut at = bytes as usize;
+            while at + 2 < b.len() {
+                let mut len = 0usize;
+                for x in b[at - bytes as usize..at].iter() {
+                    len = len * 256 + *x as usize;
+                }
+                let end = at.saturating_add(len).min(b.len());
+                if b[at..end].windows(3).any(|x| x[0] == 0 && x[1] == 0 && x[2] < 3) {
+                    return false;
+                }
+                at = end + bytes as usize;
+            }
+            true
+        }
+        Codec::Jpeg => {
+            // In the coded data, 0xFF is followed by 0 or a restart mark.
+            let from = match b.windows(2).position(|x| x == [0xFF, 0xDA]) {
+                Some(at) => at + 2,
+                None => return false,
+            };
+            let to = match b.windows(2).rposition(|x| x == [0xFF, 0xD9]) {
+                Some(at) if at > from => at,
+                _ => return false,
+            };
+            b[from..to].windows(2).all(|x| x[0] != 0xFF || matches!(x[1], 0 | 0xD0..=0xD7 | 0xFF))
+        }
+        Codec::Prores => slices(&b),
+        _ => true,
+    }
+}
+
+/// Checks the slices of a ProRes frame against its table of their sizes.
+fn slices(b: &[u8]) -> bool {
+    let mut at = 8 + be16(b, 8) as usize;
+    let mut pictures = 0;
+    while at + 8 < b.len() && pictures < 2 && u8_at(b, at) >> 3 >= 8 {
+        let size = be32(b, at + 1) as usize;
+        let count = be16(b, at + 5) as usize;
+        let table = at + (u8_at(b, at) >> 3) as usize;
+        let mut slice = table + count * 2;
+        for i in 0..count {
+            let len = be16(b, table + i * 2) as usize;
+            let head = (u8_at(b, slice) >> 3) as usize;
+            let planes = be16(b, slice + 2) as usize + be16(b, slice + 4) as usize;
+            if !(6..=8).contains(&head) || !(1..=224).contains(&u8_at(b, slice + 1)) || head + planes > len {
+                return false;
+            }
+            slice += len;
+        }
+        if slice > at.saturating_add(size) || size > b.len() {
+            return false;
+        }
+        at += size.max(8);
+        pictures += 1;
+    }
+    pictures > 0
+}
+
+/// The extension that fits the brand and the tracks.
+pub fn extension(brand: &[u8], m: &Movie) -> &'static str {
+    let sound_only = m.tracks.iter().any(|t| t.audio) && !m.tracks.iter().any(|t| t.video);
+    if brand.starts_with(b"qt") || brand.is_empty() {
+        return "mov";
+    }
+    if brand.starts_with(b"M4A") || brand.starts_with(b"M4B") {
+        return "m4a";
+    }
+    if brand.starts_with(b"M4V") {
+        return "m4v";
+    }
+    if brand.starts_with(b"3g2") {
+        return "3g2";
+    }
+    if brand.starts_with(b"3g") {
+        return "3gp";
+    }
+    if sound_only { "m4a" } else { "mp4" }
+}
+
+/// A small movie for tests: H.264 samples of `size` bytes, with the tables that fit them.
+#[cfg(test)]
+pub mod sample {
+    fn put(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn words(all: &[u32]) -> Vec<u8> {
+        all.iter().flat_map(|x| x.to_be_bytes()).collect()
+    }
+
+    /// The samples, in chunks of two: each is one unit with its length before it.
+    pub fn media(count: u32, size: u32) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut x = 1u32;
+        for _ in 0..count {
+            out.extend_from_slice(&(size - 4).to_be_bytes());
+            out.push(0x65);
+            for _ in 5..size {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                out.push((x >> 16) as u8);
+            }
+        }
+        out
+    }
+
+    pub fn moov(at: u32, count: u32, size: u32) -> Vec<u8> {
+        let mut head = words(&[0, 3_786_825_600, 0, 1000, 5000]);
+        head.resize(100, 0);
+        let mut entry = vec![0u8; 78];
+        entry.extend(put(b"avcC", &[1, 100, 0, 31, 0xFF, 0xE0, 0]));
+        let mut stsd = words(&[0, 1]);
+        stsd.extend(put(b"avc1", &entry));
+        let chunks: Vec<u32> = (0..count.div_ceil(2)).map(|i| at + i * 2 * size).collect();
+        let mut stbl = put(b"stsd", &stsd);
+        stbl.extend(put(b"stsc", &words(&[0, 1, 1, 2, 1])));
+        let mut sizes = vec![0, 0, count];
+        sizes.resize(3 + count as usize, size);
+        stbl.extend(put(b"stsz", &words(&sizes)));
+        let mut stco = vec![0, chunks.len() as u32];
+        stco.extend(chunks);
+        stbl.extend(put(b"stco", &words(&stco)));
+        let mut hdlr = words(&[0, 0]);
+        hdlr.extend_from_slice(b"vide");
+        hdlr.resize(25, 0);
+        let mut mdia = put(b"hdlr", &hdlr);
+        mdia.extend(put(b"minf", &put(b"stbl", &stbl)));
+        let mut all = put(b"mvhd", &head);
+        all.extend(put(b"trak", &put(b"mdia", &mdia)));
+        put(b"moov", &all)
+    }
+
+    /// A `moov` box that leaves the tables to the fragments.
+    pub fn empty_moov() -> Vec<u8> {
+        let mut head = words(&[0, 3_786_825_600, 0, 1000, 0]);
+        head.resize(100, 0);
+        let mut out = put(b"mvhd", &head);
+        let whole = moov(0, 0, 0);
+        let mut trak = put(b"tkhd", &words(&[0, 0, 0, 1, 0, 0]));
+        trak.extend_from_slice(&whole[8 + 108 + 8..]);
+        out.extend(put(b"trak", &trak));
+        out.extend(put(b"mvex", &put(b"trex", &words(&[0, 1, 1, 0, 0, 0]))));
+        put(b"moov", &out)
+    }
+
+    /// A `moof` box with one track fragment. `trun` is the content of its last box, after the flags.
+    pub fn fragment(number: u32, trun: &[u32]) -> Vec<u8> {
+        let mut run = words(trun);
+        run[..4].copy_from_slice(&0x201u32.to_be_bytes());
+        let mut traf = put(b"tfhd", &words(&[0x2_0000, 1]));
+        traf.extend(put(b"trun", &run));
+        let mut out = put(b"mfhd", &words(&[0, number]));
+        out.extend(put(b"traf", &traf));
+        put(b"moof", &out)
+    }
+
+    /// `ftyp`, then `mdat`, then `moov`, as a camera writes it.
+    pub fn file(count: u32, size: u32) -> Vec<u8> {
+        let mut out = put(b"ftyp", b"mp42\0\0\0\0mp42isom");
+        let at = out.len() as u32 + 8;
+        out.extend(put(b"mdat", &media(count, size)));
+        out.extend(moov(at, count, size));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::tape::Tape;
+
+    #[test]
+    fn reads_the_sample_tables() {
+        let file = sample::file(7, 1000);
+        assert!(starts(&file));
+        let src = Memory { data: file };
+        let mut w = Window::new(Tape::new(&src, 0, src.data.len() as u64));
+        let top = chain(&mut w, 0);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[2].end(), src.data.len() as u64);
+        let m = movie(&mut w, &top[2]).unwrap();
+        assert_eq!((m.samples.len(), m.samples[6].at, m.samples[6].size), (7, 32 + 6000, 1000));
+        assert_eq!(m.tracks[0].codec, Codec::Nal(4));
+        assert_eq!(m.created, 1_703_980_800);
+        assert!(m.samples.iter().all(|s| fits(&mut w, s, Codec::Nal(4)) == Some(true)));
+        let moved = Sample { at: m.samples[3].at + 1, ..m.samples[3] };
+        assert_eq!(fits(&mut w, &moved, Codec::Nal(4)), Some(false));
+        assert_eq!(extension(b"mp42", &m), "mp4");
+        assert_eq!(extension(b"qt  ", &m), "mov");
+    }
+
+    #[test]
+    fn leaves_pictures_alone() {
+        let mut file = sample::file(1, 100);
+        file[8..12].copy_from_slice(b"heic");
+        assert!(!starts(&file));
+    }
+
+    #[test]
+    fn foreign_bytes_in_a_frame_show() {
+        let mut data = sample::media(1, 5000);
+        data[2000..2004].copy_from_slice(&[9, 0, 0, 3]);
+        let s = Sample { at: 0, size: 5000, track: 0 };
+        for (last, yes) in [(3u8, true), (2, false)] {
+            data[2003] = last;
+            let src = Memory { data: data.clone() };
+            let mut w = Window::new(Tape::new(&src, 0, 5000));
+            assert_eq!(clean(&mut w, &s, Codec::Nal(4)), yes);
+        }
+    }
+
+    #[test]
+    fn av1_units_fill_a_sample() {
+        // A sequence header, then a frame whose length takes two bytes.
+        let mut data = vec![0x0A, 3, 1, 2, 3, 0x32, 0x80, 0x01];
+        data.resize(8 + 128, 0x55);
+        let src = Memory { data };
+        let mut w = Window::new(Tape::new(&src, 0, 200));
+        assert_eq!(fits(&mut w, &Sample { at: 0, size: 136, track: 0 }, Codec::Av1), Some(true));
+        assert_eq!(fits(&mut w, &Sample { at: 0, size: 135, track: 0 }, Codec::Av1), Some(false));
+    }
+
+    #[test]
+    fn a_broken_table_is_refused() {
+        let file = sample::file(7, 1000);
+        // Damage each byte of the tables in turn. None may panic.
+        for i in 7032..file.len() {
+            let mut data = file.clone();
+            data[i] ^= 0xFF;
+            let src = Memory { data };
+            let mut w = Window::new(Tape::new(&src, 0, src.data.len() as u64));
+            for a in chain(&mut w, 0) {
+                if let Some(m) = movie(&mut w, &a) {
+                    for s in m.samples.iter() {
+                        fits(&mut w, s, Codec::Nal(4));
+                        fits(&mut w, s, Codec::Aac);
+                    }
+                }
+            }
+        }
+    }
+}
