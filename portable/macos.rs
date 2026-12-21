@@ -210,3 +210,11 @@ pub fn set_modified(file: &File, secs: i64) {
 pub fn random_bytes(buf: &mut [u8]) -> bool {
     File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).is_ok()
 }
+
+pub fn hand_over(path: &str) {
+    let uid = std::env::var("SUDO_UID").ok().and_then(|x| x.parse().ok());
+    if let (true, Some(uid)) = (elevated(), uid) {
+        // The group stays, since a new file has its folder's.
+        let _ = std::os::unix::fs::lchown(path, Some(uid), None);
+    }
+}

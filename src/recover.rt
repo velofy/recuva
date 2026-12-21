@@ -75,8 +75,21 @@ pub fn check_dest(dest: &str, source: &str) -> Result<(), String> {
         ));
     }
     match fs::create_dir_all(dest) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            hand_over(Path::new(dest), &near);
+            Ok(())
+        }
         Err(e) => Err(format!("can't create {}: {}", dest, e)),
+    }
+}
+
+/// Gives new folders to the person who will use them, up to one that was there before.
+fn hand_over(from: &Path, to: &Path) {
+    for dir in from.ancestors() {
+        if dir == to {
+            return;
+        }
+        platform::hand_over(&dir.to_string_lossy());
     }
 }
 
@@ -126,7 +139,9 @@ fn one(src: &dyn Source, file: &Found, volumes: &[Volume], job: &Job) -> Result<
     if let Err(e) = fs::create_dir_all(&dir) {
         return Err(format!("can't create {}: {}", dir.display(), e));
     }
+    hand_over(&dir, Path::new(&job.dest));
     let (mut out, path) = create(&dir, &file.name)?;
+    platform::hand_over(&path.to_string_lossy());
     let mut hash = Sha256::new();
     let mut problem: Option<String> = None;
     let mut done = 0u64;
@@ -204,7 +219,10 @@ pub fn run(src: &dyn Source, source: &str, files: &[Arc<Found>], volumes: &[Volu
     out.push_str("\n]}\n");
     match create(Path::new(&job.dest), "recuva-manifest.json") {
         Ok((mut f, path)) => match f.write_all(out.as_bytes()) {
-            Ok(()) => *job.manifest.lock().unwrap() = path.to_string_lossy().to_string(),
+            Ok(()) => {
+                platform::hand_over(&path.to_string_lossy());
+                *job.manifest.lock().unwrap() = path.to_string_lossy().to_string();
+            }
             Err(e) => job.fail(format!("can't write the manifest: {}", e)),
         },
         Err(text) => job.fail(text),
