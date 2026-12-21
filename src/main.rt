@@ -22,6 +22,7 @@ mod ext_fs;
 mod ext_inode;
 #[cfg(test)]
 mod ext_make;
+mod ext_map;
 mod ext_sb;
 mod fat;
 mod fat_boot;
