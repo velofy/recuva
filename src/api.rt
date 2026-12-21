@@ -34,6 +34,7 @@ const LIST: &str = include_str!("ui/list.js");
 const MENU: &str = include_str!("ui/menu.js");
 const SHELL: &str = include_str!("ui/shell.js");
 const THUMBS: &str = include_str!("ui/thumbs.js");
+const VIEWER: &str = include_str!("ui/viewer.js");
 const ZIP: &str = include_str!("ui/zip.js");
 const LOGO: &str = include_str!("ui/logo.svg");
 
@@ -177,10 +178,11 @@ impl Open {
                 Reply::new(200, "text/plain; charset=utf-8", Body::Bytes(as_text(&buf).into_bytes()))
             }
             "file/hex" => {
-                let from = r.num("from") / 16 * 16;
-                let mut buf = vec![0u8; (r.num("rows").clamp(1, 1024) * 16) as usize];
+                let columns = if r.num("columns") == 8 { 8usize } else { 16 };
+                let from = r.num("from") / 8 * 8;
+                let mut buf = vec![0u8; r.num("rows").clamp(1, 1024) as usize * columns];
                 let n = content::read(&*self.session.disk, &file, from, &mut buf);
-                Reply::new(200, "text/plain; charset=utf-8", Body::Bytes(as_hex(from, &buf[..n]).into_bytes()))
+                Reply::new(200, "text/plain; charset=utf-8", Body::Bytes(as_hex(from, &buf[..n], columns).into_bytes()))
             }
             _ => picture(&self.session, &file, r.num("width").max(1)),
         }
@@ -780,17 +782,17 @@ fn as_text(b: &[u8]) -> String {
     out
 }
 
-/// Lines of 16 bytes, as an offset, the bytes and their characters.
-fn as_hex(from: u64, b: &[u8]) -> String {
+/// Lines of 8 or 16 bytes, as an offset, the bytes and their characters.
+fn as_hex(from: u64, b: &[u8], columns: usize) -> String {
     let mut out = String::new();
-    for (i, line) in b.chunks(16).enumerate() {
-        out.push_str(&format!("{:08x}  ", from + i as u64 * 16));
-        for n in 0..16 {
+    for (i, line) in b.chunks(columns).enumerate() {
+        out.push_str(&format!("{:08x}  ", from + (i * columns) as u64));
+        for n in 0..columns {
             match line.get(n) {
                 Some(x) => out.push_str(&format!("{:02x} ", x)),
                 None => out.push_str("   "),
             }
-            if n == 7 {
+            if n == 7 && columns > 8 {
                 out.push(' ');
             }
         }
@@ -945,6 +947,7 @@ fn script(path: &str) -> Option<&'static str> {
         "/menu.js" => Some(MENU),
         "/shell.js" => Some(SHELL),
         "/thumbs.js" => Some(THUMBS),
+        "/viewer.js" => Some(VIEWER),
         "/zip.js" => Some(ZIP),
         _ => None,
     }
@@ -1366,9 +1369,10 @@ mod tests {
         assert_eq!(as_text(b"h\0e\0l\0l\0o\0"), "hello");
         assert_eq!(as_text(b"caf\xE9 au lait"), "caf\u{e9} au lait");
         assert_eq!(as_text(b""), "");
-        let hex = as_hex(16, b"0123456789abcdef\x00z");
+        let hex = as_hex(16, b"0123456789abcdef\x00z", 16);
         assert_eq!(hex.lines().next().unwrap(), "00000010  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  0123456789abcdef");
         assert_eq!(hex.lines().nth(1).unwrap(), format!("00000020  00 7a {:43} .z", ""));
+        assert_eq!(as_hex(8, b"01234567x", 8), format!("00000008  30 31 32 33 34 35 36 37  01234567\n00000010  78 {:22}x\n", ""));
         let open = found();
         assert_eq!(said(&open.ask("file/hex", &with(&[("id", "0"), ("from", "97"), ("rows", "9")]))).lines().count(), 1);
         assert_eq!(said(&open.ask("file/text", &with(&[("id", "0")]))).len(), 100);
