@@ -1,11 +1,18 @@
 //! Deleted files of an ext volume: old states of inodes, matched with old names.
+//!
+//! ext3 and ext4 wipe the block map of an inode when its file is deleted, and new kernels
+//! wipe the name too. The journal has both as they were, in its copies of inode tables and
+//! folders. An inode number can have had many users, so a name and an inode belong
+//! together only if they were seen at the same time.
 
 use crate::ext_dir::{self, KIND_DIR, KIND_FILE};
 use crate::ext_fs::Fs;
 use crate::ext_inode::Inode;
-use crate::ext_map::{self, Budget};
+use crate::ext_jbd::Log;
+use crate::ext_map::{self, Budget, Index};
 use crate::ext_scan::{found, lost_folder, Link, Seen, State, NOW, ROOT};
-use crate::model::{Origin, Sink};
+use crate::kernel::{le16, u8_at};
+use crate::model::{Health, Origin, Sink};
 use std::collections::HashMap;
 
 /// What tells one user of an inode number from the next: the generation, and the time of
@@ -16,123 +23,278 @@ fn id(i: &Inode) -> Id {
     (i.generation, i.created)
 }
 
-/// An inode as it was.
+/// An inode as it was, from the first time that it was seen so to the last.
 #[derive(Clone, Debug)]
 pub struct Version {
     pub inode: Inode,
+    pub since: u64,
     pub when: u64,
 }
 
+/// The volume's blocks as they were at some time.
+struct Then<'a> {
+    fs: &'a Fs<'a>,
+    log: Option<&'a Log>,
+    when: u64,
+}
+
+impl<'a> Index for Then<'a> {
+    /// The last copy from before that time is what the inode's map meant. If the journal
+    /// has none, the block had not changed for long, so the disk has it, unless the block
+    /// was used again. A later copy may be the block while its file was being deleted.
+    fn copies(&self, block: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let none = Vec::new();
+        let kept = self.log.and_then(|l| l.kept.get(&block)).unwrap_or(&none);
+        let split = kept.partition_point(|k| k.when <= self.when);
+        for k in kept[..split].iter().rev().take(2) {
+            out.extend(self.log.and_then(|l| l.data(self.fs, k)));
+        }
+        out.push(self.fs.block(block));
+        for k in kept[split..].iter().take(4) {
+            out.extend(self.log.and_then(|l| l.data(self.fs, k)));
+        }
+        out
+    }
+}
+
 pub struct Old {
-    /// Old states of files by inode number, from the oldest to the newest.
+    /// Old states of inodes by number, from the oldest to the newest.
     versions: HashMap<u32, Vec<Version>>,
     /// Old names, by what they name.
     names: HashMap<u32, Vec<Seen>>,
-    /// The parents that deleted folders gave in their `..`.
-    parents: HashMap<u32, u32>,
+    /// The parents that deleted folders gave in their `..`, and when.
+    parents: HashMap<u32, (u64, u32)>,
+    /// Which folder had a block, and when.
+    owners: HashMap<u64, Vec<(u64, u32)>>,
     /// Paths that are known already, by folder and time.
     paths: HashMap<(u32, u64), String>,
 }
 
 impl Old {
-    /// Collects what the volume's own inodes and folders still say about deleted files.
-    pub fn collect(fs: &Fs, state: &mut State, budget: &mut Budget, sink: &mut dyn Sink) -> Old {
-        let mut old =
-            Old { versions: HashMap::new(), names: HashMap::new(), parents: HashMap::new(), paths: HashMap::new() };
+    /// Collects what the volume's own inodes and folders still say about deleted files, and
+    /// what the journal remembers.
+    pub fn collect(fs: &Fs, state: &mut State, log: Option<&Log>, budget: &mut Budget, sink: &mut dyn Sink) -> Old {
+        let mut old = Old {
+            versions: HashMap::new(),
+            names: HashMap::new(),
+            parents: HashMap::new(),
+            owners: HashMap::new(),
+            paths: HashMap::new(),
+        };
+        if let Some(log) = log {
+            old.read_tables(fs, state, log, sink);
+        }
+        for i in std::mem::take(&mut state.gone) {
+            let known = old.versions.contains_key(&i.ino);
+            if i.size > 0 || known {
+                old.versions.entry(i.ino).or_default().push(Version { inode: i, since: NOW, when: NOW });
+            }
+        }
         for s in std::mem::take(&mut state.seen) {
             old.add_name(s);
         }
-        for (n, i) in std::mem::take(&mut state.gone).into_iter().enumerate() {
-            if n % 1024 == 0 && sink.stopped() {
-                break;
-            }
-            if i.size == 0 {
-                continue;
-            }
-            if i.is_dir() {
-                old.read_folder(fs, &i, budget);
-            } else {
-                old.versions.entry(i.ino).or_default().push(Version { inode: i, when: NOW });
-            }
+        old.read_folders(fs, log, budget, sink);
+        if let Some(log) = log {
+            old.read_log_folders(fs, state, log, sink);
         }
         old
     }
 
-    fn add_name(&mut self, s: Seen) {
-        self.names.entry(s.link.child).or_default().push(s);
+    /// Reads the journal's copies of inode tables.
+    fn read_tables(&mut self, fs: &Fs, state: &State, log: &Log, sink: &mut dyn Sink) {
+        let size = fs.sb.inode_size;
+        let each = fs.sb.block / size;
+        for (group, g) in fs.groups.iter().enumerate() {
+            if g.inode_table == 0 || sink.stopped() {
+                continue;
+            }
+            let first = group as u64 * fs.sb.inodes_per_group as u64 + 1;
+            for b in 0..fs.table_blocks() {
+                let kept = match log.kept.get(&(g.inode_table + b)) {
+                    Some(kept) => kept,
+                    None => continue,
+                };
+                let mut slots: Vec<Vec<Version>> = vec![Vec::new(); each as usize];
+                for k in kept.iter() {
+                    let data = match log.data(fs, k) {
+                        Some(data) => data,
+                        None => continue,
+                    };
+                    for (i, raw) in data.chunks_exact(size as usize).enumerate() {
+                        let inode = Inode::parse((first + b * each + i as u64) as u32, raw);
+                        if inode.is_file() || inode.is_dir() {
+                            add_version(&mut slots[i], inode, k.when);
+                        }
+                    }
+                }
+                for (i, all) in slots.into_iter().enumerate() {
+                    let ino = (first + b * each + i as u64) as u32;
+                    let now = state.inode(ino).map(id);
+                    // A live file's own past says nothing about deleted ones.
+                    if all.iter().any(|v| Some(id(&v.inode)) != now) {
+                        self.versions.insert(ino, all);
+                    }
+                }
+            }
+        }
     }
 
-    /// Reads a deleted folder whose block map survived. Its blocks may be in use again, so
-    /// each has to look like a part of this folder.
-    fn read_folder(&mut self, fs: &Fs, i: &Inode, budget: &mut Budget) {
-        for names in ext_dir::read_inline(fs, i.ino, &i.inline) {
-            self.add_names(i.ino, names);
+    /// Keeps a name, if an old state of an inode may need it.
+    fn add_name(&mut self, s: Seen) {
+        if !self.versions.contains_key(&s.link.child) {
+            return;
         }
-        let mut first = true;
-        for run in ext_map::layout(fs, fs, i, true, budget).runs {
-            if run.is_hole() {
+        let all = self.names.entry(s.link.child).or_default();
+        for old in all.iter_mut() {
+            if old.gone == s.gone && old.link.parent == s.link.parent && old.link.name == s.link.name {
+                old.when = old.when.max(s.when);
                 return;
             }
-            let start = (run.off - fs.base) / fs.sb.block;
-            for b in 0..run.len / fs.sb.block {
-                let names = ext_dir::read(fs, &fs.block(start + b));
-                if !names.whole || (first && names.own != i.ino) {
-                    return;
-                }
-                first = false;
-                self.add_names(i.ino, names);
-            }
         }
+        all.push(s);
     }
 
-    fn add_names(&mut self, ino: u32, names: ext_dir::Names) {
-        if names.own == ino {
-            self.parents.insert(ino, names.parent);
+    fn add_names(&mut self, ino: u32, names: ext_dir::Names, when: u64, gone: bool) {
+        if names.own == ino && self.parents.get(&ino).map_or(true, |p| p.0 <= when) {
+            self.parents.insert(ino, (when, names.parent));
         }
         for e in names.entries {
             let link = Link { child: e.ino, parent: ino, kind: e.kind, name: e.name };
-            self.add_name(Seen { link, when: NOW, gone: true });
+            self.add_name(Seen { link, when, gone: gone || e.gone });
         }
     }
 
-    /// The best name for an old state of an inode.
-    fn name_of(&self, i: &Inode) -> Option<&Seen> {
-        let want = if i.is_dir() { KIND_DIR } else { KIND_FILE };
-        let all = self.names.get(&i.ino)?;
-        let mut best: Option<&Seen> = None;
-        for s in all.iter() {
+    /// Reads the deleted folders whose block map is known. Their blocks may be in use again,
+    /// so each has to look like a part of its folder.
+    fn read_folders(&mut self, fs: &Fs, log: Option<&Log>, budget: &mut Budget, sink: &mut dyn Sink) {
+        let mut all: Vec<Version> = Vec::new();
+        for versions in self.versions.values() {
+            all.extend(versions.iter().filter(|v| v.inode.is_dir() && v.inode.size > 0).cloned());
+        }
+        for v in all {
+            if sink.stopped() {
+                return;
+            }
+            let ino = v.inode.ino;
+            for names in ext_dir::read_inline(fs, ino, &v.inode.inline) {
+                self.add_names(ino, names, v.when, true);
+            }
+            let then = Then { fs, log, when: v.when };
+            let mut first = true;
+            for run in ext_map::layout(fs, &then, &v.inode, true, budget).runs {
+                if run.is_hole() {
+                    break;
+                }
+                let start = (run.off - fs.base) / fs.sb.block;
+                for block in start..start + run.len / fs.sb.block {
+                    let owners = self.owners.entry(block).or_default();
+                    if !owners.contains(&(v.when, ino)) {
+                        owners.push((v.when, ino));
+                    }
+                    let names = ext_dir::read(fs, &fs.block(block));
+                    if names.whole && (!first || names.own == ino) {
+                        self.add_names(ino, names, v.when, true);
+                    }
+                    first = false;
+                }
+            }
+        }
+    }
+
+    /// Reads the journal's copies of folder blocks.
+    fn read_log_folders(&mut self, fs: &Fs, state: &State, log: &Log, sink: &mut dyn Sink) {
+        for (n, (block, kept)) in log.kept.iter().enumerate() {
+            if n % 256 == 0 && sink.stopped() {
+                return;
+            }
+            let live = state.owner(*block);
+            let owners = self.owners.get(block).cloned().unwrap_or_default();
+            for k in kept.iter() {
+                let data = match log.data(fs, k) {
+                    Some(data) => data,
+                    None => continue,
+                };
+                // The first block of a folder says which it is.
+                let head = le16(&data, 4) == 12 && le16(&data, 6) & 0xFF == 1 && u8_at(&data, 8) == b'.';
+                if !head && owners.is_empty() && live == 0 {
+                    continue;
+                }
+                let names = ext_dir::read(fs, &data);
+                if !names.whole {
+                    continue;
+                }
+                let mut ino = names.own;
+                if ino == 0 {
+                    // Of the folders that had this block, the one closest in time.
+                    let mut best = u64::MAX;
+                    ino = live;
+                    for (when, owner) in owners.iter() {
+                        if when.abs_diff(k.when) < best {
+                            best = when.abs_diff(k.when);
+                            ino = *owner;
+                        }
+                    }
+                }
+                if ino != 0 {
+                    self.add_names(ino, names, k.when, false);
+                }
+            }
+        }
+    }
+
+    /// Which user an inode number had at a time. `None` if the journal has no other than the
+    /// one of now.
+    fn id_at(&self, ino: u32, when: u64) -> Option<Id> {
+        let all = self.versions.get(&ino)?;
+        let at = all.partition_point(|v| v.since <= when);
+        all.get(at.saturating_sub(1)).map(|v| id(&v.inode))
+    }
+
+    /// The best name for a user of an inode number: one that was seen while it had the
+    /// number, then one that is left in a folder's slack. Of those, the latest.
+    fn name_of(&self, ino: u32, dir: bool, who: Option<Id>) -> Option<&Seen> {
+        let want = if dir { KIND_DIR } else { KIND_FILE };
+        let mut best: Option<((u8, bool, u64), &Seen)> = None;
+        for s in self.names.get(&ino)?.iter() {
             if s.link.kind != want && s.link.kind != 0 {
                 continue;
             }
-            if best.map_or(true, |b| b.when <= s.when) {
-                best = Some(s);
+            let fits = if s.when == NOW {
+                1
+            } else if self.id_at(ino, s.when) == who {
+                2
+            } else {
+                0
+            };
+            let rank = (fits, !s.gone, s.when);
+            if best.as_ref().map_or(true, |b| b.0 < rank) {
+                best = Some((rank, s));
             }
         }
-        best
+        best.map(|b| b.1)
     }
 
-    /// The path that a folder had.
+    /// The path that a folder had at a time.
     fn path(&mut self, state: &mut State, ino: u32, when: u64, depth: usize) -> String {
         if ino == ROOT {
             return String::new();
         }
-        if state.folders.contains_key(&ino) {
+        let who = self.id_at(ino, when);
+        let now = state.inode(ino).filter(|i| i.is_dir()).map(id);
+        if now.is_some() && (who.is_none() || who == now) {
             return state.path(ino);
         }
         if let Some(p) = self.paths.get(&(ino, when)) {
             return p.clone();
         }
         let mut name = format!("Lost folder {}", ino);
-        let mut parent = self.parents.get(&ino).copied().unwrap_or(0);
+        let mut parent = self.parents.get(&ino).map_or(0, |p| p.1);
         let mut then = when;
-        if let Some(all) = self.names.get(&ino) {
-            for s in all.iter() {
-                if s.link.kind == KIND_DIR || s.link.kind == 0 {
-                    name = s.link.name.clone();
-                    parent = s.link.parent;
-                    then = s.when;
-                }
-            }
+        if let Some(s) = self.name_of(ino, true, who) {
+            name = s.link.name.clone();
+            parent = s.link.parent;
+            then = s.when;
         }
         let mut path = String::new();
         if parent != 0 && parent != ino && depth < 128 {
@@ -146,36 +308,57 @@ impl Old {
         path
     }
 
-    /// Reports the deleted files whose content can be placed.
-    pub fn report(&mut self, fs: &Fs, state: &mut State, budget: &mut Budget, sink: &mut dyn Sink) {
+    /// Reports the deleted files whose content can be placed: for each user that an inode
+    /// number had, the last state that still had its content.
+    pub fn report(&mut self, fs: &Fs, state: &mut State, log: Option<&Log>, budget: &mut Budget, sink: &mut dyn Sink) {
         let mut all: Vec<u32> = self.versions.keys().copied().collect();
         all.sort();
         for (n, ino) in all.iter().enumerate() {
             if n % 1024 == 0 && sink.stopped() {
                 return;
             }
-            for v in self.versions.remove(ino).unwrap_or_default() {
-                let l = ext_map::layout(fs, fs, &v.inode, true, budget);
-                let empty = l.runs.iter().all(|r| r.is_hole()) && v.inode.inline.is_empty();
-                if !l.whole || empty {
+            let mut done: Vec<Id> = state.inode(*ino).map(id).into_iter().collect();
+            for v in self.versions.get(ino).cloned().unwrap_or_default().iter().rev() {
+                if done.contains(&id(&v.inode)) || !v.inode.is_file() || v.inode.size == 0 {
                     continue;
                 }
-                let link = self.name_of(&v.inode).map(|s| s.link.clone());
-                let (name, path) = match link {
-                    Some(l) => (l.name.clone(), self.path(state, l.parent, v.when, 0)),
+                let then = Then { fs, log, when: v.when };
+                let l = ext_map::layout(fs, &then, &v.inode, true, budget);
+                if l.runs.iter().all(|r| r.is_hole()) && v.inode.inline.is_empty() {
+                    continue;
+                }
+                done.push(id(&v.inode));
+                let seen = self.name_of(*ino, false, Some(id(&v.inode))).cloned();
+                let (name, path) = match seen {
+                    Some(s) => (s.link.name.clone(), self.path(state, s.link.parent, s.when.min(v.when), 0)),
                     None => (format!("file-{}", ino), lost_folder(fs, *ino)),
                 };
                 let mut f = found(name, path, &v.inode, Origin::Deleted);
                 f.runs = l.runs;
+                if !l.whole {
+                    f.health = Health::Partial;
+                }
                 sink.emit(f);
             }
         }
     }
 }
 
+/// Adds a state of an inode after the ones before it, or notes that the last is unchanged.
+fn add_version(all: &mut Vec<Version>, inode: Inode, when: u64) {
+    if let Some(last) = all.last_mut() {
+        let old = &last.inode;
+        if id(old) == id(&inode) && old.size == inode.size && old.map == inode.map && old.links == inode.links {
+            last.when = when;
+            return;
+        }
+    }
+    all.push(Version { inode, since: when, when });
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::ext_make::{paths, Catch, Maker};
+    use crate::ext_make::{paths, Catch, Journal, Maker};
     use crate::ext_sb::tests::{put16, put32};
 
     /// Marks an inode as deleted, and keeps its pointers, as ext2 did.
@@ -212,5 +395,68 @@ mod tests {
         m.file(70, 200, b"x");
         delete(&mut m, 70);
         assert_eq!(paths(&Catch::scan(&m.data)), vec!["Lost folder 65/file-70 deleted"]);
+    }
+
+    #[test]
+    fn recovers_a_wiped_file_from_the_journal() {
+        let mut m = Maker::new(128);
+        let mut j = Journal::new(&mut m, 1000, 60, 0);
+        m.folder(2, 2, 100, &[(12, 2, "docs")]);
+        m.folder(12, 2, 101, &[(13, 1, "a.txt")]);
+        m.file(13, 200, &[9u8; 2000]);
+        let all = [m.copy(m.table(13)), m.copy(100), m.copy(101)];
+        j.commit(&mut m, &all);
+        // The file and its folder go, and so do their names.
+        m.wipe(13);
+        m.wipe(12);
+        m.folder(2, 2, 100, &[]);
+        m.block(101, &[0u8; 1024]);
+        let all = [m.copy(m.table(13)), m.copy(100)];
+        j.commit(&mut m, &all);
+        let files = Catch::scan(&m.data);
+        assert_eq!(paths(&files), vec!["docs/a.txt deleted"]);
+        assert_eq!((files[0].size, files[0].runs[0].off), (2000, 200 * 1024));
+    }
+
+    #[test]
+    fn tells_the_users_of_a_number_apart() {
+        let mut m = Maker::new(128);
+        let mut j = Journal::new(&mut m, 1000, 60, 0);
+        // Folder 12 with file 13 goes. Then both numbers belong to another folder and file.
+        for (round, folder, file) in [(1u32, "old", "old.txt"), (2, "new", "new.txt")] {
+            m.folder(2, 2, 100, &[(12, 2, folder)]);
+            m.folder(12, 2, 100 + round, &[(13, 1, file)]);
+            m.file(13, 200 + round, folder.as_bytes());
+            for ino in [12, 13] {
+                let at = m.place(ino);
+                put32(&mut m.data, at + 100, round * 1000 + ino);
+            }
+            let all = [m.copy(m.table(13)), m.copy(100), m.copy(100 + round)];
+            j.commit(&mut m, &all);
+        }
+        let files = Catch::scan(&m.data);
+        assert_eq!(paths(&files), vec!["new/new.txt live", "old/old.txt deleted"]);
+        assert_eq!(files[1].runs[0].off, 201 * 1024);
+    }
+
+    #[test]
+    fn reads_an_old_map_through_the_old_index_block() {
+        let mut m = Maker::new(128);
+        let mut j = Journal::new(&mut m, 1000, 60, 0);
+        m.folder(2, 2, 100, &[(13, 1, "a.bin")]);
+        let mut map: Vec<u32> = (200..212).collect();
+        map.push(300);
+        m.inode(13, 0o100644, 1, 14 * 1024, &map);
+        m.word(300, 0, 400);
+        m.word(300, 1, 401);
+        let all = [m.copy(m.table(13)), m.copy(100), m.copy(300)];
+        j.commit(&mut m, &all);
+        m.wipe(13);
+        // Another file's data is in the index block now.
+        m.block(300, &[0xEEu8; 1024]);
+        let files = Catch::scan(&m.data);
+        assert_eq!(paths(&files), vec!["/a.bin deleted"]);
+        let runs: Vec<(u64, u64)> = files[0].runs.iter().map(|r| (r.off / 1024, r.len / 1024)).collect();
+        assert_eq!(runs, vec![(200, 12), (400, 2)]);
     }
 }
