@@ -19,6 +19,7 @@ mod exfat;
 mod ext;
 mod fat;
 mod fat_boot;
+mod fat_space;
 mod hfs;
 mod http;
 mod image;

@@ -1,0 +1,123 @@
+//! Which clusters of a FAT or exFAT volume are in use.
+
+/// One bit for each cluster. The numbers start at 2, as on the disk.
+#[derive(Clone, Debug)]
+pub struct Bits {
+    words: Vec<u64>,
+    count: u32,
+}
+
+impl Bits {
+    pub fn new(count: u32) -> Bits {
+        Bits { words: vec![0u64; (count as usize).div_ceil(64)], count }
+    }
+
+    pub fn set(&mut self, cluster: u32) {
+        if cluster >= 2 && cluster - 2 < self.count {
+            let i = cluster - 2;
+            self.words[(i / 64) as usize] |= 1 << (i % 64);
+        }
+    }
+
+    pub fn set_all(&mut self, start: u32, len: u32) {
+        let end = start.saturating_add(len).min(self.count.saturating_add(2));
+        for c in start..end {
+            self.set(c);
+        }
+    }
+
+    /// Whether a cluster is in use. What isn't on the volume is.
+    pub fn get(&self, cluster: u32) -> bool {
+        if cluster < 2 || cluster - 2 >= self.count {
+            return true;
+        }
+        let i = cluster - 2;
+        self.words[(i / 64) as usize] >> (i % 64) & 1 == 1
+    }
+
+    /// The first free cluster at or after `from`.
+    pub fn next_free(&self, from: u32) -> Option<u32> {
+        let mut c = from.max(2);
+        while c - 2 < self.count {
+            let i = c - 2;
+            let word = self.words[(i / 64) as usize] >> (i % 64);
+            // The bits that were shifted in are zero, but belong to the next word.
+            let run = word.trailing_ones();
+            if run < 64 - i % 64 {
+                let free = c.saturating_add(run);
+                return if free - 2 < self.count { Some(free) } else { None };
+            }
+            c = c.saturating_add(run);
+        }
+        None
+    }
+
+    /// How many clusters from `from` on are free, up to `most`.
+    pub fn free_run(&self, from: u32, most: u32) -> u32 {
+        let mut n = 0u32;
+        while n < most {
+            let c = from.saturating_add(n);
+            if c < 2 || c - 2 >= self.count {
+                break;
+            }
+            let i = c - 2;
+            let left = 64 - i % 64;
+            let word = self.words[(i / 64) as usize] >> (i % 64);
+            let run = word.trailing_zeros().min(left);
+            n = n.saturating_add(run);
+            if run < left {
+                break;
+            }
+        }
+        let room = self.count.saturating_sub(from.saturating_sub(2));
+        n.min(most).min(room)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_free_clusters() {
+        let mut b = Bits::new(300);
+        b.set_all(2, 100);
+        b.set_all(200, 102);
+        b.set(150);
+        b.set(1);
+        b.set(302);
+        assert!(b.get(2) && b.get(101) && !b.get(102) && b.get(301) && b.get(302) && b.get(0));
+        assert_eq!(b.next_free(0), Some(102));
+        assert_eq!(b.next_free(150), Some(151));
+        assert_eq!(b.next_free(200), None);
+        assert_eq!(b.free_run(102, 1000), 48);
+        assert_eq!(b.free_run(102, 7), 7);
+        assert_eq!(b.free_run(151, 1000), 49);
+        assert_eq!(b.free_run(2, 5), 0);
+        let empty = Bits::new(130);
+        assert_eq!(empty.free_run(2, 1000), 130);
+        assert_eq!(empty.free_run(131, 1000), 1);
+        assert_eq!(empty.free_run(132, 1000), 0);
+        assert_eq!(empty.next_free(131), Some(131));
+        assert_eq!(empty.next_free(132), None);
+        // Compare with one bit at a time.
+        let mut x = 1u32;
+        let mut m = Bits::new(1000);
+        for _ in 0..400 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            m.set_all(x >> 16 & 1023, x >> 28);
+        }
+        for c in 0..1010u32 {
+            let mut free = c.max(2);
+            while free < 1002 && m.get(free) {
+                free += 1;
+            }
+            assert_eq!(m.next_free(c), if free < 1002 { Some(free) } else { None });
+            let mut n = 0;
+            while !m.get(c + n) {
+                n += 1;
+            }
+            assert_eq!(m.free_run(c, 5000), n);
+        }
+    }
+}
