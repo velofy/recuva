@@ -1,7 +1,7 @@
 //! TIFF images, and the raw files of cameras that are built like one. None has its length in it:
 //! the end is behind the last thing that its directories point to.
 
-use crate::bmff;
+use crate::heif;
 use crate::kernel::{be16, be32, le16, le32};
 use crate::pictures::Shape;
 use crate::tiff::{Directory, Read, Taken, Tiff, bytes};
@@ -253,8 +253,8 @@ pub fn preview(read: Read, size: u64) -> Option<(u64, u64)> {
         survey(&Tiff::open(read, 0)?, read, size)?.jpegs
     } else if is_raf(&head) {
         vec![(be32(&head, 84) as u64, be32(&head, 88) as u64)]
-    } else if bmff::brand(&head).is_some() {
-        bmff::previews(read, size)
+    } else if heif::brand(&head).is_some() {
+        heif::previews(read, size)
     } else {
         Vec::new()
     };
@@ -342,7 +342,7 @@ mod tests {
     fn noise_does_no_harm() {
         let mut x = 5u32;
         for _ in 0..3000 {
-            let mut b: Vec<u8> = (0..400).map(|_| crate::join::tests::next(&mut x) as u8 & 0x1F).collect();
+            let mut b: Vec<u8> = (0..400).map(|_| crate::seam::tests::next(&mut x) as u8 & 0x1F).collect();
             b[..8].copy_from_slice(b"II*\0\x08\0\0\0");
             b[8] = 20;
             b[9] = 0;

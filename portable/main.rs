@@ -24,8 +24,6 @@ mod apfs_records;
 mod apfs_sweep;
 #[path = "../src/api.rt"]
 mod api;
-#[path = "../src/bmff.rt"]
-mod bmff;
 #[path = "../src/carve.rt"]
 mod carve;
 #[path = "../src/carve_doc.rt"]
@@ -93,6 +91,8 @@ mod ext_scan;
 mod fat;
 #[path = "../src/gif.rt"]
 mod gif;
+#[path = "../src/heif.rt"]
+mod heif;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/hfs_files.rt"]
@@ -115,8 +115,6 @@ mod image;
 mod inflate;
 #[path = "../src/jpeg.rt"]
 mod jpeg;
-#[path = "../src/join.rt"]
-mod join;
 #[path = "../src/join_head.rt"]
 mod join_head;
 #[path = "../src/json.rt"]
@@ -194,6 +192,8 @@ mod recover;
 mod reel;
 #[path = "../src/scan.rt"]
 mod scan;
+#[path = "../src/seam.rt"]
+mod seam;
 #[path = "../src/sha256.rt"]
 mod sha256;
 #[path = "../src/text.rt"]

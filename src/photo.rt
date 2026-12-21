@@ -3,7 +3,7 @@
 use crate::carve::Carved;
 use crate::disk::Source;
 use crate::jpeg::{Decoder, Stop};
-use crate::join;
+use crate::seam;
 use crate::join_head::mend_head;
 use crate::kernel::{be16, le32};
 use crate::model::Health;
@@ -138,8 +138,8 @@ fn tail(reel: &mut Reel, facts: &Facts, end: usize) -> usize {
             continue;
         }
         let mut decoder = Decoder::new(from + 2);
-        let stop = match join::resume(reel, &mut decoder) {
-            Stop::Bad(at) if decoder.data_at > 0 => match join::mend(reel, &mut decoder, at) {
+        let stop = match seam::resume(reel, &mut decoder) {
+            Stop::Bad(at) if decoder.data_at > 0 => match seam::mend(reel, &mut decoder, at) {
                 (true, at) => Stop::End(at),
                 (false, at) => Stop::Bad(at),
             },
@@ -218,7 +218,7 @@ pub fn thumbnail(read: Read, size: u64) -> Option<(u64, u64)> {
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     let mut reel = Reel::new(src, used, off, end);
     let mut decoder = Decoder::new(2);
-    let mut stop = join::resume(&mut reel, &mut decoder);
+    let mut stop = seam::resume(&mut reel, &mut decoder);
     let mut certain = true;
     // A header can be cut too, even twice.
     for _ in 0..3 {
@@ -229,12 +229,12 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
         let (fresh, sure) = mend_head(&mut reel, &decoder, bad)?;
         decoder = fresh;
         certain &= sure;
-        stop = join::resume(&mut reel, &mut decoder);
+        stop = seam::resume(&mut reel, &mut decoder);
     }
     let (size, health) = match stop {
         Stop::End(at) => (at as u64, if certain { Health::Good } else { Health::Partial }),
         Stop::Bad(at) => {
-            let (whole, end) = join::mend(&mut reel, &mut decoder, at);
+            let (whole, end) = seam::mend(&mut reel, &mut decoder, at);
             // What is there of a photo can still be shown, if it has a row of pixels.
             if !whole && !decoder.has_picture() {
                 return None;

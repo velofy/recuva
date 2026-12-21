@@ -5,7 +5,7 @@ use crate::carve::Carved;
 use crate::crc32;
 use crate::disk::Source;
 use crate::inflate;
-use crate::join::{CLUSTER, align};
+use crate::seam::{CLUSTER, align};
 use crate::kernel::be32;
 use crate::model::Health;
 use crate::ranges::Ranges;
@@ -411,7 +411,7 @@ pub mod tests {
     use super::{ONE, SIGNATURE, detect, power, times, walk};
     use crate::crc32;
     use crate::disk::{Memory, Source};
-    use crate::join::tests::{next, scatter};
+    use crate::seam::tests::{next, scatter};
     use crate::ranges::Ranges;
     use crate::reel::Reel;
 
