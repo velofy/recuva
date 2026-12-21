@@ -1,5 +1,8 @@
 //! The current state of an ext volume: its live files with their folders.
 
+use crate::carve;
+use crate::content;
+use crate::disk::Source;
 use crate::ext_dir::{self, KIND_DIR};
 use crate::ext_fs::{bit, Fs, View};
 use crate::ext_inode::{credible, Inode, FLAG_EA_INODE, FLAG_INLINE};
@@ -310,6 +313,26 @@ impl State {
 pub fn lost_folder(fs: &Fs, ino: u32) -> String {
     let group = (ino - 1) / fs.sb.inodes_per_group;
     format!("Lost folder {}", group * fs.sb.inodes_per_group + 1)
+}
+
+/// The kinds of file that their first bytes give away.
+const KNOWN: [&str; 24] = [
+    "jpg", "png", "gif", "bmp", "tif", "psd", "webp", "heic", "cr2", "pdf", "rtf", "docx", "zip", "7z", "rar", "gz", "mp4",
+    "mov", "avi", "mkv", "flac", "wav", "ogg", "sqlite",
+];
+
+/// Gives a file without a name the extension that its first bytes show, if they do.
+pub fn name_by_content(src: &dyn Source, f: &mut Found) -> bool {
+    let mut head = vec![0u8; f.size.min(4096) as usize];
+    content::read(src, f, 0, &mut head);
+    for ext in KNOWN {
+        if carve::agrees(ext, &head) == Some(true) {
+            f.name = format!("{}.{}", f.name, ext);
+            f.ext = ext.to_string();
+            return true;
+        }
+    }
+    false
 }
 
 pub fn found(name: String, path: String, i: &Inode, origin: Origin) -> Found {

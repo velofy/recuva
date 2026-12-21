@@ -12,7 +12,7 @@ use crate::ext_fs::{bit, Fs};
 use crate::ext_inode::Inode;
 use crate::ext_jbd::Log;
 use crate::ext_map::{self, Budget, Index};
-use crate::ext_scan::{found, lost_folder, Folder, Link, Seen, State, NOW, ROOT};
+use crate::ext_scan::{found, lost_folder, name_by_content, Folder, Link, Seen, State, NOW, ROOT};
 use crate::kernel::{le16, u8_at};
 use crate::model::{Found, Health, Origin, Sink};
 use std::collections::{HashMap, HashSet};
@@ -389,6 +389,7 @@ impl Old {
                 }
                 done.push(id(&v.inode));
                 let seen = self.name_of(*ino, false, Some(id(&v.inode))).cloned();
+                let named = seen.is_some();
                 let (name, path) = match seen {
                     Some(s) => (s.link.name.clone(), self.path(state, s.link.parent, s.when.min(v.when), 0)),
                     None => (format!("file-{}", ino), lost_folder(fs, *ino)),
@@ -401,6 +402,9 @@ impl Old {
                 if mended {
                     f.size = ending(fs, &f);
                     sizes += 1;
+                }
+                if !named {
+                    name_by_content(fs.src, &mut f);
                 }
                 reuse.grade(fs, &mut f, l.whole);
                 sink.emit(f);
@@ -457,7 +461,7 @@ impl Old {
 
 /// Where a file ends whose size is lost. ext fills the rest of the last block with zeros.
 /// Some formats end with zeros of their own, and keep the whole block.
-fn ending(fs: &Fs, f: &Found) -> u64 {
+pub fn ending(fs: &Fs, f: &Found) -> u64 {
     if matches!(f.ext.as_str(), "tar" | "iso" | "img" | "dmg" | "vmdk" | "vhd" | "qcow2" | "db" | "sqlite" | "sqlite3") {
         return f.size;
     }
@@ -496,6 +500,18 @@ impl Reuse {
         sum
     }
 
+    /// Whether something has any of these bytes, which may be from an older volume.
+    pub fn taken(&mut self, fs: &Fs, off: u64, len: u64) -> bool {
+        self.count(fs, off, len) > 0
+    }
+
+    /// How many of the volume's blocks in a range of bytes are in use.
+    fn count(&mut self, fs: &Fs, off: u64, len: u64) -> u64 {
+        let start = (off.saturating_sub(fs.base) / fs.sb.block).max(fs.sb.first_data);
+        let end = (off.saturating_add(len).saturating_sub(fs.base)).div_ceil(fs.sb.block).min(fs.sb.blocks);
+        if start < end { self.blocks(fs, start, end - start) } else { 0 }
+    }
+
     /// Whether a block is known to be free.
     fn free(&mut self, fs: &Fs, block: u64) -> bool {
         let group = (block - fs.sb.first_data) / fs.sb.blocks_per_group;
@@ -508,12 +524,8 @@ impl Reuse {
         let mut stored = 0u64;
         let mut reused = 0u64;
         for r in f.runs.iter().filter(|r| !r.is_hole()) {
-            let start = (r.off.saturating_sub(fs.base) / fs.sb.block).max(fs.sb.first_data);
-            let end = (r.off.saturating_add(r.len).saturating_sub(fs.base)).div_ceil(fs.sb.block).min(fs.sb.blocks);
             stored += r.len.div_ceil(fs.sb.block);
-            if start < end {
-                reused += self.blocks(fs, start, end - start);
-            }
+            reused += self.count(fs, r.off, r.len);
         }
         if whole && reused == 0 {
             return;
