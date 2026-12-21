@@ -130,9 +130,13 @@ impl<'a> Tree<'a> {
             return read_vec(self.src, self.g.root, len as usize);
         }
         let start = if cluster == 0 { self.g.root_cluster } else { cluster };
-        let (pieces, _) = self.table.chain(start, self.g.grid.clusters(FOLDER));
+        let (pieces, whole) = self.table.chain(start, self.g.grid.clusters(FOLDER));
         self.claim(&pieces, born);
-        self.bytes(&pieces)
+        let mut raw = self.bytes(&pieces);
+        if let (false, Some(last)) = (whole, pieces.last()) {
+            self.rest(last.0.saturating_add(last.1 - 1), &mut raw);
+        }
+        raw
     }
 
     /// Reports the files that the folders list, and keeps the deleted ones for `deleted`.
@@ -160,20 +164,25 @@ impl<'a> Tree<'a> {
                     }
                     continue;
                 }
-                let file = self.live_file(e, &folder.path);
-                sink.emit(file);
+                let (pieces, whole) = self.table.chain(e.cluster, self.g.grid.clusters(e.size as u64));
+                if e.size > 0 && !whole && self.g.grid.has(e.cluster) {
+                    // The table is damaged here, so this needs the same work as a deleted
+                    // file. But nothing else had its clusters.
+                    self.files.push(Gone { entry: e, path: folder.path.clone(), firm: true, headless: false });
+                    continue;
+                }
+                sink.emit(self.live_file(e, &folder.path, &pieces));
             }
         }
     }
 
-    fn live_file(&mut self, e: Entry, path: &str) -> Found {
+    fn live_file(&mut self, e: Entry, path: &str, pieces: &Pieces) -> Found {
         let mut file = Found::new(e.name, path.to_string(), e.size as u64, self.g.kind, Origin::Live);
         file.created = e.created;
         file.modified = e.modified;
-        let (pieces, _) = self.table.chain(e.cluster, self.g.grid.clusters(file.size));
-        self.claim(&pieces, e.born);
+        self.claim(pieces, e.born);
         // All of the last cluster is in use, not just the file's part of it.
-        file.runs = self.g.grid.runs(&pieces, u64::MAX);
+        file.runs = self.g.grid.runs(pieces, u64::MAX);
         file
     }
 
@@ -385,16 +394,39 @@ impl<'a> Tree<'a> {
         self.settle(Origin::Lost, sink);
     }
 
+    /// The clusters of a file whose chain is still in the table, though nothing that is
+    /// live has it. A system that is stopped in the middle of a deletion leaves these.
+    fn chain_left(&mut self, e: &Entry, owned: &Bits) -> Option<Pieces> {
+        let want = self.g.grid.clusters(e.size as u64);
+        if !self.used.get(e.cluster) || owned.get(e.cluster) {
+            return None;
+        }
+        let (pieces, whole) = self.table.chain(e.cluster, want.saturating_add(1));
+        let len = pieces.iter().fold(0u32, |sum, p| sum.saturating_add(p.1));
+        let free = pieces.iter().all(|p| owned.free_run(p.0, p.1) == p.1);
+        if whole && len == want && free { Some(pieces) } else { None }
+    }
+
     fn settle(&mut self, origin: Origin, sink: &mut dyn Sink) {
+        let mut owned = Bits::new(self.g.grid.count);
+        for c in self.claims.iter() {
+            owned.set_all(c.start, c.len);
+        }
         let mut lost: Vec<Lost> = Vec::new();
         for old in std::mem::take(&mut self.files) {
             let e = old.entry;
+            let known = if e.size > 0 && self.g.grid.has(e.cluster) { self.chain_left(&e, &owned) } else { None };
+            for (start, len) in known.iter().flatten() {
+                self.used.clear(*start, *len);
+            }
+            // The table was damaged if a live file is here.
+            let origin = if old.firm { Origin::Lost } else { origin };
             let (born, written) = (e.born, e.written());
             let mut file = Found::new(e.name, old.path, e.size as u64, self.g.kind, origin);
             file.created = e.created;
             file.modified = e.modified;
             let stored = e.size as u64;
-            lost.push(Lost { file, start: e.cluster, sure: e.sure, firm: old.firm, stored, known: None, born, written });
+            lost.push(Lost { file, start: e.cluster, sure: e.sure, firm: old.firm, stored, known, born, written });
         }
         let claims = std::mem::take(&mut self.claims);
         settle(self.src, self.g.grid, &self.used, claims, lost, sink);
