@@ -129,6 +129,8 @@ mod inflate;
 mod jpeg;
 #[path = "../src/join.rt"]
 mod join;
+#[path = "../src/join_head.rt"]
+mod join_head;
 #[path = "../src/json.rt"]
 mod json;
 mod kernel {

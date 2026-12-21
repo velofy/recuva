@@ -1,0 +1,180 @@
+//! Joining a JPEG that breaks inside its header, before any of its picture.
+//!
+//! Cameras put tens of kilobytes of metadata in front of the picture. Each segment says how long
+//! it is, so the next one starts at a known byte of the file. If something else is there, the
+//! rest of the file was moved by some number of clusters, and at the right distance the segments
+//! go on, up to picture data that decodes.
+
+use crate::join::{CLUSTER, align};
+use crate::jpeg::{Decoder, Stop};
+use crate::kernel::be16;
+use crate::reel::Reel;
+
+/// How far the search goes, forward and in front of the file.
+const AHEAD: u64 = 16 * 1024 * 1024;
+const BEHIND: u64 = 4 * 1024 * 1024;
+/// How much of the picture has to decode.
+const PROOF: usize = 6 * 1024;
+
+/// Finds the piece that the header goes on in, and puts it on the reel. Returns a decoder at the
+/// start of the file, and whether the place of the cut is certain.
+pub fn mend_head(reel: &mut Reel, decoder: &Decoder, bad: usize) -> Option<(Decoder, bool)> {
+    let step = CLUSTER as usize;
+    let from = decoder.segment_at;
+    let bad = bad.min(reel.buf.len());
+    // The segment that starts at `bad` may be the one that is cut.
+    let inside = if starts_segment(&reel.buf, bad) { bad + 2 + be16(&reel.buf, bad + 2) as usize } else { bad };
+    let cuts: Vec<usize> = (from / step + 1..inside / step + 1).map(|i| i * step).filter(|c| *c <= reel.buf.len()).collect();
+    let first = *cuts.first()?;
+    let grid = reel.place(0) % CLUSTER;
+    let start = align(reel.place(first) + 1, grid);
+    if let Some(found) = search(reel, &cuts, bad, inside, start, AHEAD) {
+        return Some(found);
+    }
+    let home = reel.place(0);
+    let back = home.saturating_sub(BEHIND).max(grid);
+    search(reel, &cuts, bad, inside, align(back, grid), home.saturating_sub(back))
+}
+
+fn starts_segment(b: &[u8], at: usize) -> bool {
+    b.get(at) == Some(&0xFF)
+        && matches!(b.get(at + 1), Some(0xC0..=0xC4) | Some(0xDA..=0xDD) | Some(0xE0..=0xEF) | Some(0xFE))
+        && be16(b, at + 2) >= 2
+        && at + 4 <= b.len()
+}
+
+/// Tries each cluster of a part of the disk as the start of the next piece.
+fn search(
+    reel: &mut Reel,
+    cuts: &[usize],
+    bad: usize,
+    inside: usize,
+    start: u64,
+    len: u64,
+) -> Option<(Decoder, bool)> {
+    // Of the cuts in front of `bad`, any one gives the same marker behind it.
+    let last = cuts.iter().rev().find(|c| **c <= bad).copied();
+    let mut tries: Vec<(usize, usize)> = Vec::new();
+    if let Some(c) = last {
+        tries.push((c, bad - c));
+    }
+    for c in cuts.iter() {
+        if *c > bad {
+            tries.push((*c, inside - *c));
+        }
+    }
+    const WINDOW: u64 = 1024 * 1024;
+    let most = 70 * 1024usize;
+    let mut at = start;
+    let end = start.saturating_add(len).min(reel.end);
+    while at < end {
+        at = align(reel.used.next_free(at), at % CLUSTER);
+        if at >= end {
+            break;
+        }
+        let mut disk = vec![0u8; WINDOW as usize + most];
+        reel.src.read_at(at, &mut disk);
+        for spot in (0..WINDOW as usize).step_by(CLUSTER as usize) {
+            let next = at + spot as u64;
+            if next >= end || reel.used.contains(next) {
+                continue;
+            }
+            for (cut, gap) in tries.iter() {
+                if !starts_segment(&disk, spot + gap) || reel.holds(*cut, next) {
+                    continue;
+                }
+                let old = reel.splice(*cut, next);
+                if !proves(reel) {
+                    reel.put_back(old);
+                    continue;
+                }
+                let best = if *cut <= bad { place_cut(reel, cuts, *cut) } else { *cut };
+                // Nothing proves a cut inside a segment that is longer than a cluster.
+                let certain = cuts.iter().filter(|c| **c <= bad).count() <= 1;
+                let shift = (*cut - best) as u64;
+                if shift > 0 && next >= shift {
+                    reel.put_back(old);
+                    reel.splice(best, next - shift);
+                }
+                return Some((Decoder::new(2), certain));
+            }
+        }
+        at += WINDOW;
+    }
+    None
+}
+
+/// Whether the header on the reel leads to a picture that decodes.
+fn proves(reel: &mut Reel) -> bool {
+    let mut decoder = Decoder::new(2);
+    loop {
+        match decoder.run(&reel.buf, false) {
+            Stop::End(_) => return true,
+            Stop::Bad(at) => return decoder.data_at > 0 && at > decoder.data_at + PROOF,
+            Stop::More => {
+                if decoder.data_at > 0 && decoder.state.bits.at > decoder.data_at + PROOF {
+                    return true;
+                }
+                if !reel.more() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// Picks the boundary where the old bytes end and the new ones start. Every boundary inside the
+/// segment gives a picture, but the segment's own bytes are more like each other than like
+/// something else's. `cut` is the last one.
+fn place_cut(reel: &Reel, cuts: &[usize], cut: usize) -> usize {
+    let step = CLUSTER as usize;
+    let first = match cuts.first() {
+        Some(c) if *c < cut => *c,
+        _ => return cut,
+    };
+    let next = reel.place(cut);
+    // What is certainly the file's: in front of the first boundary, and behind the last.
+    let mut own = count(&reel.buf[first - step..first]);
+    let tail = &reel.buf[cut..(cut + step).min(reel.buf.len())];
+    for (o, n) in own.iter_mut().zip(count(tail).iter()) {
+        *o += *n;
+    }
+    let n = (cut - first) / step;
+    let mut costs: Vec<f64> = Vec::new();
+    let mut new = vec![0u8; step];
+    let mut kept: Vec<f64> = Vec::new();
+    let mut moved: Vec<f64> = Vec::new();
+    for i in 0..n {
+        kept.push(distance(&own, &count(&reel.buf[first + i * step..first + (i + 1) * step])));
+        let back = ((n - i) * step) as u64;
+        if next >= back {
+            reel.src.read_at(next - back, &mut new);
+        }
+        moved.push(distance(&own, &count(&new)));
+    }
+    for j in 0..n + 1 {
+        costs.push(kept[..j].iter().sum::<f64>() + moved[j..].iter().sum::<f64>());
+    }
+    let mut best = 0usize;
+    for (j, c) in costs.iter().enumerate() {
+        if *c < costs[best] {
+            best = j;
+        }
+    }
+    first + best * step
+}
+
+fn count(b: &[u8]) -> [u32; 256] {
+    let mut all = [0u32; 256];
+    for x in b.iter() {
+        all[*x as usize] += 1;
+    }
+    all
+}
+
+/// How different two sets of bytes are: 0 for the same mix of values, and 2 for no value in both.
+fn distance(a: &[u32; 256], b: &[u32; 256]) -> f64 {
+    let sum = |x: &[u32; 256]| x.iter().sum::<u32>().max(1) as f64;
+    let (p, q) = (sum(a), sum(b));
+    a.iter().zip(b.iter()).map(|(x, y)| (*x as f64 / p - *y as f64 / q).abs()).sum()
+}

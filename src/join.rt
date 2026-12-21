@@ -741,6 +741,15 @@ pub mod tests {
     }
 
     #[test]
+    fn joins_a_cut_header() {
+        let file = photo(320, 240, 6, 9000);
+        let (src, runs) = scatter(&file, &[1], &[&noise(4)]);
+        let got = found(&src);
+        // The picture is whole, but nothing proves where the metadata was cut.
+        assert_eq!((got.runs, got.health), (runs, Health::Partial));
+    }
+
+    #[test]
     fn skips_live_files() {
         let file = photo(480, 320, 3, 100);
         let (src, runs) = scatter(&file, &[7], &[&noise(9)]);
