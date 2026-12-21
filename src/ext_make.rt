@@ -1,10 +1,10 @@
 //! Builds small ext volumes in memory, for the tests of the modules that read them.
 
-use crate::disk::{Memory, Source};
+use crate::disk::{read_vec, Memory, Source};
 use crate::ext_crc::{crc16, Crc};
 use crate::ext_sb::tests::{put16, put32, small};
 use crate::ext_sb::RO_METADATA_CSUM;
-use crate::model::{Found, Sink};
+use crate::model::{Found, Hints, Sink, Volume};
 
 /// Bytes in a block, and blocks in a group.
 pub const BLOCK: usize = 1024;
@@ -62,7 +62,9 @@ impl Maker {
         put16(raw, 0, mode);
         put16(raw, 26, links);
         put32(raw, 4, size as u32);
+        put32(raw, 12, 1_700_000_000);
         put32(raw, 16, 1_700_000_000);
+        put32(raw, 28, map.iter().filter(|p| **p != 0).count() as u32 * 2);
         put32(raw, 100, ino * 7);
         for (i, p) in map.iter().enumerate() {
             put32(raw, 40 + i * 4, *p);
@@ -105,6 +107,17 @@ impl Maker {
         let set = bits.iter().fold(0u32, |sum, b| sum + b.count_ones());
         self.block(3, &bits);
         put16(&mut self.data, 2 * BLOCK + 12, (GROUP as u32 - set) as u16);
+    }
+
+    /// Writes a group's bitmap of inodes, where these are in use.
+    pub fn inode_bitmap(&mut self, group: usize, used: &[u32]) {
+        let mut bits = vec![0u8; BLOCK];
+        for ino in used.iter() {
+            let i = (*ino as usize - 1) % 64;
+            bits[i / 8] |= 1 << (i % 8);
+        }
+        self.block((1 + group * GROUP + if group < 2 { 3 } else { 1 }) as u32, &bits);
+        put16(&mut self.data, 2 * BLOCK + group * 32 + 14, 64 - used.len() as u16);
     }
 
     /// Writes a file of up to 12 blocks in a row.
@@ -194,6 +207,15 @@ impl Journal {
         m.block(self.at as u32, &b);
     }
 
+    /// Copies the journal's inode to the superblock, as mke2fs does.
+    pub fn save_inode(&self, m: &mut Maker) {
+        let at = m.place(8);
+        let map = m.data[at + 40..at + 100].to_vec();
+        m.data[1024 + 253] = 1;
+        m.data[1024 + 268..1024 + 328].copy_from_slice(&map);
+        put32(&mut m.data, 1024 + 332, (self.blocks * BLOCK) as u32);
+    }
+
     fn put(&mut self, m: &mut Maker, b: &[u8]) {
         m.block((self.at + self.head) as u32, b);
         self.head = if self.head + 1 == self.blocks { 1 } else { self.head + 1 };
@@ -265,6 +287,22 @@ impl Catch {
         let vol = crate::ext::probe(&src, 0, src.size()).unwrap();
         let mut sink = Catch { files: Vec::new() };
         crate::ext::scan(&src, &vol, &mut sink);
+        sink.files
+    }
+}
+
+impl Catch {
+    /// Runs the harvest after a sweep of the whole source, where these volumes are known.
+    pub fn harvest(data: &[u8], vols: &[Volume]) -> Vec<Found> {
+        let src = Memory { data: data.to_vec() };
+        let mut hints: Hints = Vec::new();
+        for at in (0..data.len()).step_by(512) {
+            if let Some(hint) = crate::ext::sniff(&read_vec(&src, at as u64, 4096)) {
+                hints.push((hint, at as u64));
+            }
+        }
+        let mut sink = Catch { files: Vec::new() };
+        crate::ext::harvest(&src, &hints, vols, &mut sink);
         sink.files
     }
 }
