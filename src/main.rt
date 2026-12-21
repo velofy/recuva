@@ -27,6 +27,8 @@ mod kernel;
 mod lznt1;
 mod model;
 mod ntfs;
+#[cfg(test)]
+mod ntfs_make;
 mod ntfs_record;
 mod parts;
 mod platform;
