@@ -125,6 +125,8 @@ pub struct Index {
     /// How many files that aren't live start in each part of the source.
     pub map: Vec<u32>,
     source: u64,
+    pub picked: u64,
+    pub picked_bytes: u64,
 }
 
 fn group_code(g: Group) -> u8 {
@@ -194,6 +196,8 @@ impl Index {
             ext_ids: HashMap::new(),
             map: vec![0u32; MAP],
             source: source.max(1),
+            picked: 0,
+            picked_bytes: 0,
         }
     }
 
@@ -508,6 +512,48 @@ impl Index {
     }
 }
 
+impl Index {
+    /// Selects files for recovery, or takes them out of the selection.
+    pub fn pick(&mut self, ids: &[u32], on: bool) {
+        for id in ids.iter() {
+            let f = match self.facts.get_mut(*id as usize) {
+                Some(f) if f.picked != on => f,
+                _ => continue,
+            };
+            f.picked = on;
+            if on {
+                self.picked += 1;
+                self.picked_bytes = self.picked_bytes.saturating_add(f.size);
+            } else {
+                self.picked -= 1;
+                self.picked_bytes = self.picked_bytes.saturating_sub(f.size);
+            }
+        }
+    }
+
+    pub fn pick_none(&mut self) {
+        for f in self.facts.iter_mut() {
+            f.picked = false;
+        }
+        self.picked = 0;
+        self.picked_bytes = 0;
+    }
+
+    pub fn is_picked(&self, id: u32) -> bool {
+        self.facts.get(id as usize).map(|f| f.picked).unwrap_or(false)
+    }
+
+    pub fn picks(&self) -> Vec<Arc<Found>> {
+        let mut out = Vec::with_capacity(self.picked as usize);
+        for (i, f) in self.facts.iter().enumerate() {
+            if f.picked {
+                out.push(self.files[i].clone());
+            }
+        }
+        out
+    }
+}
+
 /// The place of each item in the sorted list of them.
 fn ranks(items: &[Vec<u8>]) -> Vec<u64> {
     let mut order: Vec<usize> = (0..items.len()).collect();
@@ -618,5 +664,50 @@ mod tests {
         // Still good for a moment, unless the caller needs the newest.
         assert_eq!(x.view(&Query::default(), false).seen, before.seen);
         assert_eq!(x.view(&Query::default(), true).ids.len(), 7);
+    }
+
+    #[test]
+    fn selection() {
+        let mut x = sample();
+        x.pick(&[0, 1, 1, 99], true);
+        assert_eq!((x.picked, x.picked_bytes), (2, 500));
+        x.pick(&[1, 2], false);
+        assert_eq!((x.picked, x.picked_bytes, x.is_picked(0), x.is_picked(1)), (1, 300, true, false));
+        assert_eq!(x.picks()[0].name, "IMG_10.jpg");
+        x.pick_none();
+        assert_eq!((x.picked, x.picks().len()), (0, 0));
+    }
+
+    /// `cargo test --release million -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_million_files() {
+        let mut files = Vec::new();
+        for i in 0..1_000_000u64 {
+            let n = i.wrapping_mul(2654435761) % 1_000_000;
+            let ext = ["jpg", "cr2", "mp4", "docx", "txt", "bin"][(n % 6) as usize];
+            let folder = format!("Users/ana/Pictures/{}/{:02}", 2000 + n % 25, n % 12);
+            files.push(Arc::new(file(&format!("IMG_{}.{}", n, ext), &folder, n * 977, Origin::Deleted)));
+        }
+        let mut x = Index::new(1 << 40);
+        let time = |what: &str, began: Instant| println!("{:<16} {:>5} ms", what, began.elapsed().as_millis());
+        let began = Instant::now();
+        x.add(files, &volumes());
+        time("index", began);
+        for (what, q) in [
+            ("by name", Query::default()),
+            ("by size", Query { sort: Sort::Size, down: true, ..Query::default() }),
+            ("by folder", Query { sort: Sort::Folder, ..Query::default() }),
+            ("photos", Query { groups: 1, ..Query::default() }),
+            ("search", Query { words: vec!["2019/04".to_string()], ..Query::default() }),
+        ] {
+            let began = Instant::now();
+            let n = x.view(&q, true).ids.len();
+            time(what, began);
+            assert!(n > 0);
+        }
+        let began = Instant::now();
+        x.view(&Query { words: vec!["2019/04".to_string()], ..Query::default() }, false);
+        time("the next page", began);
     }
 }
