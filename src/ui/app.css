@@ -222,6 +222,63 @@ dialog > footer button { height: 32px; padding: 0 16px; }
 #bar .where .icon { color: var(--faint); }
 #main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
+/* Choosing a source */
+
+#sources { flex: 1; min-height: 0; display: flex; }
+#sources .list { flex: 1; min-width: 0; overflow-y: auto; padding: 28px 32px 32px; }
+#sources .top { display: flex; align-items: flex-start; gap: 8px; max-width: 760px; margin-bottom: 20px; }
+#sources .list > .notice { margin-bottom: 20px; max-width: 760px; }
+
+.disk { max-width: 760px; margin-bottom: 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.disk header { display: flex; align-items: center; gap: 12px; padding: 12px 16px 8px; }
+.disk header > .icon { width: 20px; height: 20px; stroke-width: 1.2; color: var(--muted); }
+.disk .kind { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; line-height: 16px; }
+.badge { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font-size: 11px; line-height: 16px; color: var(--muted); white-space: nowrap; }
+
+/* The disk to scale, with its partitions side by side. */
+.strip { display: flex; gap: 2px; height: 8px; margin: 0 16px 8px; }
+.strip > div { flex-basis: 0; min-width: 3px; border-radius: 1px; background: var(--edge); opacity: .55; }
+.strip > div.chosen { background: var(--accent); opacity: 1; }
+
+.source { display: flex; align-items: center; gap: 12px; min-height: 36px; padding: 0 16px; border-top: 1px solid var(--line); }
+.source:hover { background: var(--hover); }
+.source.chosen { background: var(--tint); }
+.source:last-child { border-radius: 0 0 7px 7px; }
+.source .fs { width: 116px; color: var(--muted); }
+.source .size { width: 80px; }
+.source .mount { max-width: 220px; color: var(--muted); }
+.source:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+.source input:focus-visible { outline: none; }
+button.fold { width: 100%; height: 32px; justify-content: flex-start; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 7px 7px; padding: 0 16px; background: none; color: var(--muted); font-size: 12px; }
+
+#setup { flex: none; width: 344px; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--surface); }
+#setup .body { flex: 1; min-height: 0; overflow-y: auto; padding: 28px 24px 16px; display: flex; flex-direction: column; gap: 20px; }
+#setup .go { padding: 16px 24px 20px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 12px; }
+#setup .go button { height: 36px; }
+#setup .facts { margin-top: 8px; }
+
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; }
+.facts dt { color: var(--muted); }
+.facts dd { overflow-wrap: anywhere; user-select: text; cursor: text; }
+
+.modes { display: flex; flex-direction: column; gap: 8px; border: 0; margin: 0; padding: 0; }
+.modes legend { padding: 0; margin-bottom: 8px; }
+.mode { display: flex; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.mode:hover { border-color: var(--edge); }
+.mode:has(input[type="radio"]:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.mode .box { margin-top: 2px; }
+.mode b { font-weight: 600; }
+.mode p { color: var(--muted); }
+.mode .also { display: flex; gap: 8px; margin-top: 8px; }
+
+@media (max-width: 1080px) {
+  #sources .list { padding: 20px; }
+  #setup { width: 304px; }
+  #setup .body { padding: 20px 20px 12px; }
+  #setup .go { padding: 12px 20px 16px; }
+  .source .mount { display: none; }
+}
+
 /* The results */
 
 #results { flex: 1; min-height: 0; display: flex; flex-direction: column; }

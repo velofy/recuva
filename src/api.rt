@@ -37,6 +37,7 @@ const MENU: &str = include_str!("ui/menu.js");
 const RECOVER: &str = include_str!("ui/recover.js");
 const RESULTS: &str = include_str!("ui/results.js");
 const SHELL: &str = include_str!("ui/shell.js");
+const SOURCES: &str = include_str!("ui/sources.js");
 const THUMBS: &str = include_str!("ui/thumbs.js");
 const VIEWER: &str = include_str!("ui/viewer.js");
 const ZIP: &str = include_str!("ui/zip.js");
@@ -954,6 +955,7 @@ fn script(path: &str) -> Option<&'static str> {
         "/recover.js" => Some(RECOVER),
         "/results.js" => Some(RESULTS),
         "/shell.js" => Some(SHELL),
+        "/sources.js" => Some(SOURCES),
         "/thumbs.js" => Some(THUMBS),
         "/viewer.js" => Some(VIEWER),
         "/zip.js" => Some(ZIP),
