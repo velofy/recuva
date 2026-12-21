@@ -134,8 +134,8 @@ mod kernel {
 mod layout;
 #[path = "../src/lznt1.rt"]
 mod lznt1;
-#[path = "../src/lzvn.rt"]
-mod lzvn;
+#[path = "../src/midi.rt"]
+mod midi;
 #[path = "../src/model.rt"]
 mod model;
 #[path = "../src/moof.rt"]

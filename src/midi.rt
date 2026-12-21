@@ -1,0 +1,139 @@
+//! MIDI files: tracks of timed events. Each event says how long it is, so all of it can be checked.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, title, Rules, Step, Walk};
+use crate::kernel::{be16, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::utf8;
+
+pub fn starts(b: &[u8]) -> bool {
+    b.starts_with(b"MThd\0\0\0\x06\0") && b[9] < 3 && be16(b, 10) > 0 && be16(b, 12) > 0 && &b[14..18] == b"MTrk"
+}
+
+#[derive(Clone)]
+struct Tracks {
+    at: u64,
+    left: u16,
+}
+
+impl Walk for Tracks {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        if self.left == 0 {
+            return Step::End;
+        }
+        let size = w.be32(self.at + 4) as u64;
+        if w.at(self.at, 4) != b"MTrk" || self.at + 8 + size > w.len() || size > 1 << 24 {
+            return Step::Bad;
+        }
+        let b = w.tape.vec(self.at + 8, size as usize);
+        self.at += 8 + size;
+        self.left -= 1;
+        if plays(&b) { Step::More } else { Step::Torn }
+    }
+}
+
+/// Reads a number that has seven bits in each byte, and moves past it.
+fn number(b: &[u8], at: &mut usize) -> Option<usize> {
+    let mut n = 0usize;
+    for _ in 0..4 {
+        let x = *b.get(*at)?;
+        *at += 1;
+        n = n << 7 | (x & 0x7F) as usize;
+        if x < 0x80 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Whether a track's events fill it, and the last one is the end mark.
+fn plays(b: &[u8]) -> bool {
+    let mut at = 0usize;
+    let mut status = 0u8;
+    while at < b.len() {
+        if number(b, &mut at).is_none() {
+            return false;
+        }
+        let first = u8_at(b, at);
+        if first >= 0x80 {
+            status = first;
+            at += 1;
+        }
+        let len = match status {
+            0x80..=0xBF | 0xE0..=0xEF => Some(2),
+            0xC0..=0xDF => Some(1),
+            0xF0 | 0xF7 => number(b, &mut at),
+            0xFF => {
+                let kind = u8_at(b, at);
+                at += 1;
+                let len = number(b, &mut at);
+                if kind == 0x2F {
+                    return at == b.len() && len == Some(0);
+                }
+                len
+            }
+            _ => None,
+        };
+        let len = match len {
+            Some(len) if at + len <= b.len() => len,
+            _ => return false,
+        };
+        // The data of a note is below 128.
+        if status < 0xF0 && b[at..at + len].iter().any(|x| *x > 127) {
+            return false;
+        }
+        at += len;
+    }
+    false
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let mut walk = Tracks { at: 14, left: w.be16(10) };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 16 << 20, steps: 2 });
+    let size = walk.at.max(path.torn);
+    if size <= 14 {
+        return None;
+    }
+    // The first track's name is the song's.
+    let b = w.at(22, 128);
+    let name = if b.starts_with(&[0, 0xFF, 3]) && b[3] < 100 { title(&utf8(&b[4..4 + b[3] as usize])) } else { String::new() };
+    made(&w, size, path, used, "mid", name, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    #[test]
+    fn tracks_with_a_gap_in_one() {
+        let mut file = b"MThd\0\0\0\x06\0\x01\0\x03\x01\xE0".to_vec();
+        for t in 0..3u8 {
+            let mut track = vec![0, 0xFF, 3, 4, b'S', b'o', b'l', b'1' + t];
+            for i in 0..3000u32 {
+                // A note on, then off by its loudness of 0 with the same status.
+                track.extend_from_slice(&[0x81, 0x10, 0x90 | t, 40 + (i % 40) as u8, 90, 0x60, 40 + (i % 40) as u8, 0]);
+            }
+            track.extend_from_slice(&[0, 0xFF, 0x2F, 0]);
+            file.extend_from_slice(b"MTrk");
+            file.extend_from_slice(&(track.len() as u32).to_be_bytes());
+            file.extend(track);
+        }
+        assert!(starts(&file));
+        let mut data = file[..36864].to_vec();
+        data.resize(45056, 0xEE);
+        data.extend_from_slice(&file[36864..]);
+        data.resize(131_072, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 36864), Run::new(45056, file.len() as u64 - 36864)]);
+        assert_eq!((c.name.as_str(), c.size, c.health), ("Sol1", file.len() as u64, Health::Good));
+    }
+}
