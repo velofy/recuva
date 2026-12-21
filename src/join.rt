@@ -27,6 +27,10 @@ pub trait Walk: Clone {
     /// Where the next element starts.
     fn at(&self) -> u64;
     fn step(&mut self, w: &mut Window) -> Step;
+    /// About how many bytes it takes to check the elements up to `to`.
+    fn cost(&self, to: u64) -> u64 {
+        to - self.at()
+    }
 }
 
 pub struct Rules<'r> {
@@ -44,6 +48,8 @@ pub struct Path {
     /// A piece's last block couldn't be proved, only guessed.
     pub guessed: bool,
     pub joins: u32,
+    /// Where the element ends that the walk couldn't get over, if its header fits, or 0.
+    pub torn: u64,
 }
 
 const MAX_JOINS: u32 = 64;
@@ -78,6 +84,9 @@ pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
                 last = from;
                 continue;
             }
+        }
+        if torn {
+            path.torn = walk.at();
         }
         *walk = here;
         return path;
@@ -125,7 +134,7 @@ pub fn next_piece<W: Walk>(w: &Window, from: &W, to: &W, torn: bool, rules: &Rul
                 if steady(&mut try_it, from, rules.steps + 1).is_some() {
                     places.push(at);
                 }
-                budget = budget.saturating_sub(b - a);
+                budget = budget.saturating_sub(from.cost(b));
                 at += unit;
             }
             if !places.is_empty() {

@@ -1,0 +1,207 @@
+//! MP4 files that were written in fragments: each `moof` box has the tables of the `mdat` after it.
+//! Phones, browsers and streaming services write them.
+
+use crate::bmff::{self, Codec, Sample, FTYP, MDAT, MOOF, MOOV};
+use crate::carve::Carved;
+use crate::join::{follow, made, Rules, Step, Walk};
+use crate::kernel::{be32, be64};
+use crate::movie;
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Setup {
+    pub id: u32,
+    pub codec: Codec,
+    /// The size of a sample, if a fragment doesn't say.
+    pub size: u32,
+}
+
+#[derive(Clone)]
+struct Fragments {
+    at: u64,
+    number: u32,
+    tracks: Vec<Setup>,
+    /// The samples that the last `moof` promises.
+    due: Vec<Sample>,
+    data: u32,
+}
+
+impl Fragments {
+    /// Reads the tables of a fragment that starts at `base`.
+    fn promise(&mut self, b: &[u8], base: u64) -> bool {
+        self.due.clear();
+        let all = match bmff::inside(b, 8, b.len()) {
+            Some(all) => all,
+            None => return false,
+        };
+        for (kind, from, to) in all {
+            if &kind.to_be_bytes() == b"mfhd" {
+                let number = be32(b, from + 4);
+                if number <= self.number && self.number > 0 {
+                    return false;
+                }
+                self.number = number;
+            }
+            if &kind.to_be_bytes() == b"traf" && self.track(b, from, to, base).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn track(&mut self, b: &[u8], from: usize, to: usize, base: u64) -> Option<()> {
+        let mut base = base;
+        let mut size = 0u32;
+        let mut number = 0usize;
+        let mut next = 0u64;
+        for (kind, from, to) in bmff::inside(b, from, to)? {
+            let flags = be32(b, from) & 0xFF_FFFF;
+            if &kind.to_be_bytes() == b"tfhd" {
+                let id = be32(b, from + 4);
+                number = self.tracks.iter().position(|t| t.id == id)?;
+                size = self.tracks[number].size;
+                let mut at = from + 8;
+                if flags & 1 != 0 {
+                    base = be64(b, at);
+                    at += 8;
+                }
+                at += if flags & 2 != 0 { 4 } else { 0 };
+                at += if flags & 8 != 0 { 4 } else { 0 };
+                if flags & 0x10 != 0 {
+                    size = be32(b, at);
+                }
+            }
+            if &kind.to_be_bytes() == b"trun" {
+                let count = be32(b, from + 4) as usize;
+                let mut at = from + 8;
+                let mut place = next;
+                if flags & 1 != 0 {
+                    place = base.saturating_add_signed(be32(b, at) as i32 as i64);
+                    at += 4;
+                }
+                at += if flags & 4 != 0 { 4 } else { 0 };
+                let before = if flags & 0x100 != 0 { 4 } else { 0 };
+                let each = 4 * (flags >> 8 & 15).count_ones() as usize;
+                if each > 0 && count > (to.saturating_sub(at)) / each || count > 1_000_000 {
+                    return None;
+                }
+                for i in 0..count {
+                    let mine = if flags & 0x200 != 0 { be32(b, at + i * each + before) } else { size };
+                    self.due.push(Sample { at: place, size: mine, track: number as u16 });
+                    place = place.saturating_add(mine as u64);
+                }
+                next = place;
+            }
+        }
+        Some(())
+    }
+
+    /// Whether the samples are inside `from..to` and are what their codecs write.
+    fn kept(&self, w: &mut Window, from: u64, to: u64) -> bool {
+        for s in self.due.iter() {
+            if s.at < from || s.at.saturating_add(s.size as u64) > to || bmff::fits(w, s, self.tracks[s.track as usize].codec) == Some(false) {
+                return false;
+            }
+        }
+        self.due.iter().all(|s| s.size < 4 || bmff::clean(w, s, self.tracks[s.track as usize].codec))
+    }
+}
+
+impl Walk for Fragments {
+    fn at(&self) -> u64 {
+        self.at
+    }
+
+    fn step(&mut self, w: &mut Window) -> Step {
+        let a = match bmff::atom(w, self.at) {
+            Some(a) if a.size > 0 && (a.kind != FTYP || self.at == 0) => a,
+            _ => return if self.data > 0 && w.ends_at(self.at) { Step::End } else { Step::Bad },
+        };
+        if a.kind == MOOV {
+            match bmff::setup(w, &a) {
+                Some(tracks) => self.tracks = tracks,
+                None => return Step::Bad,
+            }
+        }
+        if a.kind == MOOF {
+            if a.size > 64 * 1024 * 1024 {
+                return Step::Bad;
+            }
+            let b = w.tape.vec(a.at, a.size as usize);
+            if !self.promise(&b, a.at) {
+                return Step::Bad;
+            }
+        }
+        let whole = a.kind != MDAT || self.kept(w, a.at + a.head, a.end());
+        if a.kind == MDAT {
+            self.data += 1;
+            self.due.clear();
+        }
+        self.at = a.end();
+        if whole { Step::More } else { Step::Torn }
+    }
+
+    fn cost(&self, _to: u64) -> u64 {
+        64 * self.due.len() as u64 + 4096
+    }
+}
+
+/// Rebuilds a file whose `moov` box has no samples of its own.
+pub fn carve(tape: Tape, brand: &[u8], used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(tape);
+    let mut walk = Fragments { at: 0, number: 0, tracks: Vec::new(), due: Vec::new(), data: 0 };
+    let rules = Rules { used, reach: 256 * 1024 * 1024, steps: 2 };
+    let path = follow(&mut w, &mut walk, &rules);
+    if walk.data == 0 && path.torn == 0 {
+        return None;
+    }
+    let top = bmff::chain(&mut w, 0);
+    let movie = match top.iter().find(|a| a.kind == MOOV) {
+        Some(a) => bmff::movie(&mut w, a)?,
+        None => return None,
+    };
+    made(&w, walk.at.max(path.torn), path, used, bmff::extension(brand, &movie), movie::name(&movie), movie.created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bmff::sample;
+    use crate::disk::{Memory, Source};
+    use crate::model::{Health, Run};
+
+    /// `count` fragments of ten samples each.
+    fn file(count: u32) -> Vec<u8> {
+        let mut out = sample::file(0, 0)[..24].to_vec();
+        out.extend(sample::empty_moov());
+        for i in 0..count {
+            let data = sample::media(10, 900);
+            let mut trun = vec![0u32, 10, 0];
+            trun.resize(13, 900);
+            let mut moof = sample::fragment(i + 1, &trun);
+            // The samples start after the box itself and the header of mdat.
+            let at = moof.len() as u32 + 8;
+            let size = moof.len();
+            moof[size - 44..size - 40].copy_from_slice(&at.to_be_bytes());
+            out.extend(moof);
+            out.extend(((data.len() + 8) as u32).to_be_bytes());
+            out.extend_from_slice(b"mdat");
+            out.extend(data);
+        }
+        out
+    }
+
+    #[test]
+    fn fragments_in_two_pieces() {
+        let file = file(12);
+        let mut data = file[..45056].to_vec();
+        data.resize(45056 + 16384, 0x20);
+        data.extend_from_slice(&file[45056..]);
+        data.resize(200_000, 0);
+        let src = Memory { data };
+        let c = movie::carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 45056), Run::new(61440, file.len() as u64 - 45056)]);
+        assert_eq!((c.ext, c.size, c.health), ("mp4", file.len() as u64, Health::Good));
+    }
+}

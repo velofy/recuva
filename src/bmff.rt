@@ -5,6 +5,7 @@
 
 use crate::kernel::{be16, be32, be64, u8_at};
 use crate::join::{Step, Walk};
+use crate::moof::Setup;
 use crate::tape::Window;
 use crate::text::utf8;
 
@@ -158,7 +159,7 @@ pub struct Movie {
 
 /// The boxes in `b`, as their kind and where their content starts and ends. `None` if they don't
 /// fill it.
-fn inside(b: &[u8], from: usize, to: usize) -> Option<Vec<(u32, usize, usize)>> {
+pub fn inside(b: &[u8], from: usize, to: usize) -> Option<Vec<(u32, usize, usize)>> {
     let mut out: Vec<(u32, usize, usize)> = Vec::new();
     let mut at = from;
     while at + 8 <= to {
@@ -254,6 +255,50 @@ pub fn movie(w: &mut Window, a: &Atom) -> Option<Movie> {
         return None;
     }
     out.samples.sort_by(|x, y| x.at.cmp(&y.at));
+    Some(out)
+}
+
+/// Whether the file's `moov` box says that the tables come in fragments after it.
+pub fn in_fragments(w: &mut Window) -> bool {
+    let mut at = 0u64;
+    while let Some(a) = atom(w, at) {
+        if a.kind == MOOV && a.size < MAX_MOOV {
+            let b = w.tape.vec(a.at, a.size as usize);
+            return inside(&b, a.head as usize, b.len()).is_some_and(|all| all.iter().any(|x| x.0 == code(b"mvex")));
+        }
+        if a.kind == MDAT || a.size == 0 {
+            return false;
+        }
+        at = a.end();
+    }
+    false
+}
+
+/// The tracks of a movie in fragments: their numbers, codecs and usual sample sizes.
+pub fn setup(w: &mut Window, a: &Atom) -> Option<Vec<Setup>> {
+    if a.size > MAX_MOOV {
+        return None;
+    }
+    let b = w.tape.vec(a.at, a.size as usize);
+    let mut out: Vec<Setup> = Vec::new();
+    let all = inside(&b, a.head as usize, b.len())?;
+    for (kind, from, to) in all.iter().copied() {
+        if kind == code(b"trak") {
+            let tkhd = child(&b, (from, to), b"tkhd")?.0;
+            let id = be32(&b, tkhd + if u8_at(&b, tkhd) == 1 { 20 } else { 12 });
+            let mut one = Movie::default();
+            track(&b, (from, to), &mut one)?;
+            out.push(Setup { id, codec: one.tracks[0].codec, size: 0 });
+        }
+    }
+    let mvex = all.iter().find(|x| x.0 == code(b"mvex"))?;
+    for (kind, from, _) in inside(&b, mvex.1, mvex.2)? {
+        if kind == code(b"trex") {
+            for t in out.iter_mut().filter(|t| t.id == be32(&b, from + 4)) {
+                t.size = be32(&b, from + 16);
+            }
+        }
+    }
     Some(out)
 }
 
@@ -600,6 +645,30 @@ pub mod sample {
         let mut all = put(b"mvhd", &head);
         all.extend(put(b"trak", &put(b"mdia", &mdia)));
         put(b"moov", &all)
+    }
+
+    /// A `moov` box that leaves the tables to the fragments.
+    pub fn empty_moov() -> Vec<u8> {
+        let mut head = words(&[0, 3_786_825_600, 0, 1000, 0]);
+        head.resize(100, 0);
+        let mut out = put(b"mvhd", &head);
+        let whole = moov(0, 0, 0);
+        let mut trak = put(b"tkhd", &words(&[0, 0, 0, 1, 0, 0]));
+        trak.extend_from_slice(&whole[8 + 108 + 8..]);
+        out.extend(put(b"trak", &trak));
+        out.extend(put(b"mvex", &put(b"trex", &words(&[0, 1, 1, 0, 0, 0]))));
+        put(b"moov", &out)
+    }
+
+    /// A `moof` box with one track fragment. `trun` is the content of its last box, after the flags.
+    pub fn fragment(number: u32, trun: &[u32]) -> Vec<u8> {
+        let mut run = words(trun);
+        run[..4].copy_from_slice(&0x201u32.to_be_bytes());
+        let mut traf = put(b"tfhd", &words(&[0x2_0000, 1]));
+        traf.extend(put(b"trun", &run));
+        let mut out = put(b"mfhd", &words(&[0, number]));
+        out.extend(put(b"traf", &traf));
+        put(b"moof", &out)
     }
 
     /// `ftyp`, then `mdat`, then `moov`, as a camera writes it.
