@@ -89,6 +89,8 @@ mod fat_tree;
 mod hfs;
 #[path = "../src/hfs_node.rt"]
 mod hfs_node;
+#[path = "../src/hfs_records.rt"]
+mod hfs_records;
 #[path = "../src/http.rt"]
 mod http;
 #[path = "../src/image.rt"]
