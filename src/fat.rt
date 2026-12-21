@@ -1,11 +1,40 @@
 //! FAT12, FAT16 and FAT32.
+//!
+//! - `fat_boot` reads the boot sector, `fat_table` the allocation table and `fat_dir`
+//!   directory entries.
+//! - `fat_space` keeps the clusters in use. exFAT uses it too.
 
 use crate::disk::Source;
+use crate::fat_boot::{self, Geometry};
+use crate::fat_dir;
+use crate::fat_table::Table;
+use crate::kernel::fit;
 use crate::model::{Hint, Hints, Sink, Volume};
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
-pub fn probe(_src: &dyn Source, _base: u64, _len: u64) -> Option<Volume> {
-    None
+pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
+    let g = fat_boot::open(src, base, len)?;
+    let label = match root_label(src, &g) {
+        Some(label) => label,
+        None => g.label.clone(),
+    };
+    Some(Volume { fs: g.kind, base: g.base, len: g.len, label, block: g.cluster as u32, lost: false })
+}
+
+/// The label that the root directory has. It is newer than the boot sector's.
+fn root_label(src: &dyn Source, g: &Geometry) -> Option<String> {
+    let mut raw: Vec<u8> = Vec::new();
+    if g.wide() {
+        let (pieces, _) = Table::new(src, g).chain(g.root_cluster, g.clusters(256 * 1024));
+        for (start, len) in pieces {
+            for i in 0..len {
+                raw.extend(crate::disk::read_vec(src, g.offset(start.saturating_add(i)), g.cluster as usize));
+            }
+        }
+    } else {
+        raw = crate::disk::read_vec(src, g.root, fit(g.root, g.root_len, src.size()) as usize);
+    }
+    fat_dir::label(&raw)
 }
 
 /// Reports every live and deleted file that the volume's own records describe.
@@ -19,3 +48,28 @@ pub fn sniff(_sector: &[u8]) -> Option<Hint> {
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
 pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::fat_boot::tests::format;
+    use crate::fat_dir::tests::short;
+    use crate::model::FsKind;
+
+    #[test]
+    fn the_label_comes_from_the_root_directory() {
+        for (kind, clusters, fs) in [(12, 3000, FsKind::Fat12), (16, 9000, FsKind::Fat16), (32, 70000, FsKind::Fat32)] {
+            let mut disk = vec![0u8; 40 * 1024 * 1024];
+            format(&mut disk, 512, kind, 1, clusters);
+            let src = Memory { data: disk.clone() };
+            let vol = probe(&src, 512, src.size()).unwrap();
+            assert_eq!((vol.fs, vol.base, vol.block), (fs, 512, 512));
+            assert_eq!(vol.label, if kind == 32 { "BOOTLABEL" } else { "" });
+            let g = fat_boot::open(&src, 512, u64::MAX).unwrap();
+            let root = if kind == 32 { g.offset(2) } else { g.root } as usize;
+            disk[root..root + 32].copy_from_slice(&short(b"MY CARD    ", 0x08, 0, 0));
+            assert_eq!(probe(&Memory { data: disk }, 512, u64::MAX).unwrap().label, "MY CARD");
+        }
+    }
+}
