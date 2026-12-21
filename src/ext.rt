@@ -61,8 +61,8 @@ pub fn survey(mut fs: Fs, sink: &mut dyn Sink) {
         log.replay(&mut fs);
     }
     let mut state = State::read(&fs, &mut budget, sink);
-    state.report(&fs, &mut budget, sink);
     let mut old = Old::collect(&fs, &mut state, log.as_ref(), &mut budget, sink);
+    state.report(&fs, &mut budget, sink);
     old.report(&fs, &mut state, log.as_ref(), &mut budget, sink);
 }
 

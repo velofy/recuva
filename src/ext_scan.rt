@@ -178,6 +178,16 @@ impl State {
             }
         }
         self.parts = parts;
+        self.sort_links();
+    }
+
+    /// Adds a name that the folders themselves don't have any more. `sort_links` has to follow.
+    pub fn add_link(&mut self, link: Link) {
+        self.links.push(link);
+    }
+
+    /// Puts the names in order, and gives the folders theirs.
+    pub fn sort_links(&mut self) {
         self.links.sort_by(|a, b| a.child.cmp(&b.child));
         for l in self.links.iter() {
             if let Some(f) = self.folders.get_mut(&l.child) {

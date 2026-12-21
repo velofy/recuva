@@ -15,7 +15,7 @@ use crate::ext_map::{self, Budget, Index};
 use crate::ext_scan::{found, lost_folder, Link, Seen, State, NOW, ROOT};
 use crate::kernel::{le16, u8_at};
 use crate::model::{Found, Health, Origin, Sink};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What tells one user of an inode number from the next: the generation, and the time of
 /// creation in inodes that have it.
@@ -65,6 +65,8 @@ pub struct Old {
     versions: HashMap<u32, Vec<Version>>,
     /// Old names, by what they name.
     names: HashMap<u32, Vec<Seen>>,
+    /// Live files and folders that no folder names. Their folder is damaged.
+    nameless: HashSet<u32>,
     /// The parents that deleted folders gave in their `..`, and when.
     parents: HashMap<u32, (u64, u32)>,
     /// Other content that live files had before, by the time.
@@ -82,6 +84,7 @@ impl Old {
         let mut old = Old {
             versions: HashMap::new(),
             names: HashMap::new(),
+            nameless: state.live.iter().map(|i| i.ino).filter(|i| *i != ROOT && state.link(*i).is_none()).collect(),
             parents: HashMap::new(),
             earlier: Vec::new(),
             owners: HashMap::new(),
@@ -110,6 +113,15 @@ impl Old {
         if let Some(log) = log {
             old.read_log_folders(fs, state, log, sink);
         }
+        for ino in std::mem::take(&mut old.nameless) {
+            if let Some(i) = state.inode(ino) {
+                let who = if old.versions.contains_key(&ino) { Some(id(i)) } else { None };
+                if let Some(s) = old.name_of(ino, i.is_dir(), who) {
+                    state.add_link(s.link.clone());
+                }
+            }
+        }
+        state.sort_links();
         old
     }
 
@@ -166,7 +178,7 @@ impl Old {
 
     /// Keeps a name, if an old state of an inode may need it.
     fn add_name(&mut self, s: Seen) {
-        if !self.versions.contains_key(&s.link.child) {
+        if !self.versions.contains_key(&s.link.child) && !self.nameless.contains(&s.link.child) {
             return;
         }
         let all = self.names.entry(s.link.child).or_default();
@@ -645,5 +657,19 @@ mod tests {
         let files = Catch::scan(&m.data);
         assert_eq!(paths(&files), vec!["/letter.txt deleted", "/letter.txt live"]);
         assert_eq!((files[1].size, files[1].runs[0].off), (19, 200 * 1024));
+    }
+
+    #[test]
+    fn names_live_files_whose_folder_is_damaged() {
+        let mut m = Maker::new(128);
+        let mut j = Journal::new(&mut m, 1000, 60, 0);
+        m.folder(2, 2, 100, &[(12, 2, "docs"), (14, 1, "b.txt")]);
+        m.folder(12, 2, 101, &[(13, 1, "a.txt")]);
+        m.file(13, 200, b"a");
+        m.file(14, 201, b"b");
+        let all = [m.copy(100), m.copy(101)];
+        j.commit(&mut m, &all);
+        m.block(100, &[0xFFu8; 1024]);
+        assert_eq!(paths(&Catch::scan(&m.data)), vec!["/b.txt live", "docs/a.txt live"]);
     }
 }
