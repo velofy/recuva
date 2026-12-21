@@ -35,6 +35,7 @@ MB = 1 << 20
 SECTOR = 512
 LINUX = ["ext2", "ext3", "ext4", "ntfs", "ntfs3", "fat16", "fat32", "exfat"]
 MAC = ["apfs", "hfs", "mac-fat32", "mac-exfat"]
+RAW = ["whole", "two-pieces", "three-pieces"]
 SCENARIOS = ["deleted", "fragmented", "formatted", "wiped", "overwritten"]
 # Folders that are deleted whole. A third of the other files is deleted one by one.
 FOLDERS = ["Photos/2024/Goa trip", "Documents/Taxes", "Documents/日本語", "Music/Phone", "Projects/app/level1", "Library/sizes"]
@@ -441,6 +442,57 @@ def finish(image, out, disk, info, files, root):
           f"{sum(1 for f in gone if f['intact'])} of them intact, {split} in pieces", flush=True)
 
 
+def make_raw(kind, out, files, root):
+    """An image with no file system: files at multiples of 4 KB, whole or cut into 2 or 3 pieces, with
+    zeros, noise, text and other files in between. The pieces are in order, as after most writes."""
+    pieces = RAW.index(kind) + 1
+    block = 4096
+    noise = Noise(f"raw:{kind}")
+    rng = noise.rng
+    # Random bytes have no format, so no tool can know where they start.
+    queue = [f for f in files if not f["path"].endswith(".dat")]
+    rng.shuffle(queue)
+    with tempfile.TemporaryDirectory(prefix="recuva-build-") as tmp:
+        image = Path(tmp, "disk.img")
+        with open(image, "wb") as disk:
+
+            def put(data):
+                disk.write(data + bytes(-len(data) % block))
+
+            def gap(most):
+                size = rng.randint(1, most) * block
+                put(bytes(size) if rng.random() < 0.4 else noise.next(size)[1])
+
+            gap(64)
+            left = list(queue)
+            while left:
+                f = left.pop()
+                data = (root / f["path"]).read_bytes()
+                blocks = len(data) // block
+                cuts = sorted(rng.sample(range(1, blocks), pieces - 1)) if blocks > 2 * pieces else []
+                ends = [c * block for c in cuts] + [len(data)]
+                start = 0
+                for end in ends:
+                    put(data[start:end])
+                    start = end
+                    if end == len(data):
+                        break
+                    small = next((o for o in reversed(left) if o["size"] < 2 * MB), None)
+                    if small and rng.random() < 0.5:
+                        left.remove(small)
+                        put((root / small["path"]).read_bytes())
+                    else:
+                        gap(256)
+                if rng.random() < 0.6:
+                    gap(64)
+            disk.truncate((disk.tell() // MB + 16) * MB)
+            size = disk.tell()
+        info = {"image": f"raw-{kind}.img", "system": "raw", "scenario": kind, "size": size, "table": "none", "offset": 0,
+                "names": False, "made_with": "build.py"}
+        disk = Disk(None, queue, root)
+        finish(image, out, disk, info, queue, root)
+
+
 def make(system, scenario, out, files, root):
     size = size_for(sum(f["size"] for f in files), scenario)
     with tempfile.TemporaryDirectory(prefix="recuva-build-") as tmp:
@@ -496,9 +548,9 @@ def main():
     out = work / "images"
     out.mkdir(exist_ok=True)
     files = make_corpus(work, a.small, a.here)
-    systems = a.systems.split(",") if a.systems else LINUX + (MAC if sys.platform == "darwin" else [])
-    chosen = a.scenarios.split(",") if a.scenarios else SCENARIOS
-    unknown = [s for s in systems if s not in [*LINUX, *MAC]] + [s for s in chosen if s not in SCENARIOS]
+    systems = a.systems.split(",") if a.systems else LINUX + (MAC if sys.platform == "darwin" else []) + ["raw"]
+    chosen = a.scenarios.split(",") if a.scenarios else SCENARIOS + RAW
+    unknown = [s for s in systems if s not in [*LINUX, *MAC, "raw"]] + [s for s in chosen if s not in SCENARIOS + RAW]
     if unknown:
         ap.error(f"unknown: {', '.join(unknown)}")
     scenarios = [s for s in SCENARIOS if s in chosen]
@@ -510,6 +562,10 @@ def main():
     for system in linux + [s for s in systems if s in MAC]:
         for scenario in scenarios:
             make(system, scenario, out, files, root)
+    if "raw" in systems:
+        for kind in RAW:
+            if kind in chosen:
+                make_raw(kind, out, files, root)
 
 
 if __name__ == "__main__":
