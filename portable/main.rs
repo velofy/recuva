@@ -96,6 +96,8 @@ mod json;
 mod kernel {
     include!(concat!(env!("OUT_DIR"), "/kernel.rs"));
 }
+#[path = "../src/lzfse.rt"]
+mod lzfse;
 #[path = "../src/lznt1.rt"]
 mod lznt1;
 #[path = "../src/lzvn.rt"]

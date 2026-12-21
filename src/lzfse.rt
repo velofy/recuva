@@ -1,0 +1,327 @@
+//! LZFSE, the codec that macOS uses for its smallest compressed files.
+//!
+//! The format is the one of Apple's BSD-licensed LZFSE reference. A stream is a chain of
+//! blocks. A compressed block has two bit strings, both read from their end: literals, and
+//! triples of a literal count, a match length and a distance. Both are coded with finite
+//! state entropy tables, whose frequencies are in the block's header.
+
+use crate::kernel::{le16, le32, le64, u8_at};
+use crate::lzvn;
+
+const LENGTHS: usize = 20;
+const DISTANCES: usize = 64;
+const BYTES: usize = 256;
+const MAX_LITERALS: usize = 40_000;
+const MAX_MATCHES: usize = 10_000;
+
+const LENGTH_BITS: [u32; LENGTHS] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 5, 8];
+const MATCH_BITS: [u32; LENGTHS] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 5, 8, 11];
+
+/// The sizes and first states of a compressed block.
+#[derive(Clone, Copy, Default)]
+struct Block {
+    raw: usize,
+    literals: usize,
+    matches: usize,
+    literal_bytes: usize,
+    triple_bytes: usize,
+    literal_slack: usize,
+    triple_slack: usize,
+    literal_states: [usize; 4],
+    states: [usize; 3],
+    header: usize,
+}
+
+/// A state of a decoder table.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    /// The bits that pick the next state, which start at `next`.
+    bits: u32,
+    next: u32,
+    /// The bits that are added to `value`.
+    extra: u32,
+    value: u32,
+}
+
+/// A bit string that is read from its end.
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Bits<'a> {
+    /// `slack` bits at the end aren't used.
+    fn new(data: &'a [u8], slack: usize) -> Option<Bits<'a>> {
+        let at = (data.len() * 8).checked_sub(slack)?;
+        Some(Bits { data, at })
+    }
+
+    /// Takes up to 32 bits.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        self.at = self.at.checked_sub(n as usize)?;
+        let word = le64(self.data, self.at / 8) >> (self.at % 8);
+        Some((word & ((1u64 << n) - 1)) as u32)
+    }
+}
+
+/// Takes the output of a stream, up to `limit` bytes. Damaged input ends it early.
+pub fn decode(input: &[u8], limit: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0usize;
+    while out.len() < limit {
+        let rest = match input.get(at..) {
+            Some(r) if r.len() >= 8 => r,
+            _ => return out,
+        };
+        let raw = le32(rest, 4) as usize;
+        let size = match &rest[..4] {
+            b"bvx-" => {
+                let n = raw.min(limit - out.len()).min(rest.len() - 8);
+                out.extend_from_slice(&rest[8..8 + n]);
+                8 + raw
+            }
+            b"bvxn" => {
+                let size = le32(rest, 8) as usize;
+                let to = out.len().saturating_add(raw).min(limit);
+                match rest.get(12..12 + size) {
+                    Some(part) => lzvn::decode(part, &mut out, to),
+                    None => return out,
+                }
+                12 + size
+            }
+            b"bvx1" | b"bvx2" => match compressed(rest, &mut out, limit) {
+                Some(size) => size,
+                None => return out,
+            },
+            _ => return out,
+        };
+        at += size;
+    }
+    out
+}
+
+/// Decodes a compressed block, and returns its size.
+fn compressed(input: &[u8], out: &mut Vec<u8>, limit: usize) -> Option<usize> {
+    let mut freq = [0u16; LENGTHS * 2 + DISTANCES + BYTES];
+    let b = if &input[..4] == b"bvx1" { plain_header(input, &mut freq) } else { packed_header(input, &mut freq)? };
+    let states = b.states;
+    if b.literals > MAX_LITERALS || b.literals % 4 != 0 || b.matches > MAX_MATCHES || states[0] > 63 || states[1] > 63 {
+        return None;
+    }
+    let first = b.header + b.literal_bytes;
+    let size = first + b.triple_bytes;
+    let literals = literals(input.get(b.header..first)?, &b, &freq[LENGTHS * 2 + DISTANCES..])?;
+    let mut distance_bits = [0u32; DISTANCES];
+    for (i, x) in distance_bits.iter_mut().enumerate() {
+        *x = i as u32 / 4;
+    }
+    let lengths = table(64, &freq[..LENGTHS], &LENGTH_BITS)?;
+    let matches = table(64, &freq[LENGTHS..LENGTHS * 2], &MATCH_BITS)?;
+    let distances = table(256, &freq[LENGTHS * 2..LENGTHS * 2 + DISTANCES], &distance_bits)?;
+    let mut bits = Bits::new(input.get(first..size)?, b.triple_slack)?;
+    let mut state = [states[0], states[1], states[2]];
+    let mut used = 0usize;
+    let mut back = 0usize;
+    let end = out.len().saturating_add(b.raw).min(limit);
+    for _ in 0..b.matches {
+        let len = value(&mut bits, &lengths, &mut state[0])?;
+        let copy = value(&mut bits, &matches, &mut state[1])?;
+        let far = value(&mut bits, &distances, &mut state[2])?;
+        if far != 0 {
+            back = far;
+        }
+        let part = literals.get(used..used + len)?;
+        used += len;
+        out.extend_from_slice(&part[..len.min(end - out.len())]);
+        let copy = copy.min(end - out.len());
+        if copy > 0 && !lzvn::repeat(out, back, copy) {
+            return None;
+        }
+    }
+    Some(size)
+}
+
+/// Decodes the literals: four states take turns.
+fn literals(input: &[u8], b: &Block, freq: &[u16]) -> Option<Vec<u8>> {
+    let table = table(1024, freq, &[0u32; BYTES])?;
+    let mut bits = Bits::new(input, b.literal_slack)?;
+    let mut states = b.literal_states;
+    let mut out: Vec<u8> = Vec::with_capacity(b.literals);
+    for i in 0..b.literals {
+        out.push(value(&mut bits, &table, &mut states[i % 4])? as u8);
+    }
+    Some(out)
+}
+
+/// Decodes a value, and moves to the next state.
+fn value(bits: &mut Bits, table: &[Entry], state: &mut usize) -> Option<usize> {
+    let e = table.get(*state)?;
+    let taken = bits.take(e.bits + e.extra)?;
+    *state = (e.next + (taken >> e.extra)) as usize;
+    Some((e.value + (taken & ((1 << e.extra) - 1))) as usize)
+}
+
+/// Builds the table for symbols that fill `size` states as often as `freq` says. `extra`
+/// has the number of bits that follow each symbol, and the values are packed end to end.
+fn table(size: u32, freq: &[u16], extra: &[u32]) -> Option<Vec<Entry>> {
+    let literal = extra.len() == BYTES;
+    let mut out: Vec<Entry> = Vec::with_capacity(size as usize);
+    let mut base = 0u32;
+    for (i, f) in freq.iter().enumerate() {
+        let f = *f as u32;
+        let bits = *extra.get(i)?;
+        if out.len() as u32 + f > size {
+            return None;
+        }
+        if f > 0 {
+            let shift = f.leading_zeros() - size.leading_zeros();
+            let split = ((2 * size) >> shift) - f;
+            for j in 0..f {
+                let (bits_for_state, next) = if j < split {
+                    (shift, ((f + j) << shift) - size)
+                } else {
+                    (shift - 1, (j - split) << (shift - 1))
+                };
+                let value = if literal { i as u32 } else { base };
+                out.push(Entry { bits: bits_for_state, next, extra: bits, value });
+            }
+        }
+        base += 1 << bits;
+    }
+    // States that no symbol has can't be reached by a sound stream.
+    out.resize(size as usize, Entry::default());
+    Some(out)
+}
+
+/// Reads the header of the first version, which has every field at its full size.
+fn plain_header(b: &[u8], freq: &mut [u16]) -> Block {
+    for (i, f) in freq.iter_mut().enumerate() {
+        *f = le16(b, 50 + i * 2);
+    }
+    let mut literal_states = [0usize; 4];
+    for (i, s) in literal_states.iter_mut().enumerate() {
+        *s = le16(b, 32 + i * 2) as usize;
+    }
+    Block {
+        raw: le32(b, 4) as usize,
+        literals: le32(b, 12) as usize,
+        matches: le32(b, 16) as usize,
+        literal_bytes: le32(b, 20) as usize,
+        triple_bytes: le32(b, 24) as usize,
+        literal_slack: (le32(b, 28) as i32).unsigned_abs() as usize,
+        triple_slack: (le32(b, 40) as i32).unsigned_abs() as usize,
+        literal_states,
+        states: [le16(b, 44) as usize, le16(b, 46) as usize, le16(b, 48) as usize],
+        header: 772,
+    }
+}
+
+/// Reads the header of the second version, where the fields and frequencies are packed.
+fn packed_header(b: &[u8], freq: &mut [u16]) -> Option<Block> {
+    let field = |word: usize, from: u32, bits: u32| -> usize {
+        ((le64(b, 8 + word * 8) >> from) & ((1u64 << bits) - 1)) as usize
+    };
+    let mut literal_states = [0usize; 4];
+    for (i, s) in literal_states.iter_mut().enumerate() {
+        *s = field(1, i as u32 * 10, 10);
+    }
+    let out = Block {
+        raw: le32(b, 4) as usize,
+        literals: field(0, 0, 20),
+        matches: field(0, 40, 20),
+        literal_bytes: field(0, 20, 20),
+        triple_bytes: field(1, 40, 20),
+        // Stored with 7 added, so they are 0 or less without it.
+        literal_slack: 7usize.checked_sub(field(0, 60, 3))?,
+        triple_slack: 7usize.checked_sub(field(1, 60, 3))?,
+        literal_states,
+        states: [field(2, 32, 10), field(2, 42, 10), field(2, 52, 10)],
+        header: field(2, 0, 32),
+    };
+    if out.header < 32 || out.header > b.len() {
+        return None;
+    }
+    if out.header == 32 {
+        return Some(out);
+    }
+    // Each frequency takes 2 to 14 bits, from the low end of the string.
+    let table = &b[32..out.header];
+    let mut at = 0usize;
+    for f in freq.iter_mut() {
+        let word = (le32(table, at / 8) >> (at % 8)) as usize;
+        let (value, bits) = match word & 31 {
+            x if x & 3 == 0 => (0, 2),
+            x if x & 3 == 2 => (1, 2),
+            x if x & 7 == 1 => (2, 3),
+            x if x & 7 == 5 => (3, 3),
+            x if x & 7 == 3 => (4 + (x >> 3), 5),
+            x if x & 15 == 7 => (8 + ((word >> 4) & 15), 8),
+            _ => (24 + ((word >> 4) & 1023), 14),
+        };
+        *f = value as u16;
+        at += bits;
+    }
+    if at > table.len() * 8 || u8_at(b, 0) == 0 { None } else { Some(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Made with Apple's libcompression from the text of `lzvn`'s test, twice.
+    const SAMPLE: &[u8] = &[
+        98, 118, 120, 50, 26, 23, 0, 0, 36, 3, 48, 27, 0, 35, 0, 0, 14, 59, 60, 30, 194, 75, 0, 112,
+        161, 0, 0, 0, 63, 8, 160, 9, 25, 0, 16, 0, 96, 60, 6, 131, 0, 4, 0, 0, 248, 14, 216, 223,
+        198, 29, 0, 0, 108, 224, 27, 0, 54, 0, 108, 0, 246, 23, 176, 217, 0, 0, 0, 0, 0, 0, 32, 0,
+        0, 0, 0, 0, 0, 0, 240, 67, 0, 0, 0, 32, 127, 193, 155, 240, 42, 60, 10, 143, 193, 183, 240, 26,
+        252, 4, 79, 194, 107, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 252, 7, 95, 193, 155, 240, 41, 60, 9,
+        15, 130, 170, 234, 210, 106, 85, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 179, 99, 171, 147,
+        138, 58, 170, 122, 67, 34, 75, 246, 119, 182, 230, 48, 2, 89, 24, 145, 189, 72, 168, 234, 212, 50, 116, 148,
+        207, 38, 62, 36, 80, 74, 26, 64, 24, 172, 8, 97, 212, 219, 25, 88, 180, 182, 71, 191, 134, 68, 4, 221,
+        26, 185, 75, 3, 89, 112, 123, 113, 98, 38, 102, 102, 169, 5, 145, 220, 105, 243, 79, 45, 11, 180, 39, 222,
+        45, 113, 240, 197, 134, 160, 137, 1, 96, 122, 252, 208, 112, 34, 40, 72, 223, 73, 229, 19, 163, 23, 193, 95,
+        33, 52, 109, 153, 233, 37, 58, 186, 6, 186, 156, 61, 85, 73, 70, 78, 137, 64, 101, 126, 176, 160, 103, 160,
+        242, 81, 29, 23, 3, 179, 177, 47, 51, 18, 177, 242, 113, 96, 119, 92, 224, 200, 67, 140, 150, 87, 44, 14,
+        130, 177, 252, 58, 109, 207, 129, 87, 191, 244, 33, 129, 249, 86, 175, 135, 65, 61, 230, 9, 35, 229, 145, 165,
+        166, 249, 232, 46, 63, 34, 71, 49, 186, 241, 246, 25, 15, 164, 110, 33, 158, 59, 26, 2, 55, 113, 136, 26,
+        4, 160, 63, 100, 113, 15, 6, 104, 105, 254, 198, 203, 162, 152, 249, 155, 239, 232, 250, 175, 64, 153, 161, 90,
+        209, 242, 80, 131, 238, 111, 240, 198, 135, 41, 4, 129, 246, 208, 224, 96, 57, 210, 62, 220, 108, 66, 141, 194,
+        135, 128, 60, 176, 4, 223, 65, 72, 125, 31, 144, 89, 232, 178, 73, 120, 228, 38, 28, 45, 83, 141, 96, 18,
+        12, 196, 236, 154, 85, 142, 14, 64, 79, 215, 110, 11, 77, 245, 223, 31, 7, 174, 240, 165, 129, 104, 45, 228,
+        211, 161, 190, 186, 196, 242, 72, 196, 52, 170, 54, 119, 164, 81, 199, 175, 125, 40, 248, 224, 7, 223, 176, 194,
+        254, 59, 80, 94, 54, 193, 51, 252, 171, 188, 114, 236, 84, 164, 147, 235, 202, 161, 214, 45, 80, 65, 188, 168,
+        99, 206, 231, 251, 255, 113, 202, 253, 154, 249, 32, 137, 93, 47, 2, 250, 54, 79, 188, 225, 245, 145, 61, 153,
+        186, 37, 78, 20, 108, 197, 107, 150, 66, 146, 1, 218, 156, 110, 7, 185, 116, 127, 58, 222, 75, 124, 198, 65,
+        4, 218, 213, 156, 23, 72, 62, 252, 48, 6, 255, 255, 209, 244, 153, 123, 127, 247, 75, 236, 15, 245, 243, 79,
+        251, 119, 127, 86, 101, 177, 251, 212, 218, 18, 244, 197, 228, 47, 127, 103, 29, 78, 141, 1, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 64, 71, 32, 34, 251, 255, 171, 240, 174, 91, 162, 247, 226, 67, 116, 22, 130, 220, 117,
+        203, 173, 68, 46, 118, 59, 129, 91, 18, 117, 233, 42, 183, 110, 79, 232, 150, 101, 59, 23, 173, 251, 10, 120,
+        182, 89, 227, 108, 105, 191, 141, 53, 107, 172, 25, 219, 86, 182, 173, 183, 125, 57, 99, 209, 44, 227, 213, 98,
+        118, 120, 36,
+    ];
+
+    #[test]
+    fn decodes_what_macos_made() {
+        let text = crate::lzvn::tests::sample().repeat(2);
+        let all = decode(SAMPLE, 1_000_000);
+        assert_eq!(all.len(), text.len());
+        assert!(all == text.as_bytes());
+        assert!(decode(SAMPLE, 777) == text.as_bytes()[..777]);
+        assert_eq!(decode(b"bvx-\x03\0\0\0abcbvx$", 100), b"abc");
+    }
+
+    #[test]
+    fn survives_damage() {
+        let mut x = 1u32;
+        for _ in 0..3000 {
+            let mut b = SAMPLE.to_vec();
+            for _ in 0..3 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let at = (x >> 8) as usize % b.len();
+                b[at] = x as u8;
+            }
+            assert!(decode(&b, 5000).len() <= 5000);
+        }
+    }
+}
