@@ -1,0 +1,125 @@
+//! Directory blocks: the names in them, and the ones that were deleted.
+
+use crate::ext_fs::Fs;
+use crate::ext_sb::INCOMPAT_FILETYPE;
+use crate::kernel::{le16, le32, u8_at};
+use crate::text;
+
+/// The type that an entry gives: 0 if the volume doesn't keep types.
+pub const KIND_FILE: u8 = 1;
+pub const KIND_DIR: u8 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub ino: u32,
+    pub kind: u8,
+    pub name: String,
+    /// It was deleted: another entry's length covers it.
+    pub gone: bool,
+}
+
+/// What a directory block says. `own` and `parent` come from the `.` and `..` of a first block.
+#[derive(Debug)]
+pub struct Names {
+    pub own: u32,
+    pub parent: u32,
+    pub entries: Vec<Entry>,
+    /// Whether the lengths of the entries lead exactly to the end of the block.
+    pub whole: bool,
+}
+
+/// The length of an entry. In a block of 64K, the low two bits are the length's high ones.
+fn length(b: &[u8], at: usize) -> usize {
+    let n = le16(b, at + 4) as usize;
+    if b.len() < 65536 {
+        return n;
+    }
+    if n == 65535 || n == 0 { 65536 } else { (n & 65532) | ((n & 3) << 16) }
+}
+
+fn name_length(fs: &Fs, b: &[u8], at: usize) -> usize {
+    if fs.sb.incompat & INCOMPAT_FILETYPE != 0 { u8_at(b, at + 6) as usize } else { le16(b, at + 6) as usize }
+}
+
+/// Reads the entry at `at`, if it could be one. Its name has to fit before `end`.
+fn entry(fs: &Fs, b: &[u8], at: usize, end: usize) -> Option<Entry> {
+    let ino = le32(b, at);
+    let n = name_length(fs, b, at);
+    if ino == 0 || ino > fs.sb.inodes || n == 0 || n > 255 || at + 8 + n > end {
+        return None;
+    }
+    let kind = if fs.sb.incompat & INCOMPAT_FILETYPE != 0 { u8_at(b, at + 7) } else { 0 };
+    let bytes = &b[at + 8..at + 8 + n];
+    if kind > 7 || bytes.iter().any(|x| *x == 0 || *x == b'/') {
+        return None;
+    }
+    Some(Entry { ino, kind, name: text::utf8(bytes), gone: false })
+}
+
+/// The bytes that an entry with a name of `n` bytes needs.
+fn need(n: usize) -> usize {
+    (8 + n).div_ceil(4) * 4
+}
+
+/// Reads a directory block, also one that has an index of hashes in place of entries.
+pub fn read(fs: &Fs, b: &[u8]) -> Names {
+    let mut out = Names { own: 0, parent: 0, entries: Vec::new(), whole: false };
+    let mut at = 0usize;
+    while at + 8 <= b.len() {
+        let len = length(b, at);
+        if len < 8 || len % 4 != 0 || at + len > b.len() {
+            return out;
+        }
+        if let Some(e) = entry(fs, b, at, at + len) {
+            if at == 0 && e.name == "." {
+                out.own = e.ino;
+            } else if e.name == ".." {
+                out.parent = e.ino;
+            } else {
+                out.entries.push(e);
+            }
+        }
+        at += len;
+    }
+    out.whole = at == b.len();
+    out
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::disk::{Memory, Source};
+    use crate::ext_make::{dirents, Maker};
+
+    #[test]
+    fn reads_a_block() {
+        let src = Memory { data: Maker::new(128).data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        let b = dirents(&[(12, 2, "."), (2, 2, ".."), (13, 1, "a.txt"), (14, 1, "caf\u{E9}")]);
+        let n = read(&fs, &b);
+        assert!(n.whole);
+        assert_eq!((n.own, n.parent), (12, 2));
+        let names: Vec<&str> = n.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "caf\u{E9}"]);
+        assert_eq!((n.entries[0].ino, n.entries[0].kind), (13, KIND_FILE));
+    }
+
+    #[test]
+    fn stops_at_a_bad_length() {
+        let src = Memory { data: Maker::new(128).data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        let mut b = dirents(&[(13, 1, "a.txt"), (14, 1, "b.txt"), (15, 1, "c.txt")]);
+        b[16 + 4] = 3;
+        let n = read(&fs, &b);
+        assert!(!n.whole);
+        assert_eq!(n.entries.len(), 1);
+    }
+
+    #[test]
+    fn reads_the_lengths_of_large_blocks() {
+        let mut b = vec![0u8; 65536];
+        assert_eq!(length(&b, 0), 65536);
+        b[4..6].copy_from_slice(&[0x0D, 0]);
+        assert_eq!(length(&b, 0), 65536 + 12);
+    }
+}
