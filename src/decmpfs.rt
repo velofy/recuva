@@ -17,6 +17,8 @@ const CHUNK: usize = 64 * 1024;
 /// The size of the attribute's header.
 const HEAD: usize = 16;
 
+/// More than any value of the attribute has.
+pub const MAX_VALUE: u64 = 64 * 1024;
 pub const ATTRIBUTE: &str = "com.apple.decmpfs";
 pub const FORK: &str = "com.apple.ResourceFork";
 

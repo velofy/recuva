@@ -3,6 +3,7 @@
 use crate::apfs_node::Place;
 use crate::apfs_records::{Attr, Extent, Inode, Records, ROOT};
 use crate::decmpfs;
+use crate::disk::{read_vec, Source};
 use crate::model::{push_run, Found, FsKind, Health, Origin, Run};
 use std::collections::{BTreeMap, HashMap};
 
@@ -168,7 +169,7 @@ fn attr<'a>(all: &'a [Attr], name: &str, xid: u64) -> Option<&'a Attr> {
 
 /// Finds the content of a file as it was at one version of its inode. `more` has records
 /// that can fill in what `records` lacks.
-pub fn body(place: &Place, records: &Records, more: Option<&Records>, i: &Inode) -> Body {
+pub fn body(src: &dyn Source, place: &Place, records: &Records, more: Option<&Records>, i: &Inode) -> Body {
     let lay = |stream: u64, size: u64| -> Layout {
         let own = records.extents_of(stream);
         match more.map(|m| m.extents_of(stream)) {
@@ -188,6 +189,20 @@ pub fn body(place: &Place, records: &Records, more: Option<&Records>, i: &Inode)
     let attrs = records.attrs_of(i.id);
     if let Some(a) = attr(attrs, decmpfs::ATTRIBUTE, i.xid) {
         out.packed = Some(a.value.clone());
+        if a.stream != 0 {
+            // A value of more than a few hundred bytes is in blocks of its own.
+            let mut value: Vec<u8> = Vec::new();
+            let mut left = a.size.min(decmpfs::MAX_VALUE) as usize;
+            for run in lay(a.stream, left as u64).runs.iter() {
+                let n = run.len.min(left as u64) as usize;
+                if run.is_hole() {
+                    break;
+                }
+                value.extend_from_slice(&read_vec(src, run.off, n));
+                left -= n;
+            }
+            out.packed = Some(value);
+        }
     }
     if let Some(a) = attr(attrs, decmpfs::FORK, i.xid) {
         out.size = a.size;

@@ -45,7 +45,7 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     let many = known.iter().filter(|k| k.current).count() > 1;
     for k in known.iter() {
         let top = if many { k.name.as_str() } else { "" };
-        report_live(&c.place, &k.live, top, sink);
+        report_live(src, &c.place, &k.live, top, sink);
     }
     let strays = old::near(src, &c, &seen, sink);
     old::rebuild(src, &c, &mut known, &strays, &mut seen, Origin::Deleted, sink);
@@ -150,13 +150,13 @@ fn read_live(
     Some((records, map))
 }
 
-fn report_live(place: &Place, live: &Records, top: &str, sink: &mut dyn Sink) {
+fn report_live(src: &dyn Source, place: &Place, live: &Records, top: &str, sink: &mut dyn Sink) {
     let mut folders = Folders::new(vec![live], top);
     for i in live.inodes.iter() {
         if !i.is_file() {
             continue;
         }
-        let body = files::body(place, live, None, i);
+        let body = files::body(src, place, live, None, i);
         let more = files::attr_blocks(place, live, i, &body);
         for (parent, name) in files::names(live, i) {
             let mut file = files::build(i, &body, &name, folders.path(parent), Origin::Live);
@@ -640,6 +640,9 @@ mod tests {
         fork.resize(4096, 0);
         let fork = image.write(&fork);
         let big = image.content(7, 4096);
+        let mut stored = b"fpmc\x09\0\0\0\x84\x03\0\0\0\0\0\0\xCC".to_vec();
+        stored.resize(17 + 900, 5);
+        let stored = image.write(&stored);
         let packed = |kind: u8, text: &[u8]| -> Vec<u8> {
             let mut v = b"fpmc".to_vec();
             v.extend_from_slice(&[kind, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]);
@@ -654,25 +657,30 @@ mod tests {
         all.push(attr_stream(32, "com.apple.ResourceFork", 42, 4096));
         all.push(inode(33, 2, 33, 0x81A4, 4000, "both"));
         all.push(attr_stream(33, "com.apple.ResourceFork", 42, 4096));
+        all.push(inode(34, 2, 34, 0x81A4, 0, "medium"));
+        all.push(attr_stream(34, "com.apple.decmpfs", 43, 917));
         all.push(extent(33, 0, 4096, big));
         all.push(extent(41, 0, 4096, fork));
-        all.push(extent(42, 0, 4096, big + 1));
+        all.push(extent(42, 0, 4096, big + 2));
+        all.push(extent(43, 0, 4096, stored));
         let state = |leaves: Vec<Vec<Entry>>| State { name: "Main", flags: 1, leaves };
         image.write(&vec![0u8; 4096]);
         image.checkpoint(3, &[state(vec![all.clone()])]);
         let (src, bag) = scanned(&image);
-        assert_eq!(bag.list(), vec!["live /small", "live /large", "live /Icon.rsrc", "live /both"]);
+        assert_eq!(bag.list(), vec!["live /small", "live /large", "live /Icon.rsrc", "live /both", "live /medium"]);
         assert_eq!(bytes(&src, &bag.files[0]), b"HELLO");
         assert_eq!(bytes(&src, &bag.files[1]), b"hello");
         assert_eq!(bytes(&src, &bag.files[3]), vec![7u8; 4000]);
-        assert_eq!(bag.files[3].runs, vec![crate::model::Run::new(big * 4096, 4096), crate::model::Run::new((big + 1) * 4096, 4096)]);
+        assert_eq!(bytes(&src, &bag.files[4]), vec![5u8; 900]);
+        assert_eq!(bag.files[3].runs, vec![crate::model::Run::new(big * 4096, 4096), crate::model::Run::new((big + 2) * 4096, 4096)]);
         // The same files after they were deleted.
         image.checkpoint(4, &[state(tree(&[]))]);
         let (src, bag) = scanned(&image);
         let mut got: Vec<(String, Vec<u8>)> = bag.files.iter().map(|f| (f.name.clone(), bytes(&src, f))).collect();
         got.sort();
-        assert_eq!(got.len(), 4);
+        assert_eq!(got.len(), 5);
         assert_eq!(got[2], ("large".to_string(), b"hello".to_vec()));
-        assert_eq!(got[3], ("small".to_string(), b"HELLO".to_vec()));
+        assert_eq!(got[3], ("medium".to_string(), vec![5u8; 900]));
+        assert_eq!(got[4], ("small".to_string(), b"HELLO".to_vec()));
     }
 }

@@ -328,11 +328,11 @@ fn place_of(versions: &[Inode], at: usize) -> (u64, String) {
 }
 
 /// Builds the versions of a file that the current tree doesn't have.
-fn versions(c: &Container, known: &Known, all: &[Inode], folders: &mut Folders, origin: Origin, out: &mut Vec<Candidate>) {
+fn versions(src: &dyn Source, c: &Container, known: &Known, all: &[Inode], folders: &mut Folders, origin: Origin, out: &mut Vec<Candidate>) {
     let mut given: Vec<u64> = Vec::new();
     let live = known.live.inodes_of(all[0].id);
     for now in live.iter() {
-        given.push(files::body(&c.place, &known.live, None, now).mark());
+        given.push(files::body(src, &c.place, &known.live, None, now).mark());
     }
     // A leaf that hasn't changed since is still part of the current tree.
     let more = if live.is_empty() { None } else { Some(&known.live) };
@@ -340,7 +340,7 @@ fn versions(c: &Container, known: &Known, all: &[Inode], folders: &mut Folders, 
         if !v.is_file() || v.flags & TRUNCATING != 0 {
             continue;
         }
-        let body = files::body(&c.place, &known.old, more, v);
+        let body = files::body(src, &c.place, &known.old, more, v);
         // The same start means that it is the same file with fewer or more bytes.
         if body.is_empty() || given.contains(&body.mark()) {
             continue;
@@ -357,7 +357,7 @@ fn versions(c: &Container, known: &Known, all: &[Inode], folders: &mut Folders, 
 }
 
 /// Finds the files of a volume that old versions of its tree have and the current one doesn't.
-fn deleted(c: &Container, known: &mut Known, top: &str, origin: Origin, sink: &dyn Sink) -> Vec<Candidate> {
+fn deleted(src: &dyn Source, c: &Container, known: &mut Known, top: &str, origin: Origin, sink: &dyn Sink) -> Vec<Candidate> {
     known.old.sort();
     let known: &Known = known;
     let mut folders = Folders::new(vec![&known.live, &known.old], top);
@@ -365,7 +365,7 @@ fn deleted(c: &Container, known: &mut Known, top: &str, origin: Origin, sink: &d
     let mut at = 0usize;
     while at < known.old.inodes.len() && !sink.stopped() {
         let all = known.old.inodes_of(known.old.inodes[at].id);
-        versions(c, known, all, &mut folders, origin, &mut out);
+        versions(src, c, known, all, &mut folders, origin, &mut out);
         at += all.len().max(1);
     }
     out
@@ -392,7 +392,7 @@ fn report(src: &dyn Source, c: &Container, known: &mut [Known], seen: &HashSet<u
     let many = known.iter().filter(|k| k.current).count() > 1;
     for (volume, k) in known.iter_mut().enumerate() {
         let top = if many || !k.current { k.name.clone() } else { String::new() };
-        for mut f in deleted(c, k, &top, origin, sink) {
+        for mut f in deleted(src, c, k, &top, origin, sink) {
             f.owner.volume = volume;
             all.push(f);
         }
