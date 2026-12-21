@@ -67,6 +67,8 @@ pub struct Old {
     names: HashMap<u32, Vec<Seen>>,
     /// The parents that deleted folders gave in their `..`, and when.
     parents: HashMap<u32, (u64, u32)>,
+    /// Other content that live files had before, by the time.
+    earlier: Vec<Version>,
     /// Which folder had a block, and when.
     owners: HashMap<u64, Vec<(u64, u32)>>,
     /// Paths that are known already, by folder and time.
@@ -81,6 +83,7 @@ impl Old {
             versions: HashMap::new(),
             names: HashMap::new(),
             parents: HashMap::new(),
+            earlier: Vec::new(),
             owners: HashMap::new(),
             paths: HashMap::new(),
         };
@@ -136,7 +139,15 @@ impl Old {
                 }
                 for (i, all) in slots.into_iter().enumerate() {
                     let ino = (first + b * each + i as u64) as u32;
-                    let now = state.inode(ino).map(id);
+                    let live = state.inode(ino);
+                    let now = live.map(id);
+                    if let Some(live) = live.filter(|i| i.is_file()) {
+                        for v in all.iter().filter(|v| v.inode.size > 0 && v.inode.map != live.map) {
+                            if v.inode.is_file() && Some(id(&v.inode)) == now {
+                                self.earlier.push(v.clone());
+                            }
+                        }
+                    }
                     // A live file's own past says nothing about deleted ones.
                     if all.iter().any(|v| Some(id(&v.inode)) != now) {
                         self.versions.insert(ino, all);
@@ -359,8 +370,51 @@ impl Old {
                 sink.emit(f);
             }
         }
+        self.report_earlier(fs, state, log, &mut reuse, budget, sink);
         if sizes > 0 {
             sink.note(format!("The sizes of {} deleted files are lost. They end with their last byte that isn't zero.", sizes));
+        }
+    }
+}
+
+impl Old {
+    /// Reports what live files held before something else was written over them. Saving a file
+    /// often frees its blocks and takes new ones. If the first of the old blocks is in use,
+    /// the state may just be the same content when it was shorter, so it doesn't count.
+    fn report_earlier(
+        &mut self,
+        fs: &Fs,
+        state: &mut State,
+        log: Option<&Log>,
+        reuse: &mut Reuse,
+        budget: &mut Budget,
+        sink: &mut dyn Sink,
+    ) {
+        let mut last = (0u32, 0u64);
+        for v in std::mem::take(&mut self.earlier).iter().rev() {
+            if sink.stopped() {
+                return;
+            }
+            let ino = v.inode.ino;
+            let l = ext_map::layout(fs, &Then { fs, log, when: v.when }, &v.inode, true, budget);
+            let start = match l.runs.iter().find(|r| !r.is_hole()) {
+                Some(r) if l.whole => r.off,
+                _ => continue,
+            };
+            // The newest state with this content was a moment ago.
+            if last == (ino, start) || !reuse.free(fs, (start - fs.base) / fs.sb.block) {
+                continue;
+            }
+            last = (ino, start);
+            let (name, parent) = match state.link(ino) {
+                Some(link) => (link.name.clone(), link.parent),
+                None => continue,
+            };
+            let path = state.path(parent);
+            let mut f = found(name, path, &v.inode, Origin::Deleted);
+            f.runs = l.runs;
+            reuse.grade(fs, &mut f, true);
+            sink.emit(f);
         }
     }
 }
@@ -400,6 +454,12 @@ impl Reuse {
             }
         }
         sum
+    }
+
+    /// Whether a block is known to be free.
+    fn free(&mut self, fs: &Fs, block: u64) -> bool {
+        let group = (block - fs.sb.first_data) / fs.sb.blocks_per_group;
+        self.blocks(fs, block, 1) == 0 && self.groups.get(&group).is_some_and(|b| b.is_some())
     }
 
     /// Grades a file, if parts of it are missing or in use. The scan grades the rest.
@@ -552,5 +612,22 @@ mod tests {
         m.bitmap(&[100, 201, 210, 211]);
         let health: Vec<Health> = Catch::scan(&m.data).iter().map(|f| f.health).collect();
         assert_eq!(health, vec![Health::Partial, Health::Poor, Health::Unknown]);
+    }
+
+    #[test]
+    fn finds_what_a_file_held_before() {
+        let mut m = Maker::new(128);
+        let mut j = Journal::new(&mut m, 1000, 60, 0);
+        m.folder(2, 2, 100, &[(13, 1, "letter.txt")]);
+        for (block, text) in [(200u32, &b"first draft"[..]), (200, b"first draft, longer"), (210, b"second")] {
+            m.file(13, block, text);
+            let all = [m.copy(m.table(13)), m.copy(100)];
+            j.commit(&mut m, &all);
+        }
+        let journal: Vec<u32> = (1000..1060).collect();
+        m.bitmap(&[&journal[..], &[100, 210]].concat());
+        let files = Catch::scan(&m.data);
+        assert_eq!(paths(&files), vec!["/letter.txt deleted", "/letter.txt live"]);
+        assert_eq!((files[1].size, files[1].runs[0].off), (19, 200 * 1024));
     }
 }
