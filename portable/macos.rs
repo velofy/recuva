@@ -1,7 +1,7 @@
 //! macOS: listing and opening disks.
 
 use std::fs::{self, File};
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::process::Command;
@@ -195,4 +195,8 @@ pub fn set_modified(file: &File, secs: i64) {
     if secs > 0 {
         let _ = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64));
     }
+}
+
+pub fn random_bytes(buf: &mut [u8]) -> bool {
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).is_ok()
 }

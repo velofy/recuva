@@ -40,6 +40,12 @@ unsafe extern "system" {
     fn IsUserAnAdmin() -> i32;
 }
 
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+}
+
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
 const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00A0;
 const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
@@ -260,5 +266,12 @@ pub fn system() -> &'static str {
 pub fn set_modified(file: &File, secs: i64) {
     if secs > 0 {
         let _ = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64));
+    }
+}
+
+pub fn random_bytes(buf: &mut [u8]) -> bool {
+    // SAFETY: the buffer is live, and its real length is passed.
+    unsafe {
+        BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0
     }
 }
