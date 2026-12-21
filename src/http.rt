@@ -3,6 +3,12 @@
 //! It takes what a browser sends to a program on the same machine, and refuses the rest:
 //! heads and bodies have a limit, and there are no chunked or compressed requests.
 
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 /// The longest request head, and the longest body.
 pub const MAX_HEAD: usize = 16 * 1024;
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -211,8 +217,9 @@ impl Reply {
 
     /// The status line and the headers. A line break in a value would start another header,
     /// so control characters are left out.
-    pub fn head(&self, length: u64, keep: bool) -> String {
-        let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
+    /// `extra` is whole header lines, or nothing.
+    pub fn head(&self, status: u16, extra: &str, length: u64, keep: bool) -> String {
+        let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason(status));
         for (k, v) in self.headers.iter() {
             out.push_str(k);
             out.push_str(": ");
@@ -223,6 +230,7 @@ impl Reply {
             }
             out.push_str("\r\n");
         }
+        out.push_str(extra);
         out.push_str(&format!("Content-Length: {}\r\n", length));
         out.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" });
         out
@@ -300,6 +308,198 @@ pub fn span(header: &str, total: u64) -> Span {
     Span::Part(from, (to - from).saturating_add(1).min(total - from))
 }
 
+/// How many seconds a connection may wait for its next request.
+const IDLE: u64 = 15;
+/// How many seconds a request may take to arrive.
+const ARRIVE: u64 = 20;
+/// How many seconds a reader may leave a reply untouched. A paused video asks again with a range.
+const STALL: u64 = 60;
+const WORKERS: usize = 24;
+const WAITING: usize = 128;
+
+pub type Handler = Arc<dyn Fn(&Request) -> Reply + Send + Sync>;
+
+struct Pool {
+    queue: Mutex<VecDeque<TcpStream>>,
+    ready: Condvar,
+}
+
+/// Listens on the loopback address, on `port` or on any free one if that is 0.
+pub fn listen(port: u16) -> Result<(TcpListener, u16), String> {
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => return Err(format!("can't listen on port {}: {}", port, e)),
+    };
+    match listener.local_addr() {
+        Ok(a) => {
+            let port = a.port();
+            Ok((listener, port))
+        }
+        Err(e) => Err(format!("can't find the port: {}", e)),
+    }
+}
+
+/// Answers requests until the process ends.
+pub fn run(listener: TcpListener, handler: Handler) {
+    let pool = Arc::new(Pool { queue: Mutex::new(VecDeque::new()), ready: Condvar::new() });
+    for _ in 0..WORKERS {
+        let pool = pool.clone();
+        let handler = handler.clone();
+        std::thread::spawn(move || {
+            loop {
+                let mut stream = next(&pool);
+                talk(&mut stream, &*handler);
+            }
+        });
+    }
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let mut queue = pool.queue.lock().unwrap();
+                if queue.len() < WAITING {
+                    queue.push_back(stream);
+                    pool.ready.notify_one();
+                }
+            }
+            // Such as too many open files. It passes.
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+fn next(pool: &Pool) -> TcpStream {
+    let mut queue = pool.queue.lock().unwrap();
+    loop {
+        if let Some(stream) = queue.pop_front() {
+            return stream;
+        }
+        queue = pool.ready.wait(queue).unwrap();
+    }
+}
+
+/// Adds what has arrived to `held`. Returns false when there is no more.
+fn more(stream: &mut TcpStream, held: &mut Vec<u8>) -> bool {
+    let mut part = [0u8; 8192];
+    match stream.read(&mut part) {
+        Ok(0) => false,
+        Ok(n) => {
+            held.extend_from_slice(&part[..n]);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Serves one connection until it closes, idles or breaks a rule.
+fn talk(stream: &mut TcpStream, handler: &(dyn Fn(&Request) -> Reply + Send + Sync)) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(IDLE)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(STALL)));
+    let mut held: Vec<u8> = Vec::new();
+    loop {
+        let request = match receive(stream, &mut held) {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(status) => {
+                let _ = send(stream, "GET", "", false, &Reply::error(status, reason(status)));
+                return;
+            }
+        };
+        let reply = handler(&request);
+        let sent = send(stream, &request.method, request.header("range"), request.keep, &reply);
+        if !sent || !request.keep {
+            return;
+        }
+    }
+}
+
+/// Reads one request, and leaves what follows it in `held`. `None` is the end of the connection.
+fn receive(stream: &mut TcpStream, held: &mut Vec<u8>) -> Result<Option<Request>, u16> {
+    let mut began = Instant::now();
+    let end = loop {
+        if let Some(end) = head_end(held) {
+            break end;
+        }
+        if held.len() >= MAX_HEAD {
+            return Err(431);
+        }
+        if held.is_empty() {
+            began = Instant::now();
+        } else if began.elapsed().as_secs() >= ARRIVE {
+            return Err(408);
+        }
+        if !more(stream, held) {
+            return Ok(None);
+        }
+    };
+    if end > MAX_HEAD {
+        return Err(431);
+    }
+    let (mut request, length) = parse(&held[..end])?;
+    let whole = end + length;
+    while held.len() < whole {
+        if began.elapsed().as_secs() >= ARRIVE {
+            return Err(408);
+        }
+        if !more(stream, held) {
+            return Ok(None);
+        }
+    }
+    request.body = held[end..whole].to_vec();
+    held.drain(..whole);
+    Ok(Some(request))
+}
+
+/// Writes a reply. Returns whether the connection can take another.
+fn send(stream: &mut TcpStream, method: &str, range: &str, keep: bool, reply: &Reply) -> bool {
+    let total = reply.body.len();
+    let mut from = 0u64;
+    let mut length = total;
+    let mut status = reply.status;
+    let mut extra = String::new();
+    if let Body::Reader(_, _) = &reply.body {
+        extra.push_str("Accept-Ranges: bytes\r\n");
+        match if status == 200 { span(range, total) } else { Span::All } {
+            Span::All => {}
+            Span::Part(a, n) => {
+                from = a;
+                length = n;
+                status = 206;
+                extra.push_str(&format!("Content-Range: bytes {}-{}/{}\r\n", a, a + (n - 1), total));
+            }
+            Span::Outside => {
+                let head = Reply::new(416, "", Body::Empty).head(416, &format!("Content-Range: bytes */{}\r\n", total), 0, keep);
+                return stream.write_all(head.as_bytes()).is_ok();
+            }
+        }
+    }
+    let head = reply.head(status, &extra, length, keep);
+    if stream.write_all(head.as_bytes()).is_err() {
+        return false;
+    }
+    if method == "HEAD" {
+        return true;
+    }
+    match &reply.body {
+        Body::Empty => true,
+        Body::Text(t) => stream.write_all(t.as_bytes()).is_ok(),
+        Body::Bytes(b) => stream.write_all(b).is_ok(),
+        Body::Reader(_, read) => {
+            let mut part = vec![0u8; 256 * 1024];
+            let mut done = 0u64;
+            while done < length {
+                let n = (length - done).min(part.len() as u64) as usize;
+                let got = read(from + done, &mut part[..n]);
+                if got == 0 || got > n || stream.write_all(&part[..got]).is_err() {
+                    return false;
+                }
+                done += got as u64;
+            }
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,8 +548,52 @@ mod tests {
     fn a_header_stays_one_line() {
         let mut r = Reply::new(200, "text/plain", Body::Text("hi"));
         r.set("Content-Disposition", "attachment; filename=\"a\r\nSet-Cookie: x\"");
-        let head = r.head(r.body.len(), true);
+        let head = r.head(200, "", r.body.len(), true);
         assert_eq!(head.lines().count(), 6);
         assert!(head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"));
+    }
+
+    fn ask(port: u16, text: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(text.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn a_server() {
+        let (listener, port) = listen(0).unwrap();
+        let handler: Handler = Arc::new(|r: &Request| match r.path.as_str() {
+            "/echo" => Reply::new(200, "text/plain", Body::Bytes(r.body.clone())),
+            "/digits" => Reply::new(
+                200,
+                "text/plain",
+                Body::Reader(
+                    1000,
+                    Box::new(|off: u64, buf: &mut [u8]| {
+                        let n = buf.len().min(7);
+                        for (i, x) in buf[..n].iter_mut().enumerate() {
+                            *x = b'0' + ((off + i as u64) % 10) as u8;
+                        }
+                        n
+                    }),
+                ),
+            ),
+            _ => Reply::error(404, "no"),
+        });
+        std::thread::spawn(move || run(listener, handler));
+        // Two requests on one connection, sent at once.
+        let two = "POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\nhelloGET /nothing HTTP/1.1\r\nConnection: close\r\n\r\n";
+        let got = ask(port, two);
+        assert!(got.contains("\r\n\r\nhelloHTTP/1.1 404 Not Found\r\n"), "{}", got);
+        assert!(got.ends_with("{\"error\":\"no\"}"));
+        let got = ask(port, "GET /digits HTTP/1.0\r\nRange: bytes=995-\r\n\r\n");
+        assert!(got.starts_with("HTTP/1.1 206 Partial Content\r\n") && got.ends_with("\r\n\r\n56789"), "{}", got);
+        assert!(got.contains("Content-Range: bytes 995-999/1000\r\n") && got.contains("Content-Length: 5\r\n"));
+        assert!(ask(port, "GET /digits HTTP/1.0\r\nRange: bytes=1000-\r\n\r\n").contains("bytes */1000"));
+        assert!(ask(port, "HEAD /digits HTTP/1.0\r\n\r\n").ends_with("Connection: close\r\n\r\n"));
+        let long = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD));
+        assert!(ask(port, &long).starts_with("HTTP/1.1 431"));
     }
 }
