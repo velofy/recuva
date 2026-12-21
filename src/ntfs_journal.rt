@@ -1,0 +1,118 @@
+//! The change journal, `$UsnJrnl`, as a source of names.
+//!
+//! Windows notes each change to a file there, with the file's name and its folder's
+//! reference. A folder that was deleted, and whose record another file took, still has its
+//! name in the journal.
+
+use crate::disk::{read_vec, Source};
+use crate::kernel::{fit, le16, le32, le64};
+use crate::model::Run;
+use crate::ntfs_mft::{place_runs, Boot};
+use crate::ntfs_parts::join;
+use crate::ntfs_record::{Name, Record, DATA};
+use crate::text;
+use std::collections::HashMap;
+
+/// How much of the journal's end is read. Windows keeps 32 MB by default.
+const MOST: u64 = 128 * 1024 * 1024;
+/// A record of the journal never crosses a multiple of this.
+const PAGE: usize = 4096;
+const WINDOW: u64 = 1024 * 1024;
+/// The attribute of a directory.
+const DIRECTORY: u32 = 0x10;
+
+/// The last name that the journal has for each directory, by reference.
+pub fn folders(src: &dyn Source, boot: &Boot, records: &[Record]) -> HashMap<u64, Name> {
+    let mut out: HashMap<u64, Name> = HashMap::new();
+    let holder = records.iter().find(|r| r.names.iter().any(|n| n.text == "$UsnJrnl"));
+    let parts = match holder {
+        Some(r) => join(r.streams.iter().filter(|s| s.kind == DATA && s.name == "$J").cloned().collect()),
+        None => return out,
+    };
+    // Windows frees the journal's old part, so most of it is a hole.
+    let runs: Vec<Run> = parts.iter().flat_map(|s| place_runs(boot, &s.runs).0).filter(|r| !r.is_hole()).collect();
+    let all = runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
+    let mut skip = all.saturating_sub(MOST);
+    for run in runs {
+        let mut at = skip.min(run.len);
+        skip -= at;
+        while at < run.len {
+            let n = fit(at, WINDOW, run.len);
+            for page in read_vec(src, run.off.saturating_add(at), n as usize).chunks(PAGE) {
+                read_page(page, &mut out);
+            }
+            at += n;
+        }
+    }
+    out
+}
+
+/// Reads the records of one page. Only version 2 is written unless a program asks for more.
+fn read_page(b: &[u8], out: &mut HashMap<u64, Name>) {
+    let mut at = 0usize;
+    while at + 0x3C <= b.len() {
+        let len = le32(b, at) as usize;
+        if len == 0 {
+            return;
+        }
+        let name_len = le16(b, at + 0x38) as usize;
+        let name_at = le16(b, at + 0x3A) as usize;
+        if len % 8 != 0 || len > b.len() - at || le16(b, at + 4) != 2 || name_at < 0x3C || name_at + name_len > len {
+            at += 8;
+            continue;
+        }
+        if le32(b, at + 0x34) & DIRECTORY != 0 {
+            let title = text::utf16le(&b[at + name_at..at + name_at + name_len]);
+            if text::plausible(&title) {
+                out.insert(le64(b, at + 8), Name { parent: le64(b, at + 0x10), text: title, space: 1 });
+            }
+        }
+        at += len;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_make::{self as make, Disk};
+    use crate::ntfs_record::{reference, ROOT, SPARSE};
+
+    #[test]
+    fn a_folder_that_only_the_journal_knows() {
+        let mut v = Disk::small();
+        v.system("");
+        // Record 40 was "Old name", then "Trip" in folder 41, and is a new file's now.
+        let mut page = vec![0u8; 4096];
+        let changes = [
+            (reference(40, 1), reference(ROOT, 5), "Old name", 0x10),
+            (reference(50, 1), reference(40, 1), "a.txt", 0x20),
+            (reference(40, 1), reference(41, 1), "Trip", 0x10),
+        ];
+        let mut at = 0;
+        for (file, parent, title, attributes) in changes {
+            let b = make::change(file, parent, title, attributes);
+            page[at..at + b.len()].copy_from_slice(&b);
+            at += b.len();
+        }
+        v.put(300, &page);
+        v.put(304, &make::change(reference(41, 1), reference(ROOT, 5), "2023", 0x10));
+        let runs = [Run::hole(1000), Run::new(300, 8)];
+        let size = 1008 * 1024;
+        let journal = make::stored(DATA, "$J", SPARSE, 0, 0, &runs, size, size, 1024);
+        v.file(30, 1, 1, reference(11, 11), "$UsnJrnl", &[journal]);
+        v.file(40, 2, 1, reference(ROOT, 5), "new.txt", &[]);
+        v.file(50, 2, 0, reference(40, 1), "a.txt", &[make::resident(DATA, "", b"1")]);
+        assert_eq!(v.scan().paths(), ["2023/Trip/a.txt"]);
+    }
+
+    #[test]
+    fn noise_never_panics() {
+        let mut out = HashMap::new();
+        for seed in 1..300u64 {
+            let mut b = crate::lznt1::tests::noise(4096, seed);
+            b[..8].copy_from_slice(&[64, 0, 0, 0, 2, 0, 0, 0]);
+            read_page(&b, &mut out);
+        }
+        read_page(&[8, 0, 0], &mut out);
+    }
+}

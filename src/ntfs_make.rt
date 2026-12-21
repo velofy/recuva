@@ -351,6 +351,22 @@ impl Bag {
     }
 }
 
+/// A record of the change journal.
+pub fn change(file: u64, parent: u64, name: &str, attributes: u32) -> Vec<u8> {
+    let name = utf16(name);
+    let mut b = vec![0u8; (0x3C + name.len()).div_ceil(8) * 8];
+    let len = b.len() as u32;
+    put(&mut b, 0, &len.to_le_bytes());
+    b[4] = 2;
+    put(&mut b, 8, &file.to_le_bytes());
+    put(&mut b, 0x10, &parent.to_le_bytes());
+    put(&mut b, 0x34, &attributes.to_le_bytes());
+    put(&mut b, 0x38, &(name.len() as u16).to_le_bytes());
+    b[0x3A] = 0x3C;
+    put(&mut b, 0x3C, &name);
+    b
+}
+
 /// A file for an index: its reference, its name, and whether it is a directory.
 pub type Item<'a> = (u64, &'a str, bool);
 
