@@ -131,28 +131,34 @@ pub struct Next {
 pub fn next_piece<W: Walk>(w: &Window, from: &W, to: &W, torn: bool, rules: &Rules) -> Option<Next> {
     let (a, b) = (from.at(), to.at());
     let mut budget = BUDGET;
-    for unit in [4096u64, 512] {
+    // The gap may start inside a header, and then what the header says is wrong. That takes
+    // longer to find, and only elements that are small.
+    for (unit, trust) in [(4096u64, true), (4096, false), (512, true)] {
         let last = b - b % unit;
-        if last < a || last == 0 {
+        if last < a || last == 0 || !trust && b - a > 16384 {
             continue;
         }
         let reach = if unit == 4096 { rules.reach } else { rules.reach.min(16 * 1024 * 1024) };
         let mut gaps = Gaps::new(&w.tape, a, last, unit, reach, rules.used);
         while let Some(gap) = gaps.next(rules.used) {
-            let mut probe = Window::narrow(w.tape.cut(last, gap));
-            match steady(&mut probe, to, rules.steps) {
-                Some(true) => {}
-                Some(false) if torn => {}
-                _ => continue,
-            }
-            if !to.same(&mut probe) {
-                continue;
+            if trust {
+                let mut probe = Window::narrow(w.tape.cut(last, gap));
+                match steady(&mut probe, to, rules.steps) {
+                    Some(true) => {}
+                    Some(false) if torn => {}
+                    _ => continue,
+                }
+                if !to.same(&mut probe) {
+                    continue;
+                }
             }
             let mut places: Vec<u64> = Vec::new();
             let mut at = whole_blocks(a.max(unit), 0, unit);
             while at <= last {
                 let mut try_it = Window::narrow(w.tape.cut(at, gap));
-                if steady(&mut try_it, from, rules.steps + 1).is_some() {
+                // Without the look at the next element, the last one doesn't prove the end.
+                let more = steady(&mut try_it, from, rules.steps + 1);
+                if more.is_some() && (trust || runs_on(&mut try_it, from, rules.steps + 1)) {
                     places.push(at);
                 }
                 budget = budget.saturating_sub(from.cost(b));
@@ -180,6 +186,12 @@ fn steady<W: Walk>(w: &mut Window, walk: &W, steps: u32) -> Option<bool> {
         }
     }
     Some(true)
+}
+
+/// Whether all of the next elements fit, and the file doesn't end before that.
+fn runs_on<W: Walk>(w: &mut Window, walk: &W, steps: u32) -> bool {
+    let mut walk = walk.clone();
+    (0..steps).all(|_| walk.step(w) == Step::More)
 }
 
 /// The gaps to try after a break, likely ones first: a live file that is in the way, then
