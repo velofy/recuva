@@ -10,7 +10,8 @@ use crate::http::{self, Body, Handler, Reply, Request};
 use crate::json;
 use crate::platform;
 use crate::scan::{self, Session, Stage};
-use crate::view::{Index, GROUPS};
+use crate::model::Found;
+use crate::view::{Index, Query, Sort, View, GROUPS, HEALTHS, ORIGINS};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -130,6 +131,18 @@ impl Open {
         index
     }
 
+    fn ask(&self, name: &str, r: &Request) -> Reply {
+        match name {
+            "files" => {
+                let mut index = self.index();
+                let view = index.view(&query(r), self.session.finished());
+                let find = r.arg("find").parse::<u32>().ok();
+                Reply::json(page(&index, &view, r.num("from"), r.num("rows"), find))
+            }
+            _ => Reply::error(404, "There is no such request."),
+        }
+    }
+
     fn status(&self) -> String {
         let s = &self.session;
         let stage = s.stage();
@@ -196,6 +209,136 @@ impl Open {
         out.push('}');
         out
     }
+}
+
+/// The words of a list such as `image,video`.
+fn words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in text.split(',') {
+        if !w.is_empty() {
+            out.push(w.to_lowercase());
+        }
+    }
+    out
+}
+
+fn bits(text: &str, names: &[&str]) -> u8 {
+    let mut out = 0u8;
+    for w in words(text) {
+        if let Some(i) = names.iter().position(|n| *n == w) {
+            out |= 1 << i;
+        }
+    }
+    out
+}
+
+fn seconds(text: &str) -> i64 {
+    text.parse::<i64>().unwrap_or(0)
+}
+
+/// Reads the filters and the order from a request. A name that isn't known is left out.
+fn query(r: &Request) -> Query {
+    let groups: Vec<&str> = GROUPS.iter().map(|g| g.name()).collect();
+    let origins: Vec<&str> = ORIGINS.iter().map(|o| o.name()).collect();
+    let healths: Vec<&str> = HEALTHS.iter().map(|h| h.name()).collect();
+    let mut text = Vec::new();
+    for w in r.arg("q").split_whitespace() {
+        text.push(w.to_lowercase());
+    }
+    Query {
+        groups: bits(r.arg("group"), &groups),
+        origins: bits(r.arg("origin"), &origins),
+        healths: bits(r.arg("health"), &healths),
+        exts: words(r.arg("ext")),
+        words: text,
+        folder: r.num("folder") as u32,
+        min: r.num("min"),
+        max: r.num("max"),
+        after: seconds(r.arg("after")),
+        before: seconds(r.arg("before")),
+        sort: match r.arg("sort") {
+            "size" => Sort::Size,
+            "modified" => Sort::Changed,
+            "ext" => Sort::Kind,
+            "path" => Sort::Folder,
+            "health" => Sort::Health,
+            "origin" => Sort::Origin,
+            _ => Sort::Name,
+        },
+        down: r.arg("down") == "1",
+    }
+}
+
+/// A file as a row of the list.
+fn row(out: &mut String, f: &Found, picked: bool) {
+    out.push('{');
+    json::put_num(out, "id", f.id as u64);
+    json::put_str(out, "name", &f.name);
+    json::put_str(out, "path", &f.path);
+    json::put_str(out, "ext", &f.ext);
+    json::put_str(out, "group", f.group().name());
+    json::put_num(out, "size", f.size);
+    json::put_str(out, "origin", f.origin.name());
+    json::put_str(out, "health", f.health.name());
+    json::put_int(out, "modified", f.modified);
+    json::put_bool(out, "picked", picked);
+    out.push('}');
+}
+
+fn counts(out: &mut String, name: &str, names: &[&str], n: &[u64]) {
+    json::key(out, name);
+    out.push('{');
+    for i in 0..names.len() {
+        json::put_num(out, names[i], n[i]);
+    }
+    out.push('}');
+}
+
+/// The most rows that one request gives, and the most extensions in its counts.
+const PAGE_ROWS: u64 = 1000;
+const EXTS: usize = 40;
+
+/// A page of a view, with the counts that go beside it.
+fn page(index: &Index, view: &View, from: u64, rows: u64, find: Option<u32>) -> String {
+    let mut out = String::from("{");
+    json::put_num(&mut out, "total", view.ids.len() as u64);
+    json::put_num(&mut out, "bytes", view.bytes);
+    json::put_num(&mut out, "seen", view.seen as u64);
+    json::put_num(&mut out, "from", from);
+    if let Some(id) = find {
+        if let Some(at) = view.ids.iter().position(|x| *x == id) {
+            json::put_num(&mut out, "at", at as u64);
+        }
+    }
+    let groups: Vec<&str> = GROUPS.iter().map(|g| g.name()).collect();
+    let origins: Vec<&str> = ORIGINS.iter().map(|o| o.name()).collect();
+    let healths: Vec<&str> = HEALTHS.iter().map(|h| h.name()).collect();
+    counts(&mut out, "groups", &groups, &view.groups);
+    counts(&mut out, "origins", &origins, &view.origins);
+    counts(&mut out, "healths", &healths, &view.healths);
+    let mut exts: Vec<usize> = (0..view.exts.len()).filter(|i| view.exts[*i] > 0).collect();
+    exts.sort_by(|a, b| view.exts[*b].cmp(&view.exts[*a]).then(index.exts[*a].cmp(&index.exts[*b])));
+    json::key(&mut out, "exts");
+    out.push('[');
+    for (i, e) in exts.iter().take(EXTS).enumerate() {
+        out.push_str(if i > 0 { ",{" } else { "{" });
+        json::put_str(&mut out, "ext", &index.exts[*e]);
+        json::put_num(&mut out, "count", view.exts[*e]);
+        out.push('}');
+    }
+    out.push(']');
+    json::key(&mut out, "files");
+    out.push('[');
+    let start = from.min(view.ids.len() as u64) as usize;
+    let end = (start as u64 + rows.min(PAGE_ROWS)).min(view.ids.len() as u64) as usize;
+    for (i, id) in view.ids[start..end].iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        row(&mut out, &index.files[*id as usize], index.is_picked(*id));
+    }
+    out.push_str("]}");
+    out
 }
 
 /// Serves the interface until the process ends.
@@ -305,7 +448,7 @@ impl App {
     }
 
     /// Requests that change nothing.
-    fn ask(&self, name: &str, _r: &Request) -> Reply {
+    fn ask(&self, name: &str, r: &Request) -> Reply {
         match name {
             "state" => self.state(),
             "devices" => devices(),
@@ -313,7 +456,10 @@ impl App {
                 Some(open) => Reply::json(open.status()),
                 None => Reply::json("{\"scan\":0}".to_string()),
             },
-            _ => Reply::error(404, "There is no such request."),
+            _ => match self.current() {
+                Some(open) => open.ask(name, r),
+                None => Reply::error(409, "No scan is open."),
+            },
         }
     }
 
@@ -509,5 +655,56 @@ mod tests {
         a.steer("scan/close");
         assert!(a.current().is_none());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A scan of nothing, that found three files.
+    fn found() -> Open {
+        use crate::model::{FsKind, Health, Origin, Run, Volume};
+        let path = std::env::temp_dir().join("recuva-api-found.bin");
+        std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+        let options = scan::Options { deep: false, everywhere: false, threads: 1 };
+        let session = Arc::new(Session::new(&path.to_string_lossy(), options).unwrap());
+        let mut index = Index::new(4096);
+        let mut files = Vec::new();
+        for (i, name) in ["b.jpg", "a.jpg", "<i>.html"].iter().enumerate() {
+            let mut f = Found::new(name.to_string(), "DCIM".to_string(), 100 + i as u64, FsKind::Fat32, Origin::Deleted);
+            f.id = i as u32;
+            f.runs.push(Run::new(512 * i as u64, f.size));
+            f.health = Health::Good;
+            files.push(Arc::new(f));
+        }
+        let card = Volume { fs: FsKind::Fat32, base: 0, len: 4096, label: "CARD".to_string(), block: 512, lost: false };
+        index.add(files, &[card]);
+        let meter = Mutex::new(Meter { stage: Stage::Waiting, samples: Vec::new() });
+        Open { id: 1, name: String::new(), session, index: Mutex::new(index), meter }
+    }
+
+    fn with(args: &[(&str, &str)]) -> Request {
+        let mut r = get("/", &[]);
+        for (k, v) in args.iter() {
+            r.query.push((k.to_string(), v.to_string()));
+        }
+        r
+    }
+
+    fn text(reply: &Reply) -> String {
+        match &reply.body {
+            Body::Bytes(b) => String::from_utf8_lossy(b).to_string(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn a_page_of_files() {
+        let open = found();
+        let all = text(&open.ask("files", &with(&[("rows", "2"), ("find", "0")])));
+        let v = json::parse(&all).unwrap();
+        assert_eq!((v.get("total").as_u64(), v.get("at").as_u64()), (3, 2));
+        assert!(all.contains("\"files\":[{\"id\":2,\"name\":\"\\u003ci>.html\""), "{}", all);
+        assert_eq!(all.matches("\"id\"").count(), 2);
+        let v = json::parse(&text(&open.ask("files", &with(&[("group", "image,no"), ("sort", "size"), ("down", "1")])))).unwrap();
+        assert_eq!((v.get("total").as_u64(), v.get("bytes").as_u64()), (2, 201));
+        assert_eq!(v.get("groups").get("code").as_u64(), 1);
+        assert_eq!(open.ask("nothing", &with(&[])).status, 404);
     }
 }
