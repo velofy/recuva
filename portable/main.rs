@@ -181,8 +181,10 @@ mod ranges;
 mod raw;
 #[path = "../src/recover.rt"]
 mod recover;
-#[path = "../src/reel.rt"]
-mod reel;
+#[path = "../src/riff.rt"]
+mod riff;
+#[path = "../src/rtf.rt"]
+mod rtf;
 #[path = "../src/scan.rt"]
 mod scan;
 #[path = "../src/join.rt"]
