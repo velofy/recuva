@@ -1,0 +1,183 @@
+//! 7z and RAR archives, which say how large they are at the start or block by block.
+
+use crate::carve::Carved;
+use crate::crc32;
+use crate::disk::Source;
+use crate::join::{follow, made, Path, Rules, Step, Walk};
+use crate::kernel::{le16, le32, le64, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+
+const SEVEN: &[u8] = b"7z\xBC\xAF\x27\x1C";
+const RAR: &[u8] = b"Rar!\x1A\x07";
+
+/// Whether a 7z file starts here. The first header has a CRC of its own.
+pub fn starts_7z(b: &[u8]) -> bool {
+    b.starts_with(SEVEN) && u8_at(b, 6) == 0 && crc32::update(0, &b[12..32]) == le32(b, 8) && le64(b, 20) > 0
+}
+
+pub fn carve_7z(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let b = w.at(0, 32).to_vec();
+    let (start, size) = (le64(&b, 12).saturating_add(32), le64(&b, 20));
+    let whole = start.saturating_add(size);
+    if whole > w.len() || size > 1 << 30 {
+        return None;
+    }
+    // The list of files is at the end, and its CRC proves that the end is in place.
+    let list = w.tape.vec(start, size as usize);
+    let path = Path { whole: crc32::update(0, &list) == le32(&b, 28), ..Path::default() };
+    made(&w, whole, path, used, "7z", String::new(), 0)
+}
+
+pub fn starts_rar(b: &[u8]) -> bool {
+    b.starts_with(RAR) && (u8_at(b, 6) == 0 && u8_at(b, 9) == 0x73 || b[6..8] == [1, 0])
+}
+
+#[derive(Clone)]
+struct Blocks {
+    at: u64,
+    /// Whether this is the form of RAR 5.
+    five: bool,
+    ended: bool,
+}
+
+/// Reads a number with seven bits in each byte, the lowest first, and moves past it.
+fn number(b: &[u8], at: &mut usize) -> u64 {
+    let mut n = 0u64;
+    for i in 0..9 {
+        let x = u8_at(b, *at);
+        *at += 1;
+        n |= ((x & 0x7F) as u64) << (7 * i);
+        if x < 0x80 {
+            break;
+        }
+    }
+    n
+}
+
+impl Blocks {
+    /// The size of the block at `at` with its data, and whether it is the last. `None` if its CRC
+    /// doesn't fit.
+    fn block(&self, w: &mut Window) -> Option<(u64, bool)> {
+        let b = w.at(self.at, 32).to_vec();
+        if self.five {
+            let mut at = 4usize;
+            let size = number(&b, &mut at);
+            let head = at as u64 + size;
+            if size == 0 || size > 1 << 21 {
+                return None;
+            }
+            let all = w.at(self.at, head as usize).to_vec();
+            if crc32::update(0, &all[4..]) != le32(&all, 0) {
+                return None;
+            }
+            let (kind, flags) = (number(&all, &mut at), number(&all, &mut at));
+            if flags & 1 != 0 {
+                number(&all, &mut at);
+            }
+            let data = if flags & 2 != 0 { number(&all, &mut at) } else { 0 };
+            return Some((head.saturating_add(data), kind == 5));
+        }
+        let (kind, flags, size) = (b[2], le16(&b, 3), le16(&b, 5) as usize);
+        if !(0x72..=0x7B).contains(&kind) || size < 7 {
+            return None;
+        }
+        let all = w.at(self.at, size).to_vec();
+        if crc32::update(0, &all[2..]) as u16 != le16(&all, 0) {
+            return None;
+        }
+        let mut data = if flags & 0x8000 != 0 { le32(&all, 7) as u64 } else { 0 };
+        if kind == 0x74 && flags & 0x100 != 0 {
+            data |= (le32(&all, 32) as u64) << 32;
+        }
+        Some(((size as u64).saturating_add(data), kind == 0x7B))
+    }
+}
+
+impl Walk for Blocks {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        if self.ended {
+            return Step::End;
+        }
+        match self.block(w) {
+            Some((size, last)) if self.at.saturating_add(size) <= w.len() => {
+                self.at += size;
+                self.ended = last;
+                Step::More
+            }
+            // An old archive can do without the last block.
+            _ => crate::join::over(w, self.at),
+        }
+    }
+}
+
+pub fn carve_rar(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let five = w.u8(6) == 1;
+    let start = if five { 8 } else { 7 };
+    let mut walk = Blocks { at: start, five, ended: false };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 128 << 20, steps: 1, weak: false });
+    if walk.at == start { None } else { made(&w, walk.at, path, used, "rar", String::new(), 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::Health;
+
+    fn carved(file: &[u8], seven: bool) -> Carved {
+        let mut data = file.to_vec();
+        data.resize(65536, 0);
+        let src = Memory { data };
+        let c = if seven { carve_7z(&src, 0, 65536, &Ranges::new()) } else { carve_rar(&src, 0, 65536, &Ranges::new()) };
+        c.unwrap()
+    }
+
+    #[test]
+    fn a_7z_file() {
+        let mut file = SEVEN.to_vec();
+        file.extend_from_slice(&[0, 4, 0, 0, 0, 0]);
+        file.extend_from_slice(&9000u64.to_le_bytes());
+        file.extend_from_slice(&50u64.to_le_bytes());
+        file.extend_from_slice(&crc32::update(0, &[1; 50]).to_le_bytes());
+        let crc = crc32::update(0, &file[12..32]);
+        file[8..12].copy_from_slice(&crc.to_le_bytes());
+        file.resize(32 + 9000, 0xD3);
+        file.resize(32 + 9050, 1);
+        assert!(starts_7z(&file));
+        let c = carved(&file, true);
+        assert_eq!((c.ext, c.size, c.health), ("7z", 9082, Health::Good));
+    }
+
+    #[test]
+    fn both_kinds_of_rar() {
+        // RAR 5: a main block, a file with 5000 bytes of data, and the end.
+        let mut five = b"Rar!\x1A\x07\x01\0".to_vec();
+        for (body, data) in [(vec![1u8, 0, 0], 0usize), (vec![2, 2, 0x88, 0x27, 0], 5000), (vec![5, 0, 0], 0)] {
+            let mut head = vec![body.len() as u8];
+            head.extend(body);
+            five.extend_from_slice(&crc32::update(0, &head).to_le_bytes());
+            five.extend(head);
+            five.resize(five.len() + data, 0xE1);
+        }
+        let mut four = b"Rar!\x1A\x07\0".to_vec();
+        for (kind, data) in [(0x73u8, 0u32), (0x74, 5000), (0x7B, 0)] {
+            let mut head = vec![kind, 0, if data > 0 { 0x80 } else { 0 }, 20, 0];
+            head.extend_from_slice(&data.to_le_bytes());
+            head.resize(18, 0);
+            four.extend_from_slice(&(crc32::update(0, &head) as u16).to_le_bytes());
+            four.extend(head);
+            four.resize(four.len() + data as usize, 0xE1);
+        }
+        for file in [five, four] {
+            assert!(starts_rar(&file));
+            let c = carved(&file, false);
+            assert_eq!((c.ext, c.size, c.health), ("rar", file.len() as u64, Health::Good));
+        }
+    }
+}

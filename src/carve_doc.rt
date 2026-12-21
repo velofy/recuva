@@ -3,6 +3,7 @@
 use crate::carve::Carved;
 use crate::disk::Source;
 use crate::gzip;
+use crate::packed;
 use crate::ranges::Ranges;
 use crate::sqlite;
 use crate::tar;
@@ -18,6 +19,10 @@ pub enum Kind {
     Sqlite,
     /// TAR.
     Tar,
+    /// 7z.
+    Seven,
+    /// RAR, before version 5 and from it on.
+    Rar,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -30,6 +35,8 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         b'P' if zipfile::starts(sector) => Some(Kind::Zip),
         b'S' if sqlite::starts(sector) => Some(Kind::Sqlite),
         b' '..=b'~' if tar::starts(sector) => Some(Kind::Tar),
+        b'7' if packed::starts_7z(sector) => Some(Kind::Seven),
+        b'R' if packed::starts_rar(sector) => Some(Kind::Rar),
         _ => None,
     }
 }
@@ -40,6 +47,8 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Zip => zipfile::carve(src, off, end, used),
         Kind::Sqlite => sqlite::carve(src, off, end, used),
         Kind::Tar => tar::carve(src, off, end, used),
+        Kind::Seven => packed::carve_7z(src, off, end, used),
+        Kind::Rar => packed::carve_rar(src, off, end, used),
     }
 }
 
@@ -52,6 +61,8 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
         "pages" | "numbers" => Some(head.starts_with(b"PK")),
         "sqlite" | "sqlite3" | "db3" => Some(head.starts_with(b"SQLite format 3")),
         "tar" => Some(tar::starts(head) || head.iter().take(100).any(|x| *x != 0)),
+        "7z" => Some(head.starts_with(b"7z\xBC\xAF\x27\x1C")),
+        "rar" => Some(head.starts_with(b"Rar!\x1A\x07")),
         _ => None,
     }
 }

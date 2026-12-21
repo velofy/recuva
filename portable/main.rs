@@ -154,6 +154,8 @@ mod mpeg;
 mod ntfs;
 #[path = "../src/ogg.rt"]
 mod ogg;
+#[path = "../src/packed.rt"]
+mod packed;
 #[path = "../src/parts.rt"]
 mod parts;
 #[path = "../src/photo.rt"]
