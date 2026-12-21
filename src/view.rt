@@ -66,6 +66,7 @@ struct Fact {
     group: u8,
     origin: u8,
     health: u8,
+    system: bool,
     picked: bool,
 }
 
@@ -100,6 +101,8 @@ pub struct Query {
     /// Seconds since 1970, or 0 for no limit.
     pub after: i64,
     pub before: i64,
+    /// Whether to show the files that systems leave on a disk for themselves.
+    pub system: bool,
     pub sort: Sort,
     pub down: bool,
 }
@@ -133,9 +136,9 @@ pub struct Index {
     rebuilt: HashMap<String, u32>,
     pub exts: Vec<String>,
     ext_ids: HashMap<String, u32>,
-    /// How many files that aren't live start in each part of the source.
+    /// How many files start in each part of the source, without the live and the system's.
     pub map: Vec<u32>,
-    /// The number and size of the files that aren't live, by group.
+    /// The number and size of those files, by group.
     pub totals: [(u64, u64); 8],
     source: u64,
     pub picked: u64,
@@ -152,6 +155,15 @@ fn origin_code(o: Origin) -> u8 {
 
 fn health_code(h: Health) -> u8 {
     HEALTHS.iter().position(|x| *x == h).unwrap_or(3) as u8
+}
+
+/// Whether a system made a file for itself. A Mac writes one named `._photo.jpg` beside each
+/// photo on a card, so without this half of the photos would be none.
+fn of_system(name: &str, path: &str) -> bool {
+    let top = path.split('/').next().unwrap_or("");
+    name.starts_with("._")
+        || matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini")
+        || matches!(top, ".fseventsd" | ".Spotlight-V100" | "System Volume Information")
 }
 
 /// Bytes that sort as people do: without case, and with `img 9` before `img 10`. A number
@@ -229,7 +241,8 @@ impl Index {
             };
             let ext = self.ext(&f.ext);
             let group = group_code(f.group());
-            if f.origin != Origin::Live {
+            let system = of_system(&f.name, &f.path);
+            if f.origin != Origin::Live && !system {
                 let sum = &mut self.totals[group as usize];
                 sum.0 += 1;
                 sum.1 = sum.1.saturating_add(f.size);
@@ -247,6 +260,7 @@ impl Index {
                 group,
                 origin: origin_code(f.origin),
                 health: health_code(f.health),
+                system,
                 picked: false,
             });
             self.files.push(f);
@@ -420,7 +434,7 @@ impl Index {
         }
         let small = f.size < q.min || (q.max != 0 && f.size > q.max);
         let early = (q.after != 0 && f.time < q.after) || (q.before != 0 && (f.time > q.before || f.time == 0));
-        if small || early {
+        if small || early || (f.system && !q.system) {
             return out | REST;
         }
         // Text is the slow test. A file that two other filters keep out is in no count.
@@ -673,6 +687,17 @@ mod tests {
         assert_eq!(x.view(&q, true).ids, [1, 0]);
         let q = Query { sort: Sort::Folder, ..Query::default() };
         assert_eq!(x.view(&q, true).ids, [2, 1, 0, 5, 3, 4]);
+    }
+
+    #[test]
+    fn files_of_the_system() {
+        let mut x = sample();
+        let f = |name: &str, path: &str| Arc::new(file(name, path, 4096, Origin::Deleted));
+        x.add(vec![f("._IMG_9.JPG", "DCIM/100"), f("0001", ".fseventsd"), f(".profile", "home")], &volumes());
+        assert_eq!(x.view(&Query::default(), true).ids.len(), 7);
+        assert_eq!(x.totals[0].0, 3);
+        let v = x.view(&Query { system: true, ..Query::default() }, true);
+        assert_eq!((v.ids.len(), v.groups[0]), (9, 4));
     }
 
     #[test]
