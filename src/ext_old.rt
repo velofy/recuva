@@ -87,9 +87,13 @@ impl Old {
         if let Some(log) = log {
             old.read_tables(fs, state, log, sink);
         }
-        for i in std::mem::take(&mut state.gone) {
+        for mut i in std::mem::take(&mut state.gone) {
             let known = old.versions.contains_key(&i.ino);
-            if i.size > 0 || known {
+            let rest = i.size == 0 && ext_map::may_remain(&i);
+            if rest && i.is_dir() {
+                i = ext_map::remains(fs, &i).unwrap_or(i);
+            }
+            if i.size > 0 || known || rest {
                 old.versions.entry(i.ino).or_default().push(Version { inode: i, since: NOW, when: NOW });
             }
         }
@@ -314,6 +318,7 @@ impl Old {
     /// number had, the last state that still had its content.
     pub fn report(&mut self, fs: &Fs, state: &mut State, log: Option<&Log>, budget: &mut Budget, sink: &mut dyn Sink) {
         let mut reuse = Reuse { groups: HashMap::new() };
+        let mut sizes = 0u32;
         let mut all: Vec<u32> = self.versions.keys().copied().collect();
         all.sort();
         for (n, ino) in all.iter().enumerate() {
@@ -321,7 +326,15 @@ impl Old {
                 return;
             }
             let mut done: Vec<Id> = state.inode(*ino).map(id).into_iter().collect();
-            for v in self.versions.get(ino).cloned().unwrap_or_default().iter().rev() {
+            let mut versions = self.versions.get(ino).cloned().unwrap_or_default();
+            // What is left of a wiped inode comes last: an older state knows the file's size.
+            if let Some(v) = versions.last().filter(|v| v.when == NOW && v.inode.size == 0 && v.inode.is_file()) {
+                if let Some(inode) = ext_map::remains(fs, &v.inode) {
+                    versions.insert(0, Version { inode, since: NOW, when: NOW });
+                }
+            }
+            for (i, v) in versions.iter().enumerate().rev() {
+                let mended = i == 0 && v.when == NOW && versions.len() > 1;
                 if done.contains(&id(&v.inode)) || !v.inode.is_file() || v.inode.size == 0 {
                     continue;
                 }
@@ -338,10 +351,32 @@ impl Old {
                 };
                 let mut f = found(name, path, &v.inode, Origin::Deleted);
                 f.runs = l.runs;
+                if mended {
+                    f.size = ending(fs, &f);
+                    sizes += 1;
+                }
                 reuse.grade(fs, &mut f, l.whole);
                 sink.emit(f);
             }
         }
+        if sizes > 0 {
+            sink.note(format!("The sizes of {} deleted files are lost. They end with their last byte that isn't zero.", sizes));
+        }
+    }
+}
+
+/// Where a file ends whose size is lost. ext fills the rest of the last block with zeros.
+/// Some formats end with zeros of their own, and keep the whole block.
+fn ending(fs: &Fs, f: &Found) -> u64 {
+    if matches!(f.ext.as_str(), "tar" | "iso" | "img" | "dmg" | "vmdk" | "vhd" | "qcow2" | "db" | "sqlite" | "sqlite3") {
+        return f.size;
+    }
+    let mut tail = vec![0u8; fs.sb.block.min(f.size) as usize];
+    let start = f.size - tail.len() as u64;
+    content::read(fs.src, f, start, &mut tail);
+    match tail.iter().rposition(|x| *x != 0) {
+        Some(at) => start + at as u64 + 1,
+        None => f.size,
     }
 }
 
