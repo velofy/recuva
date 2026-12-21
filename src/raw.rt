@@ -1,0 +1,353 @@
+//! TIFF images, and the raw files of cameras that are built like one. None has its length in it:
+//! the end is behind the last thing that its directories point to.
+
+use crate::bmff;
+use crate::kernel::{be16, be32, le16, le32};
+use crate::pictures::Shape;
+use crate::tiff::{Directory, Read, Taken, Tiff, bytes};
+
+pub fn is_tiff(b: &[u8]) -> bool {
+    let first = match b.get(..4) {
+        Some(b"II*\0" | b"IIRO" | b"IIRS" | b"IIU\0") => le32(b, 4),
+        Some(b"MM\0*" | b"MMOR") => be32(b, 4),
+        Some(b"II+\0") if le32(b, 4) == 8 => le32(b, 8),
+        Some(b"MM\0+") if be32(b, 4) == 8 << 16 => be32(b, 12),
+        _ => return false,
+    };
+    if first < 8 {
+        return false;
+    }
+    // A directory in this sector has to be one, with a known type in its first field.
+    let at = first as usize;
+    if b[2] == b'+' || b[3] == b'+' || at + 14 > b.len() {
+        return true;
+    }
+    let n = |o: usize| if b[0] == b'M' { be16(b, o) } else { le16(b, o) };
+    n(at) > 0 && n(at) < 1024 && (1..=13).contains(&n(at + 4))
+}
+
+pub fn is_raf(b: &[u8]) -> bool {
+    b.len() >= 108 && b.starts_with(b"FUJIFILMCCD-RAW ")
+}
+
+/// What the directories of a file say.
+struct Survey {
+    end: u64,
+    fits: bool,
+    /// Whether a directory has a camera's sensor data, and not a finished picture.
+    sensor: bool,
+    dng: bool,
+    make: String,
+    model: String,
+    taken: Option<Taken>,
+    /// Places that can hold a JPEG.
+    jpegs: Vec<(u64, u64)>,
+}
+
+fn survey(t: &Tiff, read: Read, size: u64) -> Option<Survey> {
+    let main = t.directory(t.first)?;
+    let mut s = Survey {
+        end: 0,
+        fits: true,
+        sensor: false,
+        dng: main.get(0xC612).is_some(),
+        make: t.text(&main, 0x010F).to_ascii_uppercase(),
+        model: t.text(&main, 0x0110).to_ascii_uppercase(),
+        taken: t.taken(),
+        jpegs: Vec::new(),
+    };
+    let mut todo = vec![t.first];
+    let mut done: Vec<u64> = Vec::new();
+    while let Some(at) = todo.pop() {
+        if at == 0 || done.contains(&at) || done.len() >= 64 {
+            continue;
+        }
+        done.push(at);
+        let d = match t.directory(at) {
+            Some(d) => d,
+            None => {
+                s.fits = false;
+                continue;
+            }
+        };
+        todo.push(d.next);
+        for tag in [0x014Au16, 0x8769, 0x8825, 0xA005] {
+            if let Some(e) = d.get(tag) {
+                todo.extend(t.numbers(e, 16));
+            }
+        }
+        s.end = s.end.max(d.end);
+        for e in d.entries.iter() {
+            let end = e.at.saturating_add(e.len);
+            // A maker's own field may be nonsense, and then it isn't part of the file.
+            if end <= size {
+                s.end = s.end.max(end);
+            } else {
+                s.fits = false;
+            }
+        }
+        images(t, &d, size, &mut s);
+        if let Some(e) = d.get(0x927C) {
+            s.jpegs.extend(olympus(t, read, e.at));
+        }
+        if let Some(e) = d.get(0x002E) {
+            s.jpegs.push((e.at, e.len));
+        }
+    }
+    Some(s)
+}
+
+/// Adds the image data of a directory: strips, tiles, and an old-style JPEG.
+fn images(t: &Tiff, d: &Directory, size: u64, s: &mut Survey) {
+    let packing = t.number(d, 0x0103).unwrap_or(1);
+    let kind = t.number(d, 0x0106).unwrap_or(0);
+    // Colour filter array and linear raw, and the packings of Nikon, Sony, Pentax and Samsung.
+    let sensor = matches!(kind, 32803 | 34892) || matches!(packing, 34713 | 32767 | 65535 | 32770);
+    s.sensor |= sensor;
+    let add = |s: &mut Survey, at: u64, len: u64| {
+        let end = t.base.saturating_add(at).saturating_add(len);
+        if end <= size {
+            s.end = s.end.max(end);
+        } else {
+            s.end = s.end.max(size);
+            s.fits = false;
+        }
+    };
+    for (at, len) in [(0x0111u16, 0x0117u16), (0x0144, 0x0145)] {
+        if let (Some(a), Some(n)) = (d.get(at), d.get(len)) {
+            let (a, n) = (t.numbers(a, 1 << 20), t.numbers(n, 1 << 20));
+            if a.len() == 1 && n.len() == 1 && !sensor && matches!(packing, 6 | 7) {
+                s.jpegs.push((t.base.saturating_add(a[0]), n[0]));
+            }
+            // Panasonic gives the place of its raw data in another field.
+            for (a, n) in a.iter().zip(n.iter()).filter(|p| *p.0 != u32::MAX as u64) {
+                add(s, *a, *n);
+            }
+        }
+    }
+    if let (Some(a), Some(n)) = (t.number(d, 0x0201), t.number(d, 0x0202)) {
+        s.jpegs.push((t.base.saturating_add(a), n));
+        add(s, a, n);
+    }
+    if t.magic == 0x55 {
+        s.sensor = true;
+        match panasonic(t, d) {
+            Some((at, len)) => add(s, at, len),
+            None => s.fits &= d.get(0x0118).is_none(),
+        }
+    }
+}
+
+/// The raw data of an RW2, which has no length. Its pixels are in packets of 16 bytes, in blocks
+/// of 16 KB.
+fn panasonic(t: &Tiff, d: &Directory) -> Option<(u64, u64)> {
+    let at = t.number(d, 0x0118)?;
+    let (wide, high) = (t.number(d, 0x0002)?, t.number(d, 0x0003)?);
+    let each = match (t.number(d, 0x002D)?, t.number(d, 0x000A).unwrap_or(12)) {
+        (4, _) => 14u64,
+        (5, bits @ 12..=14) => 128 / bits,
+        _ => return None,
+    };
+    let len = (wide.min(65535) * high.min(65535)).div_ceil(each) * 16;
+    Some((at, len.div_ceil(0x4000) * 0x4000))
+}
+
+/// The preview in the maker note of an Olympus: its camera settings have the place and length.
+fn olympus(t: &Tiff, read: Read, at: u64) -> Option<(u64, u64)> {
+    if !bytes(read, at, 8).starts_with(b"OLYMPUS\0") {
+        return None;
+    }
+    let own = t.at(at);
+    let note = own.directory(12)?;
+    let settings = own.directory(own.number(&note, 0x2020)?)?;
+    Some((at.checked_add(own.number(&settings, 0x0101)?)?, own.number(&settings, 0x0102)?))
+}
+
+/// The extension that the maker's raw files have.
+fn extension(t: &Tiff, s: &Survey, head: &[u8]) -> &'static str {
+    match t.magic {
+        0x4F52 | 0x5352 => return "orf",
+        0x55 => return "rw2",
+        _ => {}
+    }
+    if s.dng {
+        return "dng";
+    }
+    if &head[8..10] == b"CR" {
+        return "cr2";
+    }
+    if !s.sensor {
+        return "tif";
+    }
+    let make = s.make.as_str();
+    if make.starts_with("NIKON") {
+        if s.model.contains("COOLPIX") { "nrw" } else { "nef" }
+    } else if make.starts_with("SONY") {
+        if s.model.contains("DSC-R1") { "sr2" } else { "arw" }
+    } else if make.starts_with("PENTAX") || make.starts_with("RICOH") {
+        "pef"
+    } else if make.starts_with("SAMSUNG") {
+        "srw"
+    } else if make.starts_with("HASSELBLAD") {
+        "3fr"
+    } else if make.starts_with("SEIKO EPSON") {
+        "erf"
+    } else {
+        "tif"
+    }
+}
+
+pub fn tiff(read: Read, size: u64) -> Option<Shape> {
+    let head = bytes(read, 0, 16);
+    let t = Tiff::open(read, 0)?;
+    let s = survey(&t, read, size)?;
+    let mut shape = Shape::new(extension(&t, &s, &head), s.end);
+    shape.fits = s.fits;
+    shape.inside = s.jpegs.iter().map(|j| j.0).collect();
+    shape.taken = s.taken;
+    Some(shape)
+}
+
+/// A Fujifilm raw file: three parts, whose places are in its header, and the first is a JPEG.
+pub fn raf(read: Read, size: u64) -> Option<Shape> {
+    let b = bytes(read, 0, 108);
+    let mut shape = Shape::new("raf", 0);
+    for i in [84usize, 92, 100] {
+        let (at, len) = (be32(&b, i) as u64, be32(&b, i + 4) as u64);
+        shape.fits &= at >= 108 && at + len <= size;
+        shape.size = shape.size.max(at + len);
+    }
+    let jpeg = be32(&b, 84) as u64;
+    shape.inside.push(jpeg);
+    if bytes(read, jpeg, 3) != [0xFF, 0xD8, 0xFF] {
+        return None;
+    }
+    // Behind the JPEG's first marker is its EXIF segment.
+    shape.taken = Tiff::open(read, jpeg + 12).and_then(|t| t.taken());
+    Some(shape)
+}
+
+/// Whether a JPEG is one that a browser can show, and not a sensor's lossless data.
+fn shows(read: Read, at: u64) -> bool {
+    let mut at = at;
+    if bytes(read, at, 3) != [0xFF, 0xD8, 0xFF] {
+        return false;
+    }
+    at += 2;
+    for _ in 0..64 {
+        let b = bytes(read, at, 4);
+        match b[1] {
+            _ if b[0] != 0xFF => return false,
+            0xC0..=0xC2 => return true,
+            0xC4 | 0xDB | 0xDD | 0xE0..=0xEF | 0xFE => at += 2 + be16(&b, 2) as u64,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The offset and length of the largest JPEG inside a raw, TIFF or HEIF file.
+pub fn preview(read: Read, size: u64) -> Option<(u64, u64)> {
+    let head = bytes(read, 0, 512);
+    let all = if is_tiff(&head) {
+        survey(&Tiff::open(read, 0)?, read, size)?.jpegs
+    } else if is_raf(&head) {
+        vec![(be32(&head, 84) as u64, be32(&head, 88) as u64)]
+    } else if bmff::brand(&head).is_some() {
+        bmff::previews(read, size)
+    } else {
+        Vec::new()
+    };
+    let fine = |p: &(u64, u64)| p.1 > 0 && p.0.checked_add(p.1).is_some_and(|end| end <= size) && shows(read, p.0);
+    all.into_iter().filter(fine).max_by_key(|p| p.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_tiff, preview, raf, tiff};
+    use crate::jpeg::tests::{SEQUENTIAL, hex};
+    use crate::tiff::tests::{build, reader};
+
+    fn long(x: usize) -> Vec<u8> {
+        (x as u32).to_le_bytes().to_vec()
+    }
+
+    /// A raw file with a preview in its first directory and sensor data in the second.
+    fn raw(make: &[u8], sensor: u32) -> (Vec<u8>, usize) {
+        let jpeg = hex(SEQUENTIAL);
+        let dirs = |at: usize| {
+            vec![
+                vec![
+                    (0x0103u16, 3u16, 1u32, vec![6, 0]),
+                    (0x010F, 2, make.len() as u32, make.to_vec()),
+                    (0x0111, 4, 1, long(at)),
+                    (0x0117, 4, 1, long(jpeg.len())),
+                    (0x0132, 2, 20, b"2022:02:03 04:05:06\0".to_vec()),
+                ],
+                vec![
+                    (0x0103, 3, 1, vec![1, 0]),
+                    (0x0106, 3, 1, long(sensor as usize)[..2].to_vec()),
+                    (0x0111, 4, 1, long(at + jpeg.len())),
+                    (0x0117, 4, 1, long(3000)),
+                ],
+            ]
+        };
+        let at = build(&dirs(0), true).len();
+        let mut b = build(&dirs(at), true);
+        b.extend(&jpeg);
+        b.resize(b.len() + 3000, 0x42);
+        (b, at)
+    }
+
+    #[test]
+    fn ends_behind_the_last_strip() {
+        for (make, sensor, ext) in [
+            (&b"NIKON CORPORATION\0"[..], 32803u32, "nef"),
+            (b"SONY\0", 32803, "arw"),
+            (b"PENTAX\0", 32803, "pef"),
+            (b"Scanner\0", 2, "tif"),
+        ] {
+            let (file, at) = raw(make, sensor);
+            let mut disk = file.clone();
+            disk.resize(12000, 0xEE);
+            assert!(is_tiff(&disk[..4096]));
+            let s = tiff(&reader(&disk), 12000).unwrap();
+            assert_eq!((s.ext, s.size, s.fits), (ext, file.len() as u64, true));
+            assert_eq!(s.taken.unwrap().name, "2022-02-03 04.05.06");
+            let len = hex(SEQUENTIAL).len() as u64;
+            assert_eq!(preview(&reader(&file), file.len() as u64), Some((at as u64, len)));
+            // The end of the disk comes first.
+            assert!(!tiff(&reader(&file[..file.len() - 9]), file.len() as u64 - 9).unwrap().fits);
+        }
+    }
+
+    #[test]
+    fn reads_a_raf() {
+        let jpeg = hex(SEQUENTIAL);
+        let mut b = b"FUJIFILMCCD-RAW 0201".to_vec();
+        b.resize(108, 0);
+        let parts = [(108usize, jpeg.len()), (108 + jpeg.len(), 40), (148 + jpeg.len(), 500)];
+        for (i, p) in parts.iter().enumerate() {
+            b[84 + 8 * i..88 + 8 * i].copy_from_slice(&(p.0 as u32).to_be_bytes());
+            b[88 + 8 * i..92 + 8 * i].copy_from_slice(&(p.1 as u32).to_be_bytes());
+        }
+        b.extend(&jpeg);
+        b.resize(b.len() + 540, 1);
+        let s = raf(&reader(&b), 100_000).unwrap();
+        assert_eq!((s.size, s.fits), (b.len() as u64, true));
+        assert_eq!(preview(&reader(&b), b.len() as u64), Some((108, jpeg.len() as u64)));
+    }
+
+    #[test]
+    fn noise_does_no_harm() {
+        let mut x = 5u32;
+        for _ in 0..3000 {
+            let mut b: Vec<u8> = (0..400).map(|_| crate::join::tests::next(&mut x) as u8 & 0x1F).collect();
+            b[..8].copy_from_slice(b"II*\0\x08\0\0\0");
+            b[8] = 20;
+            b[9] = 0;
+            tiff(&reader(&b), 400);
+            preview(&reader(&b), 400);
+        }
+    }
+}

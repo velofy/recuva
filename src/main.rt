@@ -92,6 +92,7 @@ mod pictures;
 mod platform;
 mod png;
 mod ranges;
+mod raw;
 mod recover;
 mod reel;
 mod scan;

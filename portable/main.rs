@@ -186,6 +186,8 @@ mod platform;
 mod png;
 #[path = "../src/ranges.rt"]
 mod ranges;
+#[path = "../src/raw.rt"]
+mod raw;
 #[path = "../src/recover.rt"]
 mod recover;
 #[path = "../src/reel.rt"]
