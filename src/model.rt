@@ -255,6 +255,9 @@ pub struct Volume {
 pub trait Sink {
     /// Takes a file. The sink fills in `id`, `volume` and `health`.
     fn emit(&mut self, file: Found);
+    /// Marks clusters that are in use, but aren't a file's that a user would want back: the
+    /// file system's own tables, for example. They protect the grades as live files do.
+    fn reserve(&mut self, _runs: &[Run]) {}
     /// Says how far the current step is.
     fn progress(&mut self, done: u64, total: u64);
     /// Whether the user has asked to stop. Check it in every long loop.

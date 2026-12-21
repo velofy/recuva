@@ -223,11 +223,7 @@ impl<'a> Sink for Collector<'a> {
     fn emit(&mut self, mut file: Found) {
         file.volume = self.volume;
         if file.origin == Origin::Live {
-            for run in file.runs.iter() {
-                if !run.is_hole() {
-                    self.used.push((run.off, run.len));
-                }
-            }
+            self.reserve(&file.runs);
             self.seen.insert(identity(&file));
             file.health = Health::Good;
             self.session.push(file);
@@ -237,6 +233,13 @@ impl<'a> Sink for Collector<'a> {
             return;
         }
         self.held.push(file);
+    }
+    fn reserve(&mut self, runs: &[Run]) {
+        for run in runs.iter() {
+            if !run.is_hole() {
+                self.used.push((run.off, run.len));
+            }
+        }
     }
     fn progress(&mut self, done: u64, total: u64) {
         self.session.total.store(total, Ordering::Relaxed);
