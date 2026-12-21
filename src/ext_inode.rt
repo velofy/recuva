@@ -1,0 +1,182 @@
+//! Inodes: what a file is, how big it is, and when it changed.
+
+use crate::ext_fs::Fs;
+use crate::ext_sb::RO_METADATA_CSUM;
+use crate::kernel::{le16, le32, u8_at};
+
+pub const FLAG_INDEX: u32 = 0x1000;
+pub const FLAG_EXTENTS: u32 = 0x8_0000;
+pub const FLAG_EA_INODE: u32 = 0x20_0000;
+pub const FLAG_INLINE: u32 = 0x1000_0000;
+
+#[derive(Clone, Debug)]
+pub struct Inode {
+    pub ino: u32,
+    pub mode: u16,
+    pub links: u16,
+    pub flags: u32,
+    pub size: u64,
+    /// Changes when the number is given to a new file.
+    pub generation: u32,
+    /// Seconds since 1970, or 0.
+    pub created: i64,
+    pub changed: i64,
+    pub modified: i64,
+    /// When it was deleted, or for an inode that is being deleted, the next one.
+    pub deleted: u32,
+    /// The block map: pointers, the root of an extent tree, or a small file's first bytes.
+    pub map: [u8; 60],
+}
+
+impl Inode {
+    /// Reads an inode. `raw` has the volume's inode size.
+    pub fn parse(ino: u32, raw: &[u8]) -> Inode {
+        let mode = le16(raw, 0);
+        // Only a file can be larger than 4 GiB. A folder kept something else there once.
+        let high = if mode & 0xF000 == 0x8000 { (le32(raw, 108) as u64) << 32 } else { 0 };
+        let mut map = [0u8; 60];
+        if raw.len() >= 100 {
+            map.copy_from_slice(&raw[40..100]);
+        }
+        // Inodes with more than 128 bytes say how much of the rest is in use.
+        let extra = if raw.len() > 128 { le16(raw, 128) as usize } else { 0 };
+        let more = |at: usize| -> u32 { if at + 4 <= 128 + extra { le32(raw, at) } else { 0 } };
+        Inode {
+            ino,
+            mode,
+            links: le16(raw, 26),
+            flags: le32(raw, 32),
+            size: le32(raw, 4) as u64 | high,
+            generation: le32(raw, 100),
+            created: time(more(144), more(148)),
+            changed: time(le32(raw, 12), more(132)),
+            modified: time(le32(raw, 16), more(136)),
+            deleted: le32(raw, 20),
+            map,
+        }
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.mode & 0xF000 == 0x8000
+    }
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0xF000 == 0x4000
+    }
+    /// Whether the inode itself says that its file exists.
+    pub fn is_live(&self) -> bool {
+        self.links > 0 && self.mode != 0 && self.deleted == 0
+    }
+}
+
+/// Seconds since 1970. The low two bits of the extra word count further periods of 2^32.
+fn time(low: u32, extra: u32) -> i64 {
+    low as i32 as i64 + (((extra & 3) as i64) << 32)
+}
+
+/// Whether an inode's checksum is right. `None` if the volume has no checksums.
+pub fn sum_fits(fs: &Fs, ino: u32, raw: &[u8]) -> Option<bool> {
+    if fs.sb.ro_compat & RO_METADATA_CSUM == 0 || raw.len() < 128 {
+        return None;
+    }
+    let wide = raw.len() > 128 && le16(raw, 128) >= 4;
+    let mut c = fs.crc.update(fs.seed, &ino.to_le_bytes());
+    c = fs.crc.update(c, &raw[100..104]);
+    c = fs.crc.update(c, &raw[..124]);
+    c = fs.crc.update(c, &[0, 0]);
+    c = fs.crc.update(c, &raw[126..128]);
+    if raw.len() > 128 {
+        if wide {
+            c = fs.crc.update(c, &raw[128..130]);
+            c = fs.crc.update(c, &[0, 0]);
+            c = fs.crc.update(c, &raw[132..]);
+        } else {
+            c = fs.crc.update(c, &raw[128..]);
+        }
+    }
+    let stored = le16(raw, 124) as u32 | if wide { (le16(raw, 130) as u32) << 16 } else { 0 };
+    Some(if wide { c == stored } else { c & 0xFFFF == stored })
+}
+
+/// The content of a file that is stored in its inode: 60 bytes in place of the block map,
+/// and the rest in the attribute `system.data`.
+pub fn inline_data(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if raw.len() < 100 {
+        return out;
+    }
+    out.extend_from_slice(&raw[40..100]);
+    if raw.len() <= 128 {
+        return out;
+    }
+    let start = 128 + le16(raw, 128) as usize;
+    if le32(raw, start) != 0xEA02_0000 {
+        return out;
+    }
+    let first = start + 4;
+    let mut at = first;
+    while at + 16 <= raw.len() && le32(raw, at) != 0 {
+        let name = u8_at(raw, at) as usize;
+        let value = first + le16(raw, at + 2) as usize;
+        let size = le32(raw, at + 8) as usize;
+        let named = raw.get(at + 16..at + 16 + name);
+        if u8_at(raw, at + 1) == 7 && named == Some(b"data".as_slice()) && le32(raw, at + 4) == 0 {
+            if let Some(rest) = value.checked_add(size).and_then(|end| raw.get(value..end)) {
+                out.extend_from_slice(rest);
+            }
+            return out;
+        }
+        at += (16 + name).div_ceil(4) * 4;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext_sb::tests::{put16, put32};
+
+    pub fn raw() -> Vec<u8> {
+        let mut b = vec![0u8; 256];
+        put16(&mut b, 0, 0o100644);
+        put32(&mut b, 4, 500);
+        put32(&mut b, 108, 1);
+        put32(&mut b, 16, 1_700_000_000);
+        put16(&mut b, 26, 1);
+        put32(&mut b, 100, 77);
+        put16(&mut b, 128, 32);
+        put32(&mut b, 144, 1_600_000_000);
+        b
+    }
+
+    #[test]
+    fn reads_an_inode() {
+        let i = Inode::parse(12, &raw());
+        assert!(i.is_file() && i.is_live());
+        assert_eq!((i.size, i.modified, i.created, i.generation), ((1 << 32) + 500, 1_700_000_000, 1_600_000_000, 77));
+        // An old inode has no room for the time of creation.
+        assert_eq!(Inode::parse(12, &raw()[..128]).created, 0);
+        let mut b = raw();
+        put32(&mut b, 16, 0x8000_0000);
+        put32(&mut b, 136, 1);
+        assert_eq!(Inode::parse(12, &b).modified, 1 << 31);
+    }
+
+    #[test]
+    fn joins_inline_data() {
+        let mut b = raw();
+        b[40..100].fill(b'a');
+        put32(&mut b, 160, 0xEA02_0000);
+        b[164] = 4;
+        b[165] = 7;
+        put16(&mut b, 166, 80);
+        put32(&mut b, 172, 3);
+        b[180..184].copy_from_slice(b"data");
+        b[244..247].copy_from_slice(b"xyz");
+        let d = inline_data(&b);
+        assert_eq!(d.len(), 63);
+        assert_eq!(&d[58..], b"aaxyz");
+        // An offset past the inode leaves the first part.
+        put16(&mut b, 166, 60000);
+        assert_eq!(inline_data(&b).len(), 60);
+    }
+}
