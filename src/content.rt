@@ -1,9 +1,9 @@
 //! Reading a found file's content out of its runs.
 
 use crate::disk::Source;
-use crate::kernel::fit;
+use crate::kernel::{fit, within};
 use crate::lznt1;
-use crate::model::{Codec, Found};
+use crate::model::{Codec, Found, Run};
 
 const STEP: usize = 1024 * 1024;
 
@@ -38,6 +38,22 @@ fn copy_inline(from: &[u8], off: u64, buf: &mut [u8]) {
     }
 }
 
+/// Reads at `skip` in a run. `kernel::within` is proved to allow only reads that stay in it,
+/// so no other file's bytes can end up in this one.
+fn from_run(src: &dyn Source, run: &Run, skip: u64, buf: &mut [u8]) {
+    let place = if run.is_hole() { None } else { within(run.off, skip, buf.len() as u64, run.len) };
+    match place {
+        Some(at) => {
+            src.read_at(at, buf);
+        }
+        None => {
+            for x in buf.iter_mut() {
+                *x = 0;
+            }
+        }
+    }
+}
+
 /// Reads the bytes that the runs store, with no decoding. Holes and what is past the
 /// last run read as zeros.
 pub fn stored(src: &dyn Source, file: &Found, off: u64, buf: &mut [u8]) {
@@ -53,13 +69,7 @@ pub fn stored(src: &dyn Source, file: &Found, off: u64, buf: &mut [u8]) {
             let skip = at - start;
             let n = fit(skip, (buf.len() - done) as u64, run.len) as usize;
             let part = &mut buf[done..done + n];
-            if run.is_hole() {
-                for x in part.iter_mut() {
-                    *x = 0;
-                }
-            } else {
-                src.read_at(run.off.saturating_add(skip), part);
-            }
+            from_run(src, run, skip, part);
             done += n;
         }
         start = end;
@@ -78,13 +88,7 @@ pub fn stream(src: &dyn Source, file: &Found, each: &mut dyn FnMut(&[u8]) -> boo
             let mut at = 0u64;
             while at < run.len && left > 0 {
                 let n = fit(at, STEP as u64, run.len).min(left) as usize;
-                if run.is_hole() {
-                    for x in buf[..n].iter_mut() {
-                        *x = 0;
-                    }
-                } else {
-                    src.read_at(run.off.saturating_add(at), &mut buf[..n]);
-                }
+                from_run(src, run, at, &mut buf[..n]);
                 if !each(&buf[..n]) {
                     return;
                 }
