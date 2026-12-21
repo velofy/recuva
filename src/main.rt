@@ -8,6 +8,7 @@
 mod apfs;
 mod apfs_container;
 mod apfs_node;
+mod apfs_records;
 mod api;
 mod carve;
 mod carve_doc;
