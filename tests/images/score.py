@@ -234,6 +234,8 @@ def main():
     chosen = images(work, a.images)
     if not chosen:
         sys.exit(f"no image in {work / 'images'} matches {a.images}")
+    out = a.json or work / "score.json"
+    about = {"tool": str(tool), "when": time.strftime("%Y-%m-%d %H:%M"), "machine": " ".join(os.uname())}
     rows, bad = [], False
     print(HEADER)
     for name, manifest in chosen:
@@ -252,11 +254,11 @@ def main():
                 bad = True
             rows.append(r)
             print(row(r), flush=True)
+            # After each row, so that a run that is stopped keeps what it has.
+            out.write_text(json.dumps({**about, "rows": rows}, indent=1, ensure_ascii=False))
             if not a.keep:
                 shutil.rmtree(to)
     totals(rows)
-    out = a.json or work / "score.json"
-    out.write_text(json.dumps({"tool": str(tool), "when": time.strftime("%Y-%m-%d %H:%M"), "machine": " ".join(os.uname()), "rows": rows}, indent=1, ensure_ascii=False))
     print(f"\nWrote {out}")
     for r in rows:
         if "said" in r:
