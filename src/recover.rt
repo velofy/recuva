@@ -129,8 +129,10 @@ fn one(src: &dyn Source, file: &Found, volumes: &[Volume], job: &Job) -> Result<
     let (mut out, path) = create(&dir, &file.name)?;
     let mut hash = Sha256::new();
     let mut problem: Option<String> = None;
+    let mut done = 0u64;
     content::stream(src, file, &mut |part: &[u8]| {
         hash.update(part);
+        done += part.len() as u64;
         if let Err(e) = out.write_all(part) {
             problem = Some(format!("can't write {}: {}", path.display(), e));
             return false;
@@ -140,6 +142,12 @@ fn one(src: &dyn Source, file: &Found, volumes: &[Volume], job: &Job) -> Result<
     });
     if let Some(text) = problem {
         return Err(text);
+    }
+    if job.stop.load(Ordering::Relaxed) && done < file.size {
+        // Half a file that looks whole is worse than none.
+        drop(out);
+        let _ = fs::remove_file(&path);
+        return Err(format!("{} was not finished", path.display()));
     }
     platform::set_modified(&out, file.modified);
     Ok((path, hash.finish()))
@@ -208,4 +216,28 @@ pub fn run(src: &dyn Source, source: &str, files: &[Arc<Found>], volumes: &[Volu
 /// is known to be gone.
 pub fn worth(file: &Found) -> bool {
     file.origin != Origin::Live && file.health != Health::Poor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{FsKind, Run};
+
+    #[test]
+    fn a_stopped_file_leaves_nothing() {
+        let src = Memory { data: vec![7u8; 3 << 20] };
+        let mut f = Found::new("a.bin".to_string(), String::new(), 3 << 20, FsKind::Raw, Origin::Carved);
+        f.runs.push(Run::new(0, 3 << 20));
+        let files = [Arc::new(f)];
+        let dir = std::env::temp_dir().join(format!("recuva-stop-{}", std::process::id()));
+        let job = Job::new(&dir.to_string_lossy(), &files);
+        job.stop.store(true, Ordering::SeqCst);
+        assert!(one(&src, &files[0], &[], &job).is_err());
+        assert_eq!(fs::read_dir(dir.join("Rebuilt/other")).unwrap().count(), 0);
+        job.stop.store(false, Ordering::SeqCst);
+        let (path, _) = one(&src, &files[0], &[], &job).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().len(), 3 << 20);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
