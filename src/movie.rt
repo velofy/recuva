@@ -4,6 +4,7 @@ use crate::bmff::{self, Atom, Codec, Movie, Sample, FTYP, MDAT, MOOV};
 use crate::carve::Carved;
 use crate::disk::Source;
 use crate::join::{choose, made, next_piece, title, Gaps, Path, Rules, Step, Walk};
+use crate::moof;
 use crate::ranges::Ranges;
 use crate::tape::{whole_blocks, Tape, Window};
 use crate::text::show_time;
@@ -26,6 +27,9 @@ struct Plan<'a> {
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     let mut w = Window::new(Tape::new(src, off, end));
     let brand = if w.be32(4) == FTYP { w.at(8, 4).to_vec() } else { Vec::new() };
+    if bmff::in_fragments(&mut w) {
+        return moof::carve(w.tape, &brand, used);
+    }
     let plan = plan(&mut w, used)?;
     let data = media(&plan.top, &plan.movie);
     let data = (data.first()?.0, data.last()?.1);
@@ -394,7 +398,7 @@ fn best_places(w: &Window, marks: &Marks, near: (usize, usize), range: (u64, u64
 }
 
 /// A camera's files are known by their time, and others by their title.
-fn name(movie: &Movie) -> String {
+pub fn name(movie: &Movie) -> String {
     let title = title(&movie.title);
     if title.is_empty() && movie.created > 0 { show_time(movie.created).replace(':', ".") } else { title }
 }
