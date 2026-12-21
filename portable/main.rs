@@ -202,6 +202,7 @@ mod join;
 mod seam;
 #[path = "../src/sha256.rt"]
 mod sha256;
+mod space;
 #[path = "../src/text.rt"]
 mod text;
 #[path = "../src/view.rt"]
