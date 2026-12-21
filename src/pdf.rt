@@ -1,0 +1,171 @@
+//! PDF documents. Each version of a file ends with the place of its table of objects and `%%EOF`,
+//! and a later change adds more after that (ISO 32000-1, 7.5).
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{made, title, Path};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::{days, utf16be, utf8};
+
+const EOF: &[u8] = b"%%EOF";
+/// How far to look for the first end, and then for another.
+const FAR: u64 = 1 << 30;
+const NEAR: u64 = 32 << 20;
+
+pub fn starts(b: &[u8]) -> bool {
+    b.starts_with(b"%PDF-") && b[5].is_ascii_digit() && b[6] == b'.' && b[7].is_ascii_digit()
+}
+
+fn find(b: &[u8], what: &[u8]) -> Option<usize> {
+    b.windows(what.len()).position(|x| x == what)
+}
+
+/// The number at the start of `b`, after spaces and line ends.
+fn number(b: &[u8]) -> Option<u64> {
+    let from = b.iter().position(|x| !x.is_ascii_whitespace())?;
+    let digits = b[from..].iter().take_while(|x| x.is_ascii_digit()).take(18).count();
+    utf8(&b[from..from + digits]).parse::<u64>().ok()
+}
+
+/// Whether the mark at `at` follows the place of a table that is there.
+fn points_right(w: &mut Window, at: u64) -> bool {
+    let from = at.saturating_sub(64);
+    let b = w.at(from, (at - from) as usize).to_vec();
+    let place = match find(&b, b"startxref").and_then(|i| number(&b[i + 9..])) {
+        Some(place) if place < at => place,
+        _ => return false,
+    };
+    // A table of its own, or an object that holds one.
+    let b = w.at(place, 32);
+    b.starts_with(b"xref") || number(b).is_some() && find(b, b"obj").is_some()
+}
+
+/// The end of the line after the mark at `at`.
+fn line_end(w: &mut Window, at: u64) -> u64 {
+    let b = w.at(at + 5, 2);
+    let n = match (b[0], b[1]) {
+        (b'\r', b'\n') => 2,
+        (b'\r' | b'\n', _) => 1,
+        _ => 0,
+    };
+    at + 5 + n
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let (mut best, mut whole) = (0u64, false);
+    // A file that is made for the web says how long it is.
+    let head = w.at(0, 1024).to_vec();
+    if let Some(at) = find(&head, b"/Linearized")
+        && let Some(i) = find(&head[at..], b"/L ")
+        && let Some(size) = number(&head[at + i + 3..])
+        && size > 1024
+        && size <= w.len()
+        && find(w.at(size - 32, 32), EOF).is_some()
+    {
+        (best, whole) = (size, true);
+    }
+    let mut at = 0u64;
+    let mut limit = FAR;
+    while !whole && at < w.len().min(limit) {
+        let b = w.tape.vec(at, 1 << 20);
+        let next = at + (b.len() as u64).saturating_sub(16).max(1);
+        // Another file at a sector's start ends the search.
+        let stop = (0..b.len()).step_by(512).find(|i| at + *i as u64 > 0 && starts(&b[*i..(*i + 8).min(b.len())])).unwrap_or(b.len());
+        let mut i = 0usize;
+        while let Some(k) = find(&b[i..stop], EOF) {
+            let mark = at + (i + k) as u64;
+            i += k + 5;
+            let end = line_end(&mut w, mark);
+            let last = w.ends_at(end) && !goes_on(w.at(end, 32));
+            if points_right(&mut w, mark) {
+                best = end;
+                whole = last;
+                limit = end + NEAR;
+            } else if last && best == 0 {
+                // The end of a file whose start is somewhere else, or of this one after a gap.
+                best = end;
+                limit = end;
+            }
+            if whole {
+                break;
+            }
+        }
+        if stop < b.len() {
+            break;
+        }
+        at = next;
+    }
+    if best == 0 {
+        return None;
+    }
+    let whole = whole || points_right(&mut w, best.saturating_sub(7)) || points_right(&mut w, best.saturating_sub(6));
+    let (name, created) = facts(&mut w, best);
+    made(&w, best, Path { whole, ..Path::default() }, used, "pdf", name, created)
+}
+
+/// Whether a change to the file starts here: an object, or a table.
+fn goes_on(b: &[u8]) -> bool {
+    b.starts_with(b"xref") || number(b).is_some() && find(b, b" obj").is_some()
+}
+
+/// The title and the date, if they are near the start or the end and not compressed.
+fn facts(w: &mut Window, size: u64) -> (String, i64) {
+    let mut b = w.tape.vec(0, size.min(65536) as usize);
+    b.extend(w.tape.vec(size.saturating_sub(65536).max(65536).min(size), 65536));
+    let text = |key: &[u8]| -> Vec<u8> {
+        let from = match find(&b, key) {
+            Some(i) => i + key.len(),
+            None => return Vec::new(),
+        };
+        let rest = &b[from..(from + 400).min(b.len())];
+        let open = rest.iter().position(|x| *x == b'(').filter(|i| *i < 3).map(|i| i + 1).unwrap_or(rest.len());
+        let len = rest[open..].iter().position(|x| *x == b')').unwrap_or(0);
+        rest[open..open + len].to_vec()
+    };
+    let name = text(b"/Title");
+    let name = if name.starts_with(&[0xFE, 0xFF]) { utf16be(&name[2..]) } else { utf8(&name) };
+    let d: Vec<i64> = text(b"/CreationDate").iter().filter(|x| x.is_ascii_digit()).map(|x| (*x - b'0') as i64).collect();
+    let mut created = 0;
+    if d.len() >= 14 {
+        let two = |i: usize| d[i] * 10 + d[i + 1];
+        let (year, month, day) = (two(0) * 100 + two(2), two(4), two(6));
+        if (1990..2200).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+            created = days(year, month, day) * 86400 + two(8) * 3600 + two(10) * 60 + two(12);
+        }
+    }
+    (title(&name), created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::Health;
+
+    fn version(out: &mut Vec<u8>, number: u32) {
+        out.extend_from_slice(format!("{} 0 obj\n<</Title (Plan B)/CreationDate (D:20240501123015Z)>>\nendobj\n", number).as_bytes());
+        out.resize(out.len() + 3000, b' ');
+        let at = out.len();
+        out.extend_from_slice(format!("xref\n0 1\n0000000000 65535 f \ntrailer\n<<>>\nstartxref\n{}\n%%EOF\n", at).as_bytes());
+    }
+
+    #[test]
+    fn a_change_belongs_to_the_file() {
+        let mut file = b"%PDF-1.4\n".to_vec();
+        version(&mut file, 1);
+        version(&mut file, 2);
+        assert!(starts(&file));
+        let mut data = file.clone();
+        data.resize(8192, 0);
+        data.extend_from_slice(&file);
+        data.resize(65536, 0);
+        let src = Memory { data };
+        for off in [0u64, 8192] {
+            let c = carve(&src, off, src.size(), &Ranges::new()).unwrap();
+            assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+            assert_eq!((c.name.as_str(), c.created), ("Plan B", 1_714_566_615));
+        }
+    }
+}

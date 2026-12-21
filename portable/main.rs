@@ -160,10 +160,8 @@ mod ole;
 mod packed;
 #[path = "../src/parts.rt"]
 mod parts;
-#[path = "../src/photo.rt"]
-mod photo;
-#[path = "../src/pictures.rt"]
-mod pictures;
+#[path = "../src/pdf.rt"]
+mod pdf;
 #[cfg(target_os = "linux")]
 #[path = "../src/platform.rt"]
 mod platform;

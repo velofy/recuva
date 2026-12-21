@@ -5,6 +5,7 @@ use crate::disk::Source;
 use crate::gzip;
 use crate::ole;
 use crate::packed;
+use crate::pdf;
 use crate::ranges::Ranges;
 use crate::rtf;
 use crate::sqlite;
@@ -29,6 +30,8 @@ pub enum Kind {
     Ole,
     /// RTF.
     Rtf,
+    /// PDF.
+    Pdf,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -45,6 +48,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         b'R' if packed::starts_rar(sector) => Some(Kind::Rar),
         0xD0 if ole::starts(sector) => Some(Kind::Ole),
         b'{' if rtf::starts(sector) => Some(Kind::Rtf),
+        b'%' if pdf::starts(sector) => Some(Kind::Pdf),
         _ => None,
     }
 }
@@ -59,6 +63,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Rar => packed::carve_rar(src, off, end, used),
         Kind::Ole => ole::carve(src, off, end, used),
         Kind::Rtf => rtf::carve(src, off, end, used),
+        Kind::Pdf => pdf::carve(src, off, end, used),
     }
 }
 
