@@ -148,7 +148,7 @@ input:focus-visible { outline-offset: -1px; }
   background: var(--surface);
 }
 .box input[type="radio"] { border-radius: 50%; }
-.box input:checked, .box input:indeterminate { background: var(--accent); border-color: var(--accent); }
+.box input:checked, .box input[type="checkbox"]:indeterminate { background: var(--accent); border-color: var(--accent); }
 .box .icon { position: absolute; inset: 2px; width: 12px; height: 12px; stroke-width: 2.4; color: var(--on-accent); pointer-events: none; visibility: hidden; }
 .box input:checked:not(:indeterminate) ~ .i-check, .box input:indeterminate ~ .i-dash { visibility: visible; }
 .box input[type="radio"]:checked { background: var(--surface); border: 5px solid var(--accent); }
@@ -181,6 +181,36 @@ input:focus-visible { outline-offset: -1px; }
 .empty h2 { color: var(--text); }
 .empty p { max-width: 44ch; text-wrap: balance; }
 .empty button { margin-top: 12px; }
+
+/* Dialogs, and looking through folders */
+
+dialog { padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--lift); width: 480px; max-width: calc(100vw - 48px); max-height: calc(100vh - 48px); }
+dialog[open] { display: flex; flex-direction: column; }
+dialog.wide { width: 760px; height: 560px; }
+dialog::backdrop { background: var(--veil); }
+dialog > header { flex: none; display: flex; align-items: center; gap: 8px; padding: 14px 12px 12px 20px; }
+dialog > footer { flex: none; display: flex; align-items: center; gap: 8px; padding: 12px 16px 12px 20px; border-top: 1px solid var(--line); }
+dialog > footer button { height: 32px; padding: 0 16px; }
+
+.browser { flex: 1; min-height: 0; display: flex; border-top: 1px solid var(--line); }
+.browser .places { flex: none; width: 184px; padding: 8px; overflow-y: auto; border-right: 1px solid var(--line); background: var(--window); }
+.browser .places button, .browser .folders > button { width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px; border-color: transparent; background: none; }
+.browser .places button { margin-bottom: 1px; }
+.browser button:hover { background: var(--hover); }
+.browser .places button[aria-current="true"], .browser .folders button[aria-pressed="true"] { background: var(--tint); }
+.browser .places .icon, .browser .folders .icon { color: var(--muted); }
+.browser span { text-align: left; }
+.browser .inside { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.browser .head { flex: none; display: flex; align-items: center; gap: 4px; height: 40px; padding: 0 8px; border-bottom: 1px solid var(--line); }
+.browser .path { display: flex; user-select: text; }
+.browser .folders { flex: 1; overflow-y: auto; padding: 8px; }
+.browser .folders button:focus-visible, .browser .places button:focus-visible { outline-offset: -2px; }
+.browser .folders button > .icon:last-child:not(:first-child) { width: 12px; height: 12px; color: var(--edge); }
+.browser .unlikely { color: var(--muted); }
+.browser .none { padding: 24px; text-align: center; }
+.browser .new { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 8px 8px; }
+.browser .new input { flex: 1; }
+.browser .new p { width: 100%; padding-left: 24px; color: var(--poor); }
 
 /* The window */
 

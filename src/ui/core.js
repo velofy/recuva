@@ -157,3 +157,21 @@ export function health(f, words = true) {
 
 export const ORIGIN = { deleted: 'Deleted', lost: 'Lost folder', carved: 'Rebuilt', live: 'Not deleted' };
 export const GROUP = { image: 'Photos', video: 'Video', audio: 'Audio', document: 'Documents', archive: 'Archives', database: 'Databases', code: 'Code', other: 'Other' };
+
+/** Opens a dialog over the window. The browser keeps the focus in it, and Escape closes it. */
+export function dialog(title, name, ...children) {
+  const d = h('dialog', { class: name, 'aria-label': title, onclose() { d.remove(); } }, ...children);
+  document.body.append(d);
+  d.showModal();
+  return d;
+}
+
+/** Moves the focus with the arrow keys between the elements that fit `selector`. */
+export function arrows(e, selector) {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!step) return;
+  const all = [...e.currentTarget.querySelectorAll(selector)];
+  const next = all[all.indexOf(document.activeElement) + step];
+  if (next) next.focus();
+  e.preventDefault();
+}
