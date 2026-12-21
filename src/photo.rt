@@ -1,0 +1,120 @@
+//! A JPEG file as cameras and phones write it.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::jpeg::{Decoder, Stop};
+use crate::kernel::be16;
+use crate::model::Health;
+use crate::ranges::Ranges;
+use crate::tape::Tape;
+
+/// Recognizes the start of a JPEG: an SOI marker and segments that follow each other, as
+/// far as the sector shows them.
+pub fn detect(b: &[u8]) -> bool {
+    if b.len() < 32 || b[0] != 0xFF || b[1] != 0xD8 || b[2] != 0xFF {
+        return false;
+    }
+    let mut at = 2usize;
+    let mut seen = 0u32;
+    while at + 20 < b.len() {
+        let marker = b[at + 1];
+        let len = be16(b, at + 2) as usize;
+        let body = &b[at + 4..];
+        let fine = b[at] == 0xFF
+            && match marker {
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB => {
+                    len == 8 + 3 * body[5] as usize && body[5] > 0 && body[0] >= 8 && body[0] <= 16
+                }
+                0xC4 => len >= 19 && body[0] & 0xEC == 0,
+                0xDB => len >= 67 && body[0] & 0xEC == 0,
+                0xDD => len == 4,
+                0xDA => return seen > 0 && len == 6 + 2 * body[0] as usize,
+                0xE0..=0xEF | 0xFE => len >= 2,
+                _ => false,
+            };
+        if !fine {
+            return false;
+        }
+        seen += 1;
+        at += 2 + len;
+    }
+    // One segment that is longer than the sector has to be a known one.
+    seen > 1 || known_segment(b)
+}
+
+fn known_segment(b: &[u8]) -> bool {
+    let names: [&[u8]; 8] =
+        [b"JFIF\0", b"JFXX\0", b"Exif\0", b"http://", b"ICC_PROFILE\0", b"MPF\0", b"Adobe", b"Photoshop 3.0\0"];
+    let body = &b[6..32];
+    names.iter().any(|n| body.starts_with(n))
+}
+
+/// Decodes the image that starts at a byte of the tape, as far as its data makes sense.
+/// Returns the decoder too, which knows what it has seen.
+pub fn walk(tape: &mut Tape, at: usize) -> (Stop, Decoder) {
+    let mut decoder = Decoder::new(at + 2);
+    loop {
+        let stop = decoder.run(&tape.buf, false);
+        if stop != Stop::More {
+            return (stop, decoder);
+        }
+        if !tape.more() {
+            let stop = decoder.run(&tape.buf, true);
+            return (stop, decoder);
+        }
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut tape = Tape::new(src, used, off, end);
+    let (stop, decoder) = walk(&mut tape, 0);
+    let (size, health) = match stop {
+        Stop::End(at) => (at as u64, Health::Good),
+        // What is there of a photo can still be shown, if it has a row of pixels.
+        Stop::Bad(at) => {
+            if !decoder.has_picture() {
+                return None;
+            }
+            (at as u64, Health::Partial)
+        }
+        Stop::More => return None,
+    };
+    Some(Carved { ext: "jpg", name: String::new(), size, runs: tape.runs(size), health, created: 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{carve, detect};
+    use crate::disk::Memory;
+    use crate::jpeg::tests::{PROGRESSIVE, SEQUENTIAL, hex};
+    use crate::model::{Health, Run};
+    use crate::ranges::Ranges;
+
+    #[test]
+    fn detects_segments_and_not_noise() {
+        for from in [SEQUENTIAL, PROGRESSIVE] {
+            let mut b = hex(from);
+            b.resize(4096, 0);
+            assert!(detect(&b));
+            b[20] = 0;
+            assert!(!detect(&b));
+        }
+        let mut b = vec![0x11u8; 4096];
+        b[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+        assert!(!detect(&b));
+        b[6..12].copy_from_slice(b"Exif\0\0");
+        assert!(detect(&b));
+    }
+
+    #[test]
+    fn carves_to_the_last_byte() {
+        let photo = hex(SEQUENTIAL);
+        let mut data = vec![7u8; 1536];
+        data.extend_from_slice(&photo);
+        data.resize(9000, 0xAA);
+        let src = Memory { data };
+        let file = carve(&src, 1536, 9000, &Ranges::new()).unwrap();
+        assert_eq!((file.size, file.health), (photo.len() as u64, Health::Good));
+        assert_eq!(file.runs, vec![Run::new(1536, photo.len() as u64)]);
+    }
+}
