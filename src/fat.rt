@@ -3,7 +3,8 @@
 //! - `fat_boot` reads the boot sector, `fat_table` the allocation table and `fat_dir`
 //!   directory entries.
 //! - `fat_tree` walks the folders.
-//! - `fat_space` keeps the clusters in use. exFAT uses it too.
+//! - `fat_space` keeps the clusters in use, and works out the ones that a deleted file
+//!   had. exFAT uses it too.
 
 use crate::disk::Source;
 use crate::fat_boot::{self, Geometry};
@@ -44,6 +45,7 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     if let Some(g) = fat_boot::open(src, vol.base, u64::MAX) {
         let mut tree = Tree::new(src, &g, sink);
         tree.live(sink);
+        tree.deleted(sink);
     }
 }
 
@@ -62,9 +64,9 @@ pub mod tests {
     use crate::content;
     use crate::disk::Memory;
     use crate::fat_boot::tests::format;
-    use crate::fat_dir::tests::{long, short};
+    use crate::fat_dir::tests::{delete, long, short};
     use crate::fat_table::tests::link;
-    use crate::model::{Found, FsKind, Origin};
+    use crate::model::{Found, FsKind, Health, Origin};
 
     /// Keeps what a scan reports.
     pub struct Kept {
@@ -192,5 +194,29 @@ pub mod tests {
             assert!(files.iter().all(|f| f.origin == Origin::Live));
             assert!(read(&src, &files[0]) == one && read(&src, &files[1]) == two);
         }
+    }
+
+    #[test]
+    fn deleted_files_are_rebuilt_around_live_ones() {
+        let mut card = Card::new(16, 2, 9000);
+        let (whole, split, dead) = (noise(1, 5000), noise(2, 4000), noise(3, 3000));
+        let mut gone = long("a whole file.bin", short(b"AWHOLE~1BIN", 0x20, 40, 5000));
+        gone.extend(short(b"SPLIT   BIN", 0x20, 50, 4000));
+        gone.extend(short(b"DEAD    BIN", 0x20, 52, 3000));
+        delete(&mut gone);
+        let mut root = short(b"LIVE    BIN", 0x20, 52, 3000);
+        root.extend(gone);
+        card.root(&root);
+        card.fill(&[40, 41, 42, 43, 44], &whole);
+        card.fill(&[50, 51, 55, 56], &split);
+        card.fill(&[52, 53, 54], &dead);
+        card.link(&[52, 53, 54]);
+        let (_, files, src) = card.scan();
+        assert_eq!(files.len(), 4);
+        let found: Vec<(&str, Origin, Health)> = files.iter().map(|f| (f.name.as_str(), f.origin, f.health)).collect();
+        assert_eq!(found[1], ("a whole file.bin", Origin::Deleted, Health::Unknown));
+        assert_eq!(found[2], ("_PLIT.BIN", Origin::Deleted, Health::Partial));
+        assert_eq!(found[3], ("_EAD.BIN", Origin::Deleted, Health::Poor));
+        assert!(read(&src, &files[1]) == whole && read(&src, &files[2]) == split);
     }
 }
