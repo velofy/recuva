@@ -84,14 +84,24 @@ pub struct Container {
     pub uuid: [u8; 16],
     /// Newest first.
     pub checkpoints: Vec<Super>,
-    /// Superblocks of a container that was here before this one.
-    pub foreign: Vec<Super>,
     /// Block ranges that the container has kept for itself since it was formatted, as a
     /// first block and a count.
     pub reserved: Vec<(u64, u64)>,
 }
 
 impl Container {
+    /// Stands for a container that has lost all its superblocks.
+    pub fn without_super(src: &dyn Source, base: u64) -> Container {
+        let block = node::MIN_BLOCK as u64;
+        let place = Place { base, block, blocks: src.size().saturating_sub(base) / block };
+        Container { place, uuid: [0u8; 16], checkpoints: Vec::new(), reserved: Vec::new() }
+    }
+
+    /// The newest transaction, or 0 if the container is lost.
+    pub fn newest(&self) -> u64 {
+        self.checkpoints.first().map(|s| s.xid).unwrap_or(0)
+    }
+
     /// Reads the container that starts at `base`. Block 0 has a copy of a superblock. It
     /// may be old or damaged, but it says where the ring is, and the ring decides.
     pub fn open(src: &dyn Source, base: u64) -> Option<Container> {
@@ -105,7 +115,6 @@ impl Container {
         first.address()?;
         let place = Place { base, block: first.block, blocks: first.blocks };
         let mut mine: Vec<Super> = Vec::new();
-        let mut foreign: Vec<Super> = Vec::new();
         for i in 0..first.ring_blocks as u64 {
             let address = first.ring.saturating_add(i);
             let at = match place.offset(address) {
@@ -122,9 +131,8 @@ impl Container {
                 Some(s) if intact(&b) => s,
                 _ => continue,
             };
-            if found.uuid != first.uuid {
-                foreign.push(found);
-            } else if found.address() == Some(address) {
+            // One with another UUID is of a container that was here before.
+            if found.uuid == first.uuid && found.address() == Some(address) {
                 mine.push(found);
             }
         }
@@ -132,10 +140,9 @@ impl Container {
             return None;
         }
         mine.sort_by(|a, b| b.xid.cmp(&a.xid));
-        foreign.sort_by(|a, b| b.xid.cmp(&a.xid));
         let place = Place { blocks: mine[0].blocks, ..place };
         let reserved = reserved(src, &place, &mine[0]);
-        Some(Container { place, uuid: first.uuid, checkpoints: mine, foreign, reserved })
+        Some(Container { place, uuid: first.uuid, checkpoints: mine, reserved })
     }
 }
 
@@ -367,7 +374,6 @@ mod tests {
         let c = Container::open(&Memory { data: disk.clone() }, 0).unwrap();
         let xids: Vec<u64> = c.checkpoints.iter().map(|s| s.xid).collect();
         assert_eq!(xids, vec![6, 5]);
-        assert_eq!(c.foreign.len(), 1);
         // A superblock in the ring isn't the start of a container.
         assert!(Container::open(&Memory { data: disk }, 2 * B as u64).is_none());
     }

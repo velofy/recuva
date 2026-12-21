@@ -174,7 +174,7 @@ fn beside(homes: &BTreeMap<(u64, u64), usize>, s: &Stray) -> Option<usize> {
 /// written before the container was formatted, and goes to a volume that this adds.
 fn adopt(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses: &[u64], seen: &mut HashSet<u64>) {
     let mut left = strays(src, c, addresses, seen);
-    let newest = c.checkpoints[0].xid;
+    let newest = c.newest();
     let named = known.len();
     let mut homes: BTreeMap<(u64, u64), usize> = BTreeMap::new();
     for (i, k) in known.iter().enumerate() {
@@ -276,7 +276,7 @@ pub fn near(src: &dyn Source, c: &Container, seen: &HashSet<u64>, sink: &dyn Sin
 /// Reads volumes from old superblocks. If the container still has the volume, this can add
 /// versions of its tree. If not, it adds the volume.
 fn revive(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses: &[u64], seen: &mut HashSet<u64>, sink: &dyn Sink) {
-    let newest = c.checkpoints[0].xid;
+    let newest = c.newest();
     let mut all: Vec<Vol> = Vec::new();
     for address in addresses.iter() {
         if let Some(v) = c.place.object(src, *address).and_then(|b| Vol::parse(&b)) {
