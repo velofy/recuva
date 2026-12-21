@@ -7,8 +7,11 @@ use crate::apfs_old::{self as old, Known};
 use crate::apfs_records::Records;
 use crate::apfs_sweep as sweep;
 use crate::disk::Source;
-use crate::model::{Found, FsKind, Hint, Hints, Origin, Sink, Volume};
+use crate::model::{push_run, Found, FsKind, Hint, Hints, Origin, Run, Sink, Volume};
 use std::collections::HashSet;
+
+/// The folder of what isn't a user's file.
+const OWN: &str = "APFS container files";
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
 pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
@@ -47,8 +50,30 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
         let top = if many { k.name.as_str() } else { "" };
         report_live(src, &c.place, &k.live, top, sink);
     }
+    sink.emit(own_blocks(&c, &seen));
     let strays = old::near(src, &c, &seen, sink);
     old::rebuild(src, &c, &mut known, &strays, &mut seen, Origin::Deleted, sink);
+}
+
+/// The blocks that the container uses for itself, as a file. Files of a file system that was
+/// here before can't be in them.
+fn own_blocks(c: &Container, seen: &HashSet<u64>) -> Found {
+    let mut all: Vec<(u64, u64)> = seen.iter().map(|a| (*a, 1)).collect();
+    all.extend_from_slice(&c.reserved);
+    all.sort();
+    let mut out = Found::new("metadata".to_string(), OWN.to_string(), 0, FsKind::Apfs, Origin::Live);
+    let mut next = 0u64;
+    for (first, count) in all {
+        let from = first.max(next);
+        let to = first.saturating_add(count).min(c.place.blocks);
+        if from < to {
+            let off = c.place.base.saturating_add(from * c.place.block);
+            push_run(&mut out.runs, Run::new(off, (to - from) * c.place.block));
+            out.size += (to - from) * c.place.block;
+            next = to;
+        }
+    }
+    out
 }
 
 /// What has the notes of a scan that was done before, and passes on the rest.
@@ -355,6 +380,7 @@ mod tests {
     use crate::apfs_records::forge::*;
     use crate::content;
     use crate::disk::Memory;
+    use crate::ranges::Ranges;
 
     #[derive(Default)]
     struct Bag {
@@ -364,6 +390,13 @@ mod tests {
 
     impl Sink for Bag {
         fn emit(&mut self, file: Found) {
+            if file.path == OWN {
+                // Its blocks can't be those of any other file.
+                let used = Ranges::build(file.runs.iter().map(|r| (r.off, r.len)).collect());
+                assert_eq!(used.total(), file.size);
+                assert!(self.files.iter().all(|f| f.runs.iter().all(|r| r.is_hole() || used.covered(r.off, r.len) == 0)));
+                return;
+            }
             self.files.push(file);
         }
         fn progress(&mut self, _done: u64, _total: u64) {}
@@ -672,7 +705,7 @@ mod tests {
         assert_eq!(bytes(&src, &bag.files[1]), b"hello");
         assert_eq!(bytes(&src, &bag.files[3]), vec![7u8; 4000]);
         assert_eq!(bytes(&src, &bag.files[4]), vec![5u8; 900]);
-        assert_eq!(bag.files[3].runs, vec![crate::model::Run::new(big * 4096, 4096), crate::model::Run::new((big + 2) * 4096, 4096)]);
+        assert_eq!(bag.files[3].runs, vec![Run::new(big * 4096, 4096), Run::new((big + 2) * 4096, 4096)]);
         // The same files after they were deleted.
         image.checkpoint(4, &[state(tree(&[]))]);
         let (src, bag) = scanned(&image);
