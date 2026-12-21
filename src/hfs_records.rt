@@ -103,16 +103,22 @@ pub fn is_doomed(id: u32, name: &str) -> bool {
 
 /// Tells what kind of leaf a node is, by its first record.
 pub fn kind(n: &Node) -> Option<Kind> {
-    let r = n.record(0);
+    first_kind(n.record(0))
+}
+
+/// Tells what kind of tree a record is from. `r` may have more after the record.
+pub fn first_kind(r: &[u8]) -> Option<Kind> {
     let key = be16(r, 0) as usize;
-    if key == 10 && r.len() == 76 && (u8_at(r, 2) == DATA || u8_at(r, 2) == RESOURCE) && u8_at(r, 3) == 0 {
-        return Some(Kind::Extents);
-    }
     let named = key == 12 + 2 * be16(r, 12) as usize;
     if named && be16(r, 2) == 0 && matches!(be32(r, key + 2), 0x10 | 0x20 | 0x30) {
         return Some(Kind::Attributes);
     }
-    if node::record(r).is_some() { Some(Kind::Catalog) } else { None }
+    if node::record(r).is_some() {
+        return Some(Kind::Catalog);
+    }
+    let fork = u8_at(r, 2) == DATA || u8_at(r, 2) == RESOURCE;
+    // Eight extents follow, and the first is never empty.
+    if key == 10 && fork && u8_at(r, 3) == 0 && be32(r, 16) != 0 { Some(Kind::Extents) } else { None }
 }
 
 /// Everything that some leaves say. If two disagree, the one that was added first wins.
