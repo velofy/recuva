@@ -208,6 +208,10 @@ pub fn boot(at: &Boot) -> Vec<u8> {
 pub struct Disk {
     pub data: Vec<u8>,
     pub boot: Boot,
+    /// How many records `system` makes the file table for.
+    pub count: u64,
+    /// When it was formatted.
+    pub made: i64,
 }
 
 impl Disk {
@@ -220,7 +224,7 @@ impl Disk {
 
     /// Writes the boot sector and its copy.
     pub fn new(size: usize, at: Boot) -> Disk {
-        let mut out = Disk { data: vec![0u8; size], boot: at };
+        let mut out = Disk { data: vec![0u8; size], boot: at, count: 64, made: MADE };
         let b = boot(&at);
         put(&mut out.data, at.base as usize, &b);
         put(&mut out.data, (at.base + at.bytes()) as usize, &b);
@@ -248,21 +252,27 @@ impl Disk {
         self.record(number, &b);
     }
 
-    /// Writes the volume's own records, for a file table of 64.
+    /// Writes a new volume over this one, a while later.
+    pub fn format(&mut self, label: &str) {
+        self.made += 10_000;
+        self.system(label);
+    }
+
+    /// Writes the volume's own records.
     pub fn system(&mut self, label: &str) {
         let root = reference(ROOT, 5);
         let cs = self.boot.cluster;
-        let size = 64 * self.boot.record as u64;
+        let size = self.count * self.boot.record as u64;
         let table = stored(DATA, "", 0, 0, 0, &[Run::new(self.boot.mft, size / cs)], size, size, cs);
         let copy = stored(DATA, "", 0, 0, 0, &[Run::new(self.boot.mirror, 4096 / cs)], 4096, 4096, cs);
         for (n, title, extra) in
             [(0, "$MFT", table), (1, "$MFTMirr", copy), (3, "$Volume", resident(0x60, "", &utf16(label)))]
         {
-            let attrs = [standard(MADE, MADE), name(root, title, 3, false), extra];
+            let attrs = [standard(self.made, self.made), name(root, title, 3, false), extra];
             let b = record(self.boot.record, n, n.max(1) as u16, 1, 0, &attrs);
             self.record(n, &b);
         }
-        let b = record(self.boot.record, ROOT, 5, 3, 0, &[standard(MADE, MADE), name(root, ".", 3, true)]);
+        let b = record(self.boot.record, ROOT, 5, 3, 0, &[standard(self.made, self.made), name(root, ".", 3, true)]);
         self.record(ROOT, &b);
     }
 

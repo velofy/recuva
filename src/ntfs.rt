@@ -248,7 +248,7 @@ mod tests {
         let mut next = move || junk.next().unwrap_or(0) as usize;
         let mut files = 0usize;
         for round in 0..1500usize {
-            let mut v = make::Disk { data: whole.data.clone(), boot: whole.boot };
+            let mut v = make::Disk { data: whole.data.clone(), ..whole };
             for _ in 0..1 + round % 8 {
                 // The records, or an index block, or the boot sector.
                 let from = match next() % 8 {
