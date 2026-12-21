@@ -1,0 +1,89 @@
+//! NTFS records: runs, update sequences and attributes.
+//!
+//! Inside a record, places on the disk are in clusters. `ntfs_tree` turns them into bytes,
+//! since after a format the volume's start and cluster size may not be known yet.
+
+use crate::kernel::u8_at;
+use crate::model::{push_run, Run};
+
+/// No volume has this many clusters.
+const MAX_CLUSTERS: u64 = 1 << 52;
+
+/// Decodes the mapping pairs of an attribute into runs in clusters. `want` is how many
+/// clusters the attribute's header promises. Returns whether the runs give exactly that.
+pub fn decode_runs(map: &[u8], want: u64) -> (Vec<Run>, bool) {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut left = want;
+    let mut lcn = 0i64;
+    let mut at = 0usize;
+    while left > 0 {
+        let sizes = u8_at(map, at) as usize;
+        let len_size = sizes & 15;
+        let off_size = sizes >> 4;
+        if len_size == 0 || len_size > 8 || off_size > 8 || at + 1 + len_size + off_size > map.len() {
+            return (runs, false);
+        }
+        let len = number(&map[at + 1..at + 1 + len_size]);
+        let step = number(&map[at + 1 + len_size..at + 1 + len_size + off_size]);
+        at += 1 + len_size + off_size;
+        if len <= 0 || len as u64 > left {
+            return (runs, false);
+        }
+        left -= len as u64;
+        if off_size == 0 {
+            push_run(&mut runs, Run::hole(len as u64));
+            continue;
+        }
+        lcn = lcn.wrapping_add(step);
+        if lcn < 0 || lcn as u64 >= MAX_CLUSTERS {
+            return (runs, false);
+        }
+        push_run(&mut runs, Run::new(lcn as u64, len as u64));
+    }
+    (runs, true)
+}
+
+/// A signed little-endian number of up to 8 bytes.
+fn number(b: &[u8]) -> i64 {
+    let mut n = 0u64;
+    let mut shift = 0u32;
+    for x in b.iter().take(8) {
+        n |= (*x as u64) << shift;
+        shift += 8;
+    }
+    if shift > 0 && shift < 64 && (n >> (shift - 1)) & 1 == 1 {
+        n |= u64::MAX << shift;
+    }
+    n as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs() {
+        // 0x18 clusters at 0x5634, then 0x10 more at 0x5634 - 0x100, a hole of 8, and one at the end.
+        let map = [0x21, 0x18, 0x34, 0x56, 0x21, 0x10, 0x00, 0xFF, 0x01, 0x08, 0x11, 0x01, 0x20, 0x00];
+        let (runs, sound) = decode_runs(&map, 0x31);
+        assert!(sound);
+        assert_eq!(runs, vec![Run::new(0x5634, 0x18), Run::new(0x5534, 0x10), Run::hole(8), Run::new(0x5554, 1)]);
+        // Touching runs join.
+        let (runs, sound) = decode_runs(&[0x11, 4, 10, 0x11, 4, 4, 0], 8);
+        assert!(sound && runs == vec![Run::new(10, 8)]);
+    }
+
+    #[test]
+    fn damaged_runs() {
+        let whole = [0x21u8, 0x18, 0x34, 0x56, 0x21, 0x10, 0x00, 0xFF, 0x00];
+        // Too few, too many, cut off, a negative place, no length.
+        assert_eq!(decode_runs(&whole, 0x30).1, false);
+        assert_eq!(decode_runs(&whole, 0x20), (vec![Run::new(0x5634, 0x18)], false));
+        assert_eq!(decode_runs(&whole[..6], 0x28).1, false);
+        assert_eq!(decode_runs(&[0x11, 4, 0x80, 0], 4), (Vec::new(), false));
+        assert_eq!(decode_runs(&[0x10, 4, 0], 4), (Vec::new(), false));
+        assert_eq!(decode_runs(&[0x88, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F], u64::MAX).1, false);
+        assert_eq!(decode_runs(&[], 1).1, false);
+        assert_eq!(decode_runs(&[], 0), (Vec::new(), true));
+    }
+}
