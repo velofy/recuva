@@ -105,6 +105,8 @@ mod http;
 mod image;
 #[path = "../src/inflate.rt"]
 mod inflate;
+#[path = "../src/join.rt"]
+mod join;
 #[path = "../src/json.rt"]
 mod json;
 mod kernel {
