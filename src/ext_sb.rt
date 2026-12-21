@@ -51,6 +51,8 @@ pub struct Super {
     pub journal_map: Vec<u8>,
     /// The two groups with backups, for a volume with `sparse_super2`.
     pub backups: [u32; 2],
+    /// The seed of the metadata checksums, if the volume keeps its own.
+    pub seed: Option<u32>,
     /// When the volume was made, and when this copy was written.
     pub made: u32,
     pub written: u32,
@@ -143,6 +145,7 @@ impl Super {
             journal: if compat & COMPAT_JOURNAL != 0 { le32(b, 224) } else { 0 },
             journal_map,
             backups: [le32(b, 588), le32(b, 592)],
+            seed: if incompat & INCOMPAT_CSUM_SEED != 0 { Some(le32(b, 624)) } else { None },
             made: le32(b, 264),
             written: le32(b, 48),
         })

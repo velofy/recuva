@@ -1,0 +1,256 @@
+//! An open ext volume: its superblock, its group descriptors, and reads of its blocks.
+
+use crate::disk::{read_vec, Source};
+use crate::ext_crc::{crc16, Crc};
+use crate::ext_sb::{self, Super};
+use crate::kernel::{le16, le32};
+
+/// The group's inode table was never used, and the disk may have anything there.
+pub const INODE_UNINIT: u16 = 1;
+
+/// What a group descriptor says. `inode_table` is 0 if no copy of it makes sense.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub block_bitmap: u64,
+    pub inode_bitmap: u64,
+    pub inode_table: u64,
+    pub free_blocks: u32,
+    pub free_inodes: u32,
+    pub flags: u16,
+    /// How many inodes at the end of the table were never used.
+    pub unused: u32,
+    /// Whether the counts and flags are current. A backup's are from the day of the format.
+    pub current: bool,
+}
+
+pub struct Fs<'a> {
+    pub src: &'a dyn Source,
+    pub base: u64,
+    pub sb: Super,
+    pub groups: Vec<Group>,
+    pub crc: Crc,
+    /// Where the CRC of each metadata checksum starts: the CRC of the volume's UUID.
+    pub seed: u32,
+}
+
+impl<'a> Fs<'a> {
+    /// Opens the volume that starts at `base`.
+    pub fn open(src: &'a dyn Source, base: u64, len: u64) -> Option<Fs<'a>> {
+        let first = Super::parse(&read_vec(src, base.saturating_add(1024), 1024));
+        let sb = match first {
+            Some(sb) if sb.group == 0 => sb,
+            _ => ext_sb::backup(src, base, len)?,
+        };
+        Some(Fs::with(src, base, sb))
+    }
+
+    /// Opens a volume from any copy of its superblock.
+    pub fn with(src: &'a dyn Source, base: u64, sb: Super) -> Fs<'a> {
+        let crc = Crc::new();
+        let seed = match sb.seed {
+            Some(seed) => seed,
+            None => crc.update(!0, &sb.uuid),
+        };
+        let mut fs = Fs { src, base, sb, groups: Vec::new(), crc, seed };
+        fs.load_groups();
+        fs
+    }
+
+    /// The absolute place of a block.
+    pub fn at(&self, block: u64) -> u64 {
+        self.base.saturating_add(block.saturating_mul(self.sb.block))
+    }
+
+    /// Whether a run of blocks is inside the volume. Block 0 holds no file's data.
+    pub fn holds(&self, block: u64, count: u64) -> bool {
+        block > self.sb.first_data && count <= self.sb.blocks && block <= self.sb.blocks - count
+    }
+
+    pub fn block(&self, block: u64) -> Vec<u8> {
+        self.blocks(block, 1)
+    }
+
+    /// Reads blocks. The caller bounds `count`.
+    pub fn blocks(&self, block: u64, count: u64) -> Vec<u8> {
+        read_vec(self.src, self.at(block), (count.saturating_mul(self.sb.block)) as usize)
+    }
+
+    /// Blocks in a group's inode table.
+    pub fn table_blocks(&self) -> u64 {
+        (self.sb.inodes_per_group as u64 * self.sb.inode_size).div_ceil(self.sb.block)
+    }
+
+    fn load_groups(&mut self) {
+        // A damaged superblock could claim any number of groups. Only those that start on
+        // the source count.
+        let room = self.src.size().saturating_sub(self.base) / (self.sb.blocks_per_group * self.sb.block);
+        let count = self.sb.groups().min(room + 1);
+        let each = self.sb.block / self.sb.desc_size;
+        let mut index = 0u64;
+        while index * each < count {
+            let first = index * each;
+            let n = (count - first).min(each);
+            let mut found: Vec<Option<Group>> = vec![None; n as usize];
+            // A copy whose checksum is right comes before one that only looks sane.
+            for strict in [true, false] {
+                for (i, block) in self.descriptor_blocks(index).iter().enumerate() {
+                    if found.iter().all(|g| g.is_some()) {
+                        break;
+                    }
+                    let data = self.block(*block);
+                    for (k, slot) in found.iter_mut().enumerate() {
+                        let from = k * self.sb.desc_size as usize;
+                        let desc = &data[from..from + self.sb.desc_size as usize];
+                        if slot.is_none() {
+                            *slot = self.descriptor(first + k as u64, desc, i == 0, strict);
+                        }
+                    }
+                }
+            }
+            for g in found {
+                self.groups.push(g.unwrap_or(Group {
+                    block_bitmap: 0,
+                    inode_bitmap: 0,
+                    inode_table: 0,
+                    free_blocks: 0,
+                    free_inodes: 0,
+                    flags: 0,
+                    unused: 0,
+                    current: false,
+                }));
+            }
+            index += 1;
+        }
+    }
+
+    /// The places of a block of group descriptors: the first copy, then the backups.
+    fn descriptor_blocks(&self, index: u64) -> Vec<u64> {
+        let sb = &self.sb;
+        let each = sb.block / sb.desc_size;
+        let groups = sb.groups();
+        // The first superblock is in block 1 if the blocks have 1K, and else in block 0.
+        let head = 1024 / sb.block;
+        let mut out = Vec::new();
+        if sb.incompat & ext_sb::INCOMPAT_META_BG != 0 && index >= sb.first_meta_bg {
+            let first = index * each;
+            for g in [first, first + 1, first + each - 1] {
+                if g < groups {
+                    let start = if g == 0 { head } else { sb.group_start(g) };
+                    out.push(start + if sb.has_super(g) { 1 } else { 0 });
+                }
+            }
+            return out;
+        }
+        out.push(head + 1 + index);
+        let mut g = 1u64;
+        while g < groups && g < 3000 && out.len() < 8 {
+            if sb.has_super(g) {
+                out.push(sb.group_start(g) + 1 + index);
+            }
+            g += 1;
+        }
+        out
+    }
+
+    /// Reads a group descriptor, if it makes sense.
+    fn descriptor(&self, group: u64, d: &[u8], first_copy: bool, strict: bool) -> Option<Group> {
+        let wide = self.sb.desc_size >= 64;
+        let high = |at: usize| -> u64 { if wide { (le32(d, at) as u64) << 32 } else { 0 } };
+        let high16 = |at: usize| -> u32 { if wide { (le16(d, at) as u32) << 16 } else { 0 } };
+        let block_bitmap = le32(d, 0) as u64 | high(32);
+        let inode_bitmap = le32(d, 4) as u64 | high(36);
+        let inode_table = le32(d, 8) as u64 | high(40);
+        if !self.holds(inode_table, self.table_blocks()) || !self.holds(block_bitmap, 1) || !self.holds(inode_bitmap, 1) {
+            return None;
+        }
+        let features = self.sb.ro_compat;
+        let sum = le16(d, 30);
+        let mut right = true;
+        if features & ext_sb::RO_METADATA_CSUM != 0 {
+            let mut c = self.crc.update(self.seed, &(group as u32).to_le_bytes());
+            c = self.crc.update(c, &d[..30]);
+            c = self.crc.update(c, &[0, 0]);
+            c = self.crc.update(c, &d[32..]);
+            right = c as u16 == sum;
+        } else if features & ext_sb::RO_GDT_CSUM != 0 {
+            let mut c = crc16(!0, &self.sb.uuid);
+            c = crc16(c, &(group as u32).to_le_bytes());
+            c = crc16(c, &d[..30]);
+            c = crc16(c, &d[32..]);
+            right = c == sum;
+        }
+        if strict && !right {
+            return None;
+        }
+        Some(Group {
+            block_bitmap,
+            inode_bitmap,
+            inode_table,
+            free_blocks: le16(d, 12) as u32 | high16(44),
+            free_inodes: le16(d, 14) as u32 | high16(46),
+            flags: le16(d, 18),
+            unused: le16(d, 28) as u32 | high16(50),
+            current: first_copy && right,
+        })
+    }
+
+    /// How many inodes of a group may have been used. Only a volume with checksums keeps
+    /// count of those that weren't.
+    pub fn used_inodes(&self, group: u64) -> u32 {
+        let all = self.sb.inodes_per_group;
+        let g = match self.groups.get(group as usize) {
+            Some(g) if g.inode_table != 0 => g,
+            _ => return 0,
+        };
+        let counted = self.sb.ro_compat & (ext_sb::RO_GDT_CSUM | ext_sb::RO_METADATA_CSUM) != 0;
+        if !counted || !g.current {
+            return all;
+        }
+        if g.flags & INODE_UNINIT != 0 { 0 } else { all.saturating_sub(g.unused) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::ext_make::Maker;
+
+    #[test]
+    fn reads_descriptors() {
+        let m = Maker::new(128);
+        let src = Memory { data: m.data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        assert_eq!(fs.groups.len(), 3);
+        assert_eq!(fs.groups[0].inode_table, 5);
+        assert_eq!(fs.groups[1].inode_table, 8193 + 4);
+        assert!(fs.groups[2].current);
+        assert_eq!(fs.used_inodes(0), 64);
+    }
+
+    #[test]
+    fn takes_damaged_descriptors_from_a_backup() {
+        let mut m = Maker::new(128);
+        for x in m.data[2048..3072].iter_mut() {
+            *x = 0xF1;
+        }
+        let src = Memory { data: m.data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        assert_eq!(fs.groups[0].inode_table, 5);
+        assert!(!fs.groups[0].current);
+    }
+
+    #[test]
+    fn checks_the_sum_of_a_descriptor() {
+        let mut m = Maker::new(128);
+        m.checksums(ext_sb::RO_GDT_CSUM);
+        m.data[2048 + 28] = 40;
+        m.sum_groups();
+        let src = Memory { data: m.data.clone() };
+        assert_eq!(Fs::open(&src, 0, src.size()).unwrap().used_inodes(0), 24);
+        // A flag that changed on its own can't be believed.
+        m.data[2048 + 18] = 1;
+        let src = Memory { data: m.data };
+        assert_eq!(Fs::open(&src, 0, src.size()).unwrap().used_inodes(0), 64);
+    }
+}

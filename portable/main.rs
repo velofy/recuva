@@ -30,6 +30,13 @@ mod disk;
 mod exfat;
 #[path = "../src/ext.rt"]
 mod ext;
+#[path = "../src/ext_crc.rt"]
+mod ext_crc;
+#[path = "../src/ext_fs.rt"]
+mod ext_fs;
+#[cfg(test)]
+#[path = "../src/ext_make.rt"]
+mod ext_make;
 #[path = "../src/ext_sb.rt"]
 mod ext_sb;
 #[path = "../src/fat.rt"]
