@@ -1,0 +1,353 @@
+//! Files of an ext volume whose inode is gone, but not the blocks that map them.
+//!
+//! Deleting a file wipes its inode and frees its index blocks without writing them. So a
+//! file with a block of pointers or a leaf of extents still has most of its map on the disk,
+//! also after the journal has turned over and the inode was used again.
+
+use crate::ext_dir;
+use crate::ext_fs::Fs;
+use crate::ext_inode::{Inode, FLAG_EXTENTS};
+use crate::ext_jbd;
+use crate::ext_map::{self, Budget, Layout};
+use crate::ext_old::{ending, Reuse};
+use crate::ext_scan::name_by_content;
+use crate::kernel::{le16, le32};
+use crate::model::{push_run, Found, FsKind, Health, Hint, Hints, Origin, Run, Sink};
+use std::collections::{HashMap, HashSet};
+
+/// Recognizes the start of a block of pointers or of a leaf of extents, by its first sector.
+pub fn sniff(b: &[u8]) -> bool {
+    if le16(b, 0) == 0xF30A {
+        let entries = le16(b, 2);
+        let max = le16(b, 4);
+        let len = le16(b, 16);
+        return entries > 0 && entries <= max && (83..5461).contains(&max) && le16(b, 6) == 0 && le32(b, 12) == 0 && len > 0;
+    }
+    // Pointers mostly count up. After the last one, the block is zero.
+    let mut last = le32(b, 0);
+    if last < 13 {
+        return false;
+    }
+    let mut jumps = 0usize;
+    let mut i = 1usize;
+    while i < 128 {
+        let p = le32(b, i * 4);
+        if p == 0 {
+            return (i + 1..128).all(|k| le32(b, k * 4) == 0);
+        }
+        if p != last.wrapping_add(1) {
+            jumps += 1;
+            if jumps * 4 > i + 3 || p < 13 {
+                return false;
+            }
+        }
+        last = p;
+        i += 1;
+    }
+    true
+}
+
+/// The pointers of a block, up to the first zero, if it holds nothing else.
+fn pointers(fs: &Fs, block: u64) -> Option<Vec<u64>> {
+    let data = fs.block(block);
+    let mut out: Vec<u64> = Vec::new();
+    for i in 0..(fs.sb.block / 4) as usize {
+        let p = le32(&data, i * 4) as u64;
+        if p == 0 {
+            if data[i * 4..].iter().any(|x| *x != 0) {
+                return None;
+            }
+            break;
+        }
+        if !fs.holds(p, 1) || p == block {
+            return None;
+        }
+        out.push(p);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// What the volume has at a place, for the search below.
+struct Search<'a> {
+    fs: &'a Fs<'a>,
+    /// The blocks of pointers that nothing uses, with what they hold.
+    tables: HashMap<u64, Vec<u64>>,
+    /// The trees with more than one level, by the first block of their content.
+    trees: HashMap<u64, u64>,
+}
+
+impl<'a> Search<'a> {
+    /// The height of the tree at a block: 0 for content, 1 for a table of content.
+    fn height(&self, block: u64) -> usize {
+        let mut at = block;
+        for height in 0..4usize {
+            match self.tables.get(&at) {
+                Some(all) => at = all[0],
+                None => return height,
+            }
+        }
+        4
+    }
+
+    /// The first block of content below a table.
+    fn first(&self, block: u64) -> u64 {
+        let mut at = block;
+        for _ in 0..4 {
+            match self.tables.get(&at) {
+                Some(all) => at = all[0],
+                None => break,
+            }
+        }
+        at
+    }
+
+    /// Adds the content below a table. Returns whether the tree is full, so more can follow,
+    /// or `None` if a part of it is missing.
+    fn walk(&self, block: u64, height: usize, out: &mut Vec<u64>, seen: &mut HashSet<u64>) -> Option<bool> {
+        if !seen.insert(block) {
+            return None;
+        }
+        let all = self.tables.get(&block)?;
+        let mut full = all.len() as u64 == self.fs.sb.block / 4;
+        if height == 1 {
+            out.extend(all.iter());
+            return Some(full);
+        }
+        for (i, p) in all.iter().enumerate() {
+            let below = self.walk(*p, height - 1, out, seen)?;
+            if !below && i + 1 < all.len() {
+                return None;
+            }
+            full = full && below;
+        }
+        Some(full)
+    }
+
+    /// Puts the file together whose first table is at `block`. Returns its blocks, and whether
+    /// all are known.
+    fn file(&self, block: u64) -> Option<(Vec<u64>, bool)> {
+        let all = self.tables.get(&block)?;
+        // The 12 blocks before the table's were allocated just before them. If the table is
+        // between the two, they come before it.
+        let after = if all[0] == block + 1 { block } else { all[0] };
+        let start = after.checked_sub(12)?;
+        if !self.fs.holds(start, 12) || (start..after).any(|b| self.tables.contains_key(&b)) {
+            return None;
+        }
+        let mut out: Vec<u64> = (start..after).collect();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut full = self.walk(block, 1, &mut out, &mut seen)?;
+        let mut last = block;
+        for height in 2..4usize {
+            if !full {
+                return Some((out, true));
+            }
+            // The next tree was allocated right after this one, or after its content.
+            let end = out[out.len() - 1];
+            let next = [end + 1, last + 1].into_iter().find(|b| self.height(*b) == height);
+            let next = match next.or_else(|| self.trees.get(&(end + 1)).copied()) {
+                Some(next) if self.height(next) == height => next,
+                _ => break,
+            };
+            let known = out.len();
+            match self.walk(next, height, &mut out, &mut seen) {
+                Some(more) => full = more,
+                None => {
+                    if out.len() == known {
+                        break;
+                    }
+                    return Some((out, false));
+                }
+            }
+            last = *seen.iter().max().unwrap_or(&next);
+        }
+        Some((out, false))
+    }
+}
+
+/// Reports the files that blocks of pointers and extents still describe. `now` is the volume
+/// that is there now, if `fs` is an older one.
+pub fn harvest(fs: &Fs, now: Option<&Fs>, hints: &Hints, sink: &mut dyn Sink) {
+    let here = now.unwrap_or(fs);
+    let mut reuse = Reuse::new();
+    let mut search = Search { fs, tables: HashMap::new(), trees: HashMap::new() };
+    let mut leaves: Vec<u64> = Vec::new();
+    // The hints are in order. What follows a descriptor of a journal is a copy.
+    let mut header = 0u64;
+    for (hint, off) in hints.iter() {
+        let from = off.saturating_sub(fs.base);
+        if *hint == Hint::ExtJournal {
+            header = *off;
+        }
+        if *hint != Hint::ExtMap || *off < fs.base || from >= fs.sb.len() || from % fs.sb.block != 0 {
+            continue;
+        }
+        let near = header > 0 && off - header <= fs.sb.block / 8 * fs.sb.block;
+        if sink.in_use(*off) || reuse.taken(here, *off, fs.sb.block) || (near && ext_jbd::is_descriptor(fs.src, header)) {
+            continue;
+        }
+        let block = from / fs.sb.block;
+        match pointers(fs, block) {
+            Some(all) => {
+                search.tables.insert(block, all);
+            }
+            None => leaves.push(block),
+        }
+    }
+    for block in search.tables.keys().copied().collect::<Vec<u64>>() {
+        if search.height(block) > 1 {
+            let first = search.first(block);
+            search.trees.insert(first, block);
+        }
+    }
+    let mut below: HashSet<u64> = HashSet::new();
+    for all in search.tables.values() {
+        below.extend(all.iter());
+    }
+    let mut blocks: Vec<u64> = search.tables.keys().copied().filter(|b| !below.contains(b)).collect();
+    blocks.sort();
+    for block in blocks {
+        if sink.stopped() {
+            return;
+        }
+        if search.height(block) != 1 {
+            continue;
+        }
+        if let Some((all, whole)) = search.file(block) {
+            let sure = search.tables[&block].len() > 1;
+            let mut runs: Vec<Run> = Vec::new();
+            for b in all {
+                push_run(&mut runs, Run::new(fs.at(b), fs.sb.block));
+            }
+            report(fs, here, block, Layout { runs, whole }, sure, &mut reuse, sink);
+        }
+    }
+    let mut budget = Budget::new();
+    for block in leaves {
+        if sink.stopped() {
+            return;
+        }
+        if let Some(l) = leaf(fs, block, &mut budget) {
+            report(fs, here, block, l, true, &mut reuse, sink);
+        }
+    }
+}
+
+/// Maps the file whose only leaf of extents is at `block`.
+fn leaf(fs: &Fs, block: u64, budget: &mut Budget) -> Option<Layout> {
+    let data = fs.block(block);
+    let count = le16(&data, 2) as usize;
+    if !ext_map::node_fits(&data, 0) || count == 0 {
+        return None;
+    }
+    let end = 12 + (count - 1) * 12;
+    let len = le16(&data, end + 4) as u64;
+    let blocks = le32(&data, end) as u64 + if len > 32768 { len - 32768 } else { len };
+    let mut raw = vec![0u8; 128];
+    raw[1] = 0x81;
+    raw[32..36].copy_from_slice(&FLAG_EXTENTS.to_le_bytes());
+    let mut inode = Inode::parse(1, &raw);
+    // A root with one entry for the leaf.
+    inode.map[..12].copy_from_slice(&[0x0A, 0xF3, 1, 0, 4, 0, 1, 0, 0, 0, 0, 0]);
+    inode.map[16..20].copy_from_slice(&(block as u32).to_le_bytes());
+    inode.map[20..22].copy_from_slice(&((block >> 32) as u16).to_le_bytes());
+    inode.size = blocks * fs.sb.block;
+    let l = ext_map::layout(fs, fs, &inode, false, budget);
+    if l.whole && l.runs.iter().any(|r| !r.is_hole()) { Some(l) } else { None }
+}
+
+fn report(fs: &Fs, here: &Fs, block: u64, l: Layout, sure: bool, reuse: &mut Reuse, sink: &mut dyn Sink) {
+    let first = match l.runs.iter().find(|r| !r.is_hole()) {
+        Some(r) => r.off,
+        None => return,
+    };
+    // A file whose start is in use is another one's now.
+    if sink.in_use(first) || reuse.taken(here, first, fs.sb.block) {
+        return;
+    }
+    // A large folder has a map too.
+    let names = ext_dir::read(fs, &fs.block((first - fs.base) / fs.sb.block));
+    if names.own != 0 && names.parent != 0 {
+        return;
+    }
+    let size = l.runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
+    let mut f = Found::new(format!("file-b{}", block), "Lost files".to_string(), size, FsKind::Ext, Origin::Lost);
+    f.runs = l.runs;
+    let known = name_by_content(fs.src, &mut f);
+    if !known && !sure {
+        return;
+    }
+    f.size = ending(fs, &f);
+    reuse.grade(here, &mut f, l.whole);
+    if f.health == Health::Unknown && !known {
+        // Nothing says that the first blocks are this file's.
+        f.health = Health::Partial;
+    }
+    sink.emit(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::ext;
+    use crate::ext_make::{Catch, Maker};
+    use crate::model::Volume;
+
+    fn lost(m: &Maker) -> Vec<Found> {
+        let vol: Volume = ext::probe(&Memory { data: m.data.clone() }, 0, 1 << 30).unwrap();
+        Catch::harvest(&m.data, &[vol])
+    }
+
+    fn blocks(f: &Found) -> Vec<(u64, u64)> {
+        f.runs.iter().map(|r| (r.off / 1024, r.len / 1024)).collect()
+    }
+
+    #[test]
+    fn follows_the_tables_of_a_wiped_file() {
+        let mut m = Maker::new(128);
+        // 12 direct blocks at 2000, 256 through table 500, and 5 through two levels.
+        for i in 0..256usize {
+            m.word(500, i, 2012 + i as u32);
+        }
+        m.word(501, 0, 502);
+        for i in 0..5usize {
+            m.word(502, i, 2268 + i as u32);
+        }
+        m.block(2000, b"start");
+        m.block(2272, b"the end");
+        let files = lost(&m);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "file-b500");
+        assert_eq!((blocks(&files[0]), files[0].size), (vec![(2000, 273)], 272 * 1024 + 7));
+        // Without the second level, the rest is unknown.
+        m.block(501, &[0u8; 1024]);
+        let files = lost(&m);
+        assert_eq!((blocks(&files[0]), files[0].health), (vec![(2000, 268)], Health::Partial));
+    }
+
+    #[test]
+    fn follows_a_leaf_that_no_inode_has() {
+        let mut m = Maker::new(128);
+        for (i, x) in [0x2_F30Au32, 84, 0, 0, 3, 2000, 3, 2, 3000].iter().enumerate() {
+            m.word(500, i, *x);
+        }
+        m.block(2000, b"start");
+        m.block(3001, b"end");
+        let files = lost(&m);
+        assert_eq!((blocks(&files[0]), files[0].size), (vec![(2000, 3), (3000, 2)], 4 * 1024 + 3));
+    }
+
+    #[test]
+    fn takes_no_other_numbers_for_a_map() {
+        let sector = |all: &[u32]| -> Vec<u8> {
+            let mut b: Vec<u8> = all.iter().flat_map(|x| x.to_le_bytes()).collect();
+            b.resize(4096, 0);
+            b
+        };
+        assert!(sniff(&sector(&[100, 101, 102])) && sniff(&sector(&[100])));
+        assert!(!sniff(&sector(&[1, 2, 3])) && !sniff(&sector(&[100, 7000, 30, 900])));
+        assert!(!sniff(&sector(&[100, 101, 0, 5])));
+        assert!(!sniff(&[0x55u8; 4096]));
+    }
+}

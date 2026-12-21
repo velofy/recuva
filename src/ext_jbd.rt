@@ -397,6 +397,12 @@ pub fn is_copy(src: &dyn Source, off: u64, block: u64) -> bool {
     false
 }
 
+/// Whether the blocks after the one at `off` are copies.
+pub fn is_descriptor(src: &dyn Source, off: u64) -> bool {
+    let head = read_vec(src, off, 8);
+    be32(&head, 0) == MAGIC && be32(&head, 4) == DESCRIPTOR
+}
+
 /// Recognizes a block of a journal. A descriptor's first tag, a commit's kind of checksum and
 /// the size of a list of revoked blocks have to make sense.
 pub fn sniff(b: &[u8]) -> bool {

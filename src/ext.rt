@@ -6,6 +6,7 @@ use crate::ext_jbd::{self, Log};
 use crate::ext_lost;
 use crate::ext_map::Budget;
 use crate::ext_old::Old;
+use crate::ext_orphan;
 use crate::ext_sb::{self, Super};
 use crate::ext_scan::State;
 use crate::kernel::{le16, u8_at};
@@ -86,6 +87,9 @@ pub fn sniff(sector: &[u8]) -> Option<Hint> {
     }
     if u8_at(sector, 0) == 0xC0 && u8_at(sector, 1) == 0x3B && ext_jbd::sniff(sector) {
         return Some(Hint::ExtJournal);
+    }
+    if ext_orphan::sniff(sector) {
+        return Some(Hint::ExtMap);
     }
     None
 }

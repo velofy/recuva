@@ -71,6 +71,8 @@ mod ext_make;
 mod ext_map;
 #[path = "../src/ext_old.rt"]
 mod ext_old;
+#[path = "../src/ext_orphan.rt"]
+mod ext_orphan;
 #[path = "../src/ext_sb.rt"]
 mod ext_sb;
 #[path = "../src/ext_scan.rt"]

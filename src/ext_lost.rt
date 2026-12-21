@@ -5,6 +5,7 @@ use crate::ext;
 use crate::ext_fs::{Fs, View};
 use crate::ext_jbd::{self, Head};
 use crate::ext_old::Reuse;
+use crate::ext_orphan;
 use crate::ext_sb::Super;
 use crate::model::{Found, FsKind, Health, Hint, Hints, Origin, Sink, Volume};
 
@@ -57,6 +58,7 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
         }
         let now = known.iter().find(|k| k.base <= old.base && old.base - k.base < k.sb.len());
         let mut lost = Lost { inner: &mut *sink, now, reuse: Reuse::new() };
+        ext_orphan::harvest(&old, now, hints, &mut lost);
         ext::survey(old, &mut lost);
     }
     for now in known.iter() {
@@ -66,6 +68,7 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
         let rest = Fs::with(src, now.base, now.sb.clone(), View::Rest);
         let mut lost = Lost { inner: &mut *sink, now: Some(now), reuse: Reuse::new() };
         ext::survey(rest, &mut lost);
+        ext_orphan::harvest(now, None, hints, &mut lost);
     }
 }
 
