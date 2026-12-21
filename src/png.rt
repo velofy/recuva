@@ -160,6 +160,9 @@ struct Cut {
 /// Finds the piece that the chunk at `at` goes on in, and puts it on the reel. Returns the
 /// chunk's length.
 fn join(reel: &mut Reel, at: usize) -> Option<usize> {
+    if reel.src.settled() {
+        return None;
+    }
     let step = CLUSTER as usize;
     let grid = reel.place(0) % CLUSTER;
     // A boundary inside the chunk's head, or right in front of it, hides its length.

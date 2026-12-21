@@ -155,6 +155,9 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
 
 /// Puts the cluster on the reel that the chain goes on in.
 fn join(reel: &mut Reel, state: State, usual: u8) -> bool {
+    if reel.src.settled() {
+        return false;
+    }
     let size = CLUSTER as usize;
     let at = place_of(state);
     let cut = at.min(reel.buf.len()) / size * size;

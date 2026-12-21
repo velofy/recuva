@@ -106,6 +106,9 @@ pub fn resume(reel: &mut Reel, decoder: &mut Decoder) -> Stop {
 /// Looks for the pieces of an image that broke at `bad`. Returns whether it is whole now, and
 /// its end in the file. If it isn't whole, the reel has the most that could be joined.
 pub fn mend(reel: &mut Reel, decoder: &mut Decoder, bad: usize) -> (bool, usize) {
+    if reel.src.settled() {
+        return (false, bad);
+    }
     decoder.strict = true;
     let budget = 40 * 1024 * 1024 + 12 * bad as u64;
     // Progressive scans take about three times as long to decode.

@@ -82,6 +82,9 @@ fn reach(size: u64) -> u64 {
 /// The box after the last one isn't where it should be. Finds where the boxes go on, so that
 /// the tables fit the data.
 fn go_on<'a>(w: &mut Window<'a>, top: Vec<Atom>, used: &Ranges) -> Option<Plan<'a>> {
+    if w.tape.settled() {
+        return None;
+    }
     let broken = *top.last()?;
     let at = broken.end();
     for unit in [4096u64, 512] {
@@ -253,6 +256,9 @@ impl<'m> Marks<'m> {
 /// Cuts the gaps out of the tape, so that every sample fits. `total` is the sum of the gaps, if
 /// it is known. Returns whether the whole file is in place.
 fn mend(w: &mut Window, movie: &Movie, total: Option<u64>, data: (u64, u64), used: &Ranges, path: &mut Path) -> bool {
+    if w.tape.settled() {
+        return false;
+    }
     let mut marks = Marks::new(movie);
     let mut cut = 0u64;
     let mut from = 0usize;
