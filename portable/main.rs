@@ -38,6 +38,8 @@ mod cli;
 mod content;
 #[path = "../src/crc32.rt"]
 mod crc32;
+#[path = "../src/decmpfs.rt"]
+mod decmpfs;
 #[path = "../src/disk.rt"]
 mod disk;
 #[path = "../src/exfat.rt"]

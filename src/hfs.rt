@@ -1,7 +1,8 @@
 //! HFS+ and HFSX: the catalog, its orphaned nodes, and the journal.
 
+use crate::decmpfs;
 use crate::disk::Source;
-use crate::model::{Hint, Hints, Sink, Volume};
+use crate::model::{Found, Hint, Hints, Sink, Volume};
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
 pub fn probe(_src: &dyn Source, _base: u64, _len: u64) -> Option<Volume> {
@@ -21,8 +22,6 @@ pub fn sniff(_sector: &[u8]) -> Option<Hint> {
 pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
 
 /// Reads a file that HFS+ or APFS compressed (`Codec::Decmpfs`).
-pub fn read_compressed(_src: &dyn Source, _file: &crate::model::Found, _kind: u32, _off: u64, buf: &mut [u8]) {
-    for x in buf.iter_mut() {
-        *x = 0;
-    }
+pub fn read_compressed(src: &dyn Source, file: &Found, kind: u32, off: u64, buf: &mut [u8]) {
+    decmpfs::read(src, file, kind, off, buf);
 }

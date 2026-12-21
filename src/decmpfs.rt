@@ -1,0 +1,252 @@
+//! Files that HFS+ and APFS compress.
+//!
+//! Such a file has no data of its own. An attribute, `com.apple.decmpfs`, gives the size
+//! and a type, and then holds the content if that is small. If not, the resource fork has
+//! it, in chunks of 64 KB that are each compressed alone. macOS reads both without a word,
+//! so people don't know that a file is stored this way.
+
+use crate::content::stored;
+use crate::disk::Source;
+use crate::inflate;
+use crate::kernel::{be32, le32, le64};
+use crate::lzfse;
+use crate::lzvn;
+use crate::model::{Codec, Found, Health, Run};
+
+const CHUNK: usize = 64 * 1024;
+/// The size of the attribute's header.
+const HEAD: usize = 16;
+
+pub const ATTRIBUTE: &str = "com.apple.decmpfs";
+pub const FORK: &str = "com.apple.ResourceFork";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Method {
+    Stored,
+    Zlib,
+    Lzvn,
+    Lzfse,
+}
+
+/// The method of a type, and whether the content is in the resource fork.
+fn method(kind: u32) -> Option<(Method, bool)> {
+    match kind {
+        1 | 9 => Some((Method::Stored, false)),
+        10 => Some((Method::Stored, true)),
+        3 => Some((Method::Zlib, false)),
+        4 => Some((Method::Zlib, true)),
+        7 => Some((Method::Lzvn, false)),
+        8 => Some((Method::Lzvn, true)),
+        11 => Some((Method::Lzfse, false)),
+        12 => Some((Method::Lzfse, true)),
+        _ => None,
+    }
+}
+
+/// Makes `file` the one that the attribute describes, with `fork` as its resource fork.
+/// Returns false if the value isn't such an attribute.
+pub fn apply(file: &mut Found, value: &[u8], fork: Vec<Run>) -> bool {
+    if value.len() < HEAD || &value[..4] != b"fpmc" {
+        return false;
+    }
+    let kind = le32(value, 4);
+    file.size = le64(value, 8);
+    file.runs = fork;
+    if kind == 1 {
+        // The bytes are there as they are.
+        file.inline = value[HEAD..].to_vec();
+        return true;
+    }
+    file.codec = Codec::Decmpfs { kind };
+    file.inline = value[HEAD..].to_vec();
+    // Each chunk of a fork takes at least an entry in its table.
+    let room = match method(kind) {
+        Some((_, true)) => file.runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len)).saturating_mul(CHUNK as u64 / 4),
+        Some((_, false)) => (file.inline.len() as u64).saturating_mul(CHUNK as u64),
+        None => 0,
+    };
+    if file.size > room {
+        file.health = Health::Poor;
+    }
+    true
+}
+
+/// Decodes a chunk that has `size` bytes. What can't be decoded is left out.
+fn chunk(method: Method, input: &[u8], size: usize) -> Vec<u8> {
+    // Content that doesn't shrink is stored after a byte that no stream starts with.
+    let plain = match (method, input.first()) {
+        (_, None) => return Vec::new(),
+        (Method::Stored, _) => true,
+        (Method::Zlib, Some(x)) => *x & 15 == 15,
+        (Method::Lzvn, Some(x)) => *x == 0x06,
+        (Method::Lzfse, Some(x)) => *x == 0xFF,
+    };
+    if plain {
+        return input[1..input.len().min(size.saturating_add(1))].to_vec();
+    }
+    match method {
+        Method::Zlib => match inflate::zlib(input, size) {
+            Some((out, _)) => out,
+            None => Vec::new(),
+        },
+        Method::Lzvn => {
+            let mut out: Vec<u8> = Vec::new();
+            lzvn::decode(input, &mut out, size);
+            out
+        }
+        _ => lzfse::decode(input, size),
+    }
+}
+
+/// Where a chunk is in the resource fork: its offset and its length there.
+fn place(src: &dyn Source, file: &Found, method: Method, index: u64) -> Option<(u64, usize)> {
+    let mut b = [0u8; 16];
+    let (from, to) = if method == Method::Zlib {
+        // A real resource fork, with one resource. Its table has offsets and lengths.
+        stored(src, file, 0, &mut b);
+        let table = be32(&b, 0) as u64 + 4;
+        stored(src, file, table, &mut b);
+        if index >= le32(&b, 0) as u64 {
+            return None;
+        }
+        stored(src, file, table + 4 + index * 8, &mut b);
+        let from = table + le32(&b, 0) as u64;
+        (from, from + le32(&b, 4) as u64)
+    } else {
+        // Only a table, where each chunk ends at the start of the next one.
+        stored(src, file, 0, &mut b);
+        let count = le32(&b, 0) as u64 / 4;
+        if index + 1 >= count {
+            return None;
+        }
+        stored(src, file, index * 4, &mut b);
+        (le32(&b, 0) as u64, le32(&b, 4) as u64)
+    };
+    // A chunk that doesn't shrink takes a few bytes more than its content.
+    if to <= from || to - from > 2 * CHUNK as u64 {
+        return None;
+    }
+    Some((from, (to - from) as usize))
+}
+
+/// Reads a compressed file at `off`. What can't be decoded reads as zeros.
+pub fn read(src: &dyn Source, file: &Found, kind: u32, off: u64, buf: &mut [u8]) {
+    buf.fill(0);
+    let (method, in_fork) = match method(kind) {
+        Some(m) => m,
+        None => return,
+    };
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = off.saturating_add(done as u64);
+        if at >= file.size {
+            return;
+        }
+        let (data, start) = if in_fork {
+            let index = at / CHUNK as u64;
+            let start = index * CHUNK as u64;
+            let size = (file.size - start).min(CHUNK as u64) as usize;
+            let data = match place(src, file, method, index) {
+                Some((from, len)) => {
+                    let mut input = vec![0u8; len];
+                    stored(src, file, from, &mut input);
+                    chunk(method, &input, size)
+                }
+                None => Vec::new(),
+            };
+            (data, start)
+        } else {
+            // An attribute can't be larger than a B-tree node.
+            (chunk(method, &file.inline, file.size.min(1 << 20) as usize), 0)
+        };
+        let skip = (at - start) as usize;
+        if skip < data.len() {
+            let n = (data.len() - skip).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&data[skip..skip + n]);
+        }
+        if !in_fork {
+            return;
+        }
+        done += CHUNK - skip;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content;
+    use crate::disk::Memory;
+    use crate::model::{FsKind, Origin};
+
+    fn value(kind: u32, size: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = b"fpmc".to_vec();
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn file(value: &[u8], fork: Vec<Run>) -> Found {
+        let mut f = Found::new("a".to_string(), String::new(), 0, FsKind::Apfs, Origin::Deleted);
+        assert!(apply(&mut f, value, fork));
+        f
+    }
+
+    fn whole(src: &Memory, f: &Found) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        content::stream(src, f, &mut |part: &[u8]| {
+            out.extend_from_slice(part);
+            true
+        });
+        out
+    }
+
+    #[test]
+    fn reads_content_from_the_attribute() {
+        let src = Memory { data: Vec::new() };
+        assert_eq!(whole(&src, &file(&value(1, 5, b"hello"), Vec::new())), b"hello");
+        assert_eq!(whole(&src, &file(&value(9, 5, b"\xCChello"), Vec::new())), b"hello");
+        assert_eq!(whole(&src, &file(&value(7, 5, b"\x06hello"), Vec::new())), b"hello");
+        assert_eq!(whole(&src, &file(&value(7, 5, b"\xE5hello\x06\0\0\0\0\0\0\0"), Vec::new())), b"hello");
+        assert_eq!(whole(&src, &file(&value(11, 3, b"bvx-\x03\0\0\0abcbvx$"), Vec::new())), b"abc");
+        assert_eq!(whole(&src, &file(&value(3, 5, b"\xFFhello"), Vec::new())), b"hello");
+        assert_eq!(file(&value(14, 5, b""), Vec::new()).health, Health::Poor);
+        let mut f = Found::new("a".to_string(), String::new(), 0, FsKind::Apfs, Origin::Deleted);
+        assert!(!apply(&mut f, b"fpmcshort", Vec::new()));
+    }
+
+    #[test]
+    fn reads_chunks_from_the_fork() {
+        // Two chunks: one of 65536 times "ab", and one that is stored.
+        let mut first = b"\xE2ab".to_vec();
+        for _ in 0..(CHUNK - 2) / 271 {
+            first.extend_from_slice(&[0x07, 2, 0, 0xF0, 252]);
+        }
+        let left = (CHUNK - 2) % 271;
+        first.extend_from_slice(&[0xF0, (left - 16) as u8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let mut fork: Vec<u8> = Vec::new();
+        for x in [12, 12 + first.len(), 12 + first.len() + 4] {
+            fork.extend_from_slice(&(x as u32).to_le_bytes());
+        }
+        fork.extend_from_slice(&first);
+        fork.extend_from_slice(b"\x06xyz");
+        // The fork is in two pieces, the second one first.
+        let mut disk = vec![9u8; 100];
+        disk.extend_from_slice(&fork[20..]);
+        disk.extend_from_slice(&fork[..20]);
+        let runs = vec![Run::new(100 + fork.len() as u64 - 20, 20), Run::new(100, fork.len() as u64 - 20)];
+        let src = Memory { data: disk };
+        let f = file(&value(8, CHUNK as u64 + 3, b""), runs.clone());
+        let got = whole(&src, &f);
+        assert_eq!(got.len(), CHUNK + 3);
+        assert!(got[..CHUNK].chunks(2).all(|x| x == b"ab"));
+        assert_eq!(&got[CHUNK..], b"xyz");
+        let mut part = [0u8; 4];
+        content::read(&src, &f, CHUNK as u64 - 2, &mut part);
+        assert_eq!(&part, b"abxy");
+        // Without the fork, or with a third chunk that the table doesn't have.
+        assert_eq!(file(&value(8, 9, b""), Vec::new()).health, Health::Poor);
+        let long = file(&value(8, 3 * CHUNK as u64, b""), runs);
+        assert!(whole(&src, &long)[2 * CHUNK..].iter().all(|x| *x == 0));
+    }
+}
