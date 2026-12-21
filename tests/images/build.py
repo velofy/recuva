@@ -110,6 +110,52 @@ class LinuxVolume:
         return f"Linux {platform.release()}, {lines[0] if lines else tool}"
 
 
+class MacVolume:
+    """A file system on a disk image that macOS attached. Needs no root: the image's device is the user's."""
+
+    MAKE = {
+        "apfs": ["newfs_apfs", "-v"],
+        "hfs": ["newfs_hfs", "-J", "-v"],
+        "mac-fat32": ["newfs_msdos", "-F", "32", "-v"],
+        "mac-exfat": ["newfs_exfat", "-v"],
+    }
+
+    def __init__(self, image, system, offset=0, length=0):
+        self.image, self.system = image, system
+
+    @contextlib.contextmanager
+    def attached(self, *how):
+        said = plistlib.loads(sh("hdiutil", "attach", "-plist", "-nobrowse", "-imagekey", "diskimage-class=CRawDiskImage", *how, self.image))
+        parts = said["system-entities"]
+        # The disk itself, and not a partition or the container that APFS adds.
+        whole = min((p["dev-entry"] for p in parts), key=lambda d: (int(d.split("disk")[1].split("s")[0]), len(d)))
+        try:
+            yield whole, [p["mount-point"] for p in parts if "mount-point" in p]
+        finally:
+            os.sync()
+            for attempt in range(10):
+                if subprocess.run(["hdiutil", "detach", whole, *(["-force"] if attempt > 7 else [])], capture_output=True).returncode == 0:
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError(f"can't detach {whole}, which holds {self.image}")
+
+    def format(self, label):
+        with self.attached("-nomount") as (whole, _):
+            sh(*self.MAKE[self.system], label, whole.replace("/dev/", "/dev/r") + "s1")
+
+    @contextlib.contextmanager
+    def mounted(self):
+        with tempfile.TemporaryDirectory(prefix="recuva-mount-") as root:
+            with self.attached("-mountroot", root) as (whole, mounts):
+                if len(mounts) != 1:
+                    raise RuntimeError(f"{whole} has {len(mounts)} volumes")
+                yield Path(mounts[0])
+
+    def made_with(self):
+        return f"macOS {platform.mac_ver()[0]}, {self.MAKE[self.system][0]}"
+
+
 # ---- the files on a volume ----
 
 
@@ -401,8 +447,10 @@ def make(system, scenario, out, files, root):
         image = Path(tmp, "disk.img")
         with open(image, "wb") as f:
             f.truncate(size)
-        table, offset, length = partition(image, system, size) if scenario == "wiped" else ("none", 0, size)
-        volume = LinuxVolume(image, system, offset, length)
+        # macOS puts a table on every disk that it sets up. The tools for Linux want a bare volume.
+        mac = system in MAC
+        table, offset, length = partition(image, system, size) if mac or scenario == "wiped" else ("none", 0, size)
+        volume = (MacVolume if mac else LinuxVolume)(image, system, offset, length)
         volume.format("RECUVATEST")
         disk = Disk(volume, files, root)
         globals()[scenario](disk)
@@ -448,19 +496,20 @@ def main():
     out = work / "images"
     out.mkdir(exist_ok=True)
     files = make_corpus(work, a.small, a.here)
-    systems = a.systems.split(",") if a.systems else LINUX
-    scenarios = a.scenarios.split(",") if a.scenarios else SCENARIOS
-    unknown = [s for s in systems if s not in LINUX] + [s for s in scenarios if s not in SCENARIOS]
+    systems = a.systems.split(",") if a.systems else LINUX + (MAC if sys.platform == "darwin" else [])
+    chosen = a.scenarios.split(",") if a.scenarios else SCENARIOS
+    unknown = [s for s in systems if s not in [*LINUX, *MAC]] + [s for s in chosen if s not in SCENARIOS]
     if unknown:
         ap.error(f"unknown: {', '.join(unknown)}")
-    if not a.here:
-        in_container(work, ["python3", "/tests/build.py", "/work", "--here", "--systems", ",".join(systems), "--scenarios", ",".join(scenarios)])
-        return
-    for system in systems:
+    scenarios = [s for s in SCENARIOS if s in chosen]
+    linux = [s for s in systems if s in LINUX]
+    if linux and scenarios and not a.here:
+        in_container(work, ["python3", "/tests/build.py", "/work", "--here", "--systems", ",".join(linux), "--scenarios", ",".join(scenarios)])
+        linux = []
+    root = work / "corpus" / "files"
+    for system in linux + [s for s in systems if s in MAC]:
         for scenario in scenarios:
-            started = time.time()
-            make(system, scenario, out, files, work / "corpus" / "files")
-            print(f"{'':<22} {time.time() - started:.1f} s", flush=True)
+            make(system, scenario, out, files, root)
 
 
 if __name__ == "__main__":
