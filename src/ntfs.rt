@@ -19,11 +19,56 @@ pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
     })
 }
 
-/// Finds a volume's boot sector and its file table.
-fn find(src: &dyn Source, base: u64, _len: u64) -> Option<(Boot, Mft)> {
-    let boot = mft::boot(&read_vec(src, base, 512), base)?;
-    let table = Mft::open(src, &boot)?;
-    Some((boot, table))
+/// Finds a volume's boot sector and its file table. The boot sector's copy is in the last
+/// sector of the partition, so `base` may be the copy itself, or its original may be gone.
+fn find(src: &dyn Source, base: u64, len: u64) -> Option<(Boot, Mft)> {
+    let first = read_vec(src, base, 2048);
+    if let Some(boot) = mft::boot(&first, base) {
+        if let Some(table) = Mft::open(src, &boot) {
+            return Some((boot, table));
+        }
+        let moved = Boot { base: base.checked_sub(boot.bytes())?, ..boot };
+        let table = Mft::open(src, &moved)?;
+        return Some((moved, table));
+    }
+    if other_system(&first) { None } else { from_copy(src, base, len) }
+}
+
+/// Finds a volume through the copy of its boot sector at the end.
+fn from_copy(src: &dyn Source, base: u64, len: u64) -> Option<(Boot, Mft)> {
+    for sector in [512u64, 1024, 2048, 4096] {
+        let at = base.saturating_add(len.saturating_sub(sector));
+        if let Some(boot) = mft::boot(&read_vec(src, at, 512), base) {
+            if boot.sector == sector && base.saturating_add(boot.bytes()) == at {
+                if let Some(table) = Mft::open(src, &boot) {
+                    return Some((boot, table));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether a volume starts as another file system does. After a format, an older volume's
+/// last sector can still be there, but the partition isn't NTFS any more.
+fn other_system(b: &[u8]) -> bool {
+    let fat = b[510..512] == [0x55, 0xAA] && (&b[0x36..0x39] == b"FAT" || &b[0x52..0x55] == b"FAT" || &b[3..8] == b"EXFAT");
+    let ext = b[0x438..0x43A] == [0x53, 0xEF];
+    let hfs = &b[0x400..0x402] == b"H+" || &b[0x400..0x402] == b"HX";
+    let apfs = &b[32..36] == b"NXSB";
+    fat || ext || hfs || apfs
+}
+
+/// Opens a volume that `probe` found.
+fn reopen(src: &dyn Source, vol: &Volume) -> Option<Mft> {
+    if let Some(boot) = mft::boot(&read_vec(src, vol.base, 512), vol.base) {
+        if boot.cluster == vol.block as u64 {
+            if let Some(table) = Mft::open(src, &boot) {
+                return Some(table);
+            }
+        }
+    }
+    from_copy(src, vol.base, vol.len).map(|found| found.1)
 }
 
 /// The volume's name, from the record of `$Volume`.
@@ -44,7 +89,9 @@ fn label(src: &dyn Source, table: &Mft) -> String {
 }
 
 /// Reports every live and deleted file that the volume's own records describe.
-pub fn scan(_src: &dyn Source, _vol: &Volume, _sink: &mut dyn Sink) {}
+pub fn scan(src: &dyn Source, vol: &Volume, _sink: &mut dyn Sink) {
+    let _table = reopen(src, vol);
+}
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
@@ -77,5 +124,34 @@ mod tests {
         assert!(probe(&src, 0, src.size()).is_none());
         // The boot sector alone isn't a volume.
         assert!(probe(&make::Disk::small().source(), 1 << 20, 4 << 20).is_none());
+    }
+
+    #[test]
+    fn the_boot_sector_copy() {
+        let mut v = make::Disk::small();
+        v.system("Photos");
+        let good = v.source();
+        let (base, copy) = (1 << 20, (5 << 20) - 512);
+        // The sweep sees the copy too, and it has to lead to the volume's start.
+        let vol = probe(&good, copy, good.size() - copy).unwrap();
+        assert_eq!((vol.base, vol.len), (base, 4 << 20));
+
+        for x in v.data[base as usize..][..512].iter_mut() {
+            *x = 0;
+        }
+        let src = v.source();
+        for vol in [probe(&src, base, 4 << 20).unwrap(), probe(&src, copy, 512).unwrap()] {
+            assert_eq!((vol.base, vol.len, vol.label.as_str()), (base, 4 << 20, "Photos"));
+            assert_eq!(reopen(&src, &vol).unwrap().count, 64);
+        }
+
+        // Formatted with another system since: a deep scan may still use the copy.
+        v.data[base as usize + 3..][..8].copy_from_slice(b"EXFAT   ");
+        v.data[base as usize + 510..][..2].copy_from_slice(&[0x55, 0xAA]);
+        let src = v.source();
+        assert!(probe(&src, base, 4 << 20).is_none());
+        let vol = probe(&src, copy, 512).unwrap();
+        assert_eq!(vol.base, base);
+        assert!(reopen(&src, &vol).is_some());
     }
 }
