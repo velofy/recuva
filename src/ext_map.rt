@@ -1,0 +1,363 @@
+//! From an inode to the places of its content: classic block pointers and extent trees.
+
+use crate::ext_fs::Fs;
+use crate::ext_inode::{Inode, FLAG_EXTENTS, FLAG_INLINE};
+use crate::ext_sb::RO_METADATA_CSUM;
+use crate::kernel::{le16, le32};
+use crate::model::{push_run, Run};
+use std::collections::HashSet;
+
+/// Gives what an index block may have held, the most likely first. An old inode's index
+/// blocks can have copies in the journal.
+pub trait Index {
+    fn copies(&self, block: u64) -> Vec<Vec<u8>>;
+}
+
+impl<'a> Index for Fs<'a> {
+    fn copies(&self, block: u64) -> Vec<Vec<u8>> {
+        vec![self.block(block)]
+    }
+}
+
+/// Where a file's content is.
+pub struct Layout {
+    /// Runs up to the file's size, rounded up to a block, with holes for what isn't stored.
+    pub runs: Vec<Run>,
+    /// Whether every part of the map could be read. If not, the missing parts are holes.
+    pub whole: bool,
+}
+
+/// What a scan may still spend on maps. A damaged volume can point many inodes at one
+/// large tree, and each would cost as much as the first.
+pub struct Budget {
+    pub left: u64,
+}
+
+impl Budget {
+    pub fn new() -> Budget {
+        Budget { left: 1 << 26 }
+    }
+    fn take(&mut self) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
+struct Walk<'a> {
+    fs: &'a Fs<'a>,
+    from: &'a dyn Index,
+    /// The first part of the checksum of this inode's index blocks.
+    seed: u32,
+    /// Refuse an index block with a wrong checksum. A deleted file's may be reused.
+    strict: bool,
+    /// The blocks of the file by its size, and those that are mapped so far.
+    total: u64,
+    next: u64,
+    runs: Vec<Run>,
+    whole: bool,
+    seen: HashSet<u64>,
+}
+
+/// Maps a file. The size has to fit what its kind of map can reach.
+pub fn layout(fs: &Fs, from: &dyn Index, inode: &Inode, strict: bool, budget: &mut Budget) -> Layout {
+    let total = inode.size.div_ceil(fs.sb.block);
+    if inode.flags & FLAG_INLINE != 0 || total == 0 {
+        return Layout { runs: Vec::new(), whole: true };
+    }
+    let seed = fs.crc.update(fs.crc.update(fs.seed, &inode.ino.to_le_bytes()), &inode.generation.to_le_bytes());
+    let mut w =
+        Walk { fs, from, seed, strict, total, next: 0, runs: Vec::new(), whole: true, seen: HashSet::new() };
+    if inode.flags & FLAG_EXTENTS != 0 {
+        if total > 1 << 32 {
+            return Layout { runs: Vec::new(), whole: false };
+        }
+        let depth = le16(&inode.map, 6);
+        if node_fits(&inode.map, depth) && depth <= 5 {
+            w.extents(&inode.map, depth, budget);
+        } else {
+            w.whole = false;
+        }
+    } else {
+        w.pointers(inode, budget);
+    }
+    if w.next < w.total {
+        let rest = w.total - w.next;
+        w.hole(rest);
+    }
+    Layout { runs: w.runs, whole: w.whole }
+}
+
+/// Whether bytes start with an extent tree node of this depth that fits them.
+pub fn node_fits(b: &[u8], depth: u16) -> bool {
+    let entries = le16(b, 2) as usize;
+    let max = le16(b, 4) as usize;
+    le16(b, 0) == 0xF30A && entries <= max && max <= b.len().saturating_sub(12) / 12 && le16(b, 6) == depth
+}
+
+impl<'a> Walk<'a> {
+    /// Adds blocks of the file, clipped to its size.
+    fn add(&mut self, start: u64, count: u64) {
+        let n = count.min(self.total.saturating_sub(self.next));
+        push_run(&mut self.runs, Run::new(self.fs.at(start), n * self.fs.sb.block));
+        self.next += n;
+    }
+
+    fn hole(&mut self, count: u64) {
+        let n = count.min(self.total.saturating_sub(self.next));
+        push_run(&mut self.runs, Run::hole(n.saturating_mul(self.fs.sb.block)));
+        self.next += n;
+    }
+
+    fn extents(&mut self, node: &[u8], depth: u16, budget: &mut Budget) {
+        let entries = le16(node, 2) as usize;
+        for i in 0..entries {
+            let e = 12 + i * 12;
+            let logical = le32(node, e) as u64;
+            if logical >= self.total {
+                return;
+            }
+            if logical < self.next || !budget.take() {
+                self.whole = false;
+                return;
+            }
+            if depth == 0 {
+                let len = le16(node, e + 4) as u64;
+                let start = le32(node, e + 8) as u64 | ((le16(node, e + 6) as u64) << 32);
+                // A length above 32768 marks blocks that were reserved but never written.
+                let written = len <= 32768;
+                let count = if written { len } else { len - 32768 };
+                if count == 0 || !self.fs.holds(start, count) {
+                    self.whole = false;
+                    continue;
+                }
+                self.hole(logical - self.next);
+                if written {
+                    self.add(start, count);
+                } else {
+                    self.hole(count);
+                }
+                continue;
+            }
+            let child = le32(node, e + 4) as u64 | ((le16(node, e + 8) as u64) << 32);
+            match self.child(child, depth - 1, logical) {
+                Some(data) => self.extents(&data, depth - 1, budget),
+                None => self.whole = false,
+            }
+        }
+    }
+
+    /// Reads a node of an extent tree below the root. Its first entry has to start where
+    /// its parent says.
+    fn child(&mut self, block: u64, depth: u16, logical: u64) -> Option<Vec<u8>> {
+        if !self.fs.holds(block, 1) || !self.seen.insert(block) {
+            return None;
+        }
+        let summed = self.fs.sb.ro_compat & RO_METADATA_CSUM != 0;
+        let mut second: Option<Vec<u8>> = None;
+        for data in self.from.copies(block) {
+            let fits = node_fits(&data, depth) && le16(&data, 2) > 0 && le32(&data, 12) as u64 >= logical;
+            if !fits {
+                continue;
+            }
+            let tail = 12 + le16(&data, 4) as usize * 12;
+            if !summed || (tail + 4 <= data.len() && self.fs.crc.update(self.seed, &data[..tail]) == le32(&data, tail)) {
+                return Some(data);
+            }
+            if second.is_none() {
+                second = Some(data);
+            }
+        }
+        if self.strict { None } else { second }
+    }
+
+    /// Follows 12 direct pointers, and then one tree of each height.
+    fn pointers(&mut self, inode: &Inode, budget: &mut Budget) {
+        let each = self.fs.sb.block / 4;
+        let reach = 12 + each + each * each + each * each * each;
+        if self.total > reach {
+            self.whole = false;
+            self.next = self.total;
+            return;
+        }
+        for i in 0..12usize {
+            self.pointer(le32(&inode.map, i * 4) as u64, 0, budget);
+        }
+        for level in 1..4u32 {
+            self.pointer(le32(&inode.map, (11 + level as usize) * 4) as u64, level, budget);
+        }
+    }
+
+    fn pointer(&mut self, block: u64, level: u32, budget: &mut Budget) {
+        if self.next >= self.total {
+            return;
+        }
+        let each = self.fs.sb.block / 4;
+        let span = each.pow(level);
+        if block == 0 {
+            self.hole(span);
+            return;
+        }
+        if !self.fs.holds(block, 1) || !budget.take() {
+            self.whole = false;
+            self.hole(span);
+            return;
+        }
+        if level == 0 {
+            self.add(block, 1);
+            return;
+        }
+        let end = self.next.saturating_add(span);
+        let need = (self.total - self.next).div_ceil(span / each).min(each) as usize;
+        match self.table(block, need) {
+            Some(data) => {
+                for i in 0..need {
+                    self.pointer(le32(&data, i * 4) as u64, level - 1, budget);
+                }
+            }
+            None => {
+                self.whole = false;
+                self.hole(span);
+            }
+        }
+        // A part that broke off early must not move what follows it.
+        if self.next < end {
+            let rest = end - self.next;
+            self.hole(rest);
+        }
+    }
+
+    /// Reads a block of pointers: the first copy that is full, or else the fullest.
+    fn table(&mut self, block: u64, need: usize) -> Option<Vec<u8>> {
+        if !self.seen.insert(block) {
+            return None;
+        }
+        let mut best: Option<(usize, Vec<u8>)> = None;
+        for data in self.from.copies(block) {
+            let mut set = 0usize;
+            let mut wrong = false;
+            for i in 0..(self.fs.sb.block / 4) as usize {
+                let p = le32(&data, i * 4) as u64;
+                if p != 0 && !self.fs.holds(p, 1) {
+                    wrong = true;
+                } else if p != 0 && i < need {
+                    set += 1;
+                }
+            }
+            if wrong && self.strict {
+                continue;
+            }
+            if set == need && !wrong {
+                return Some(data);
+            }
+            if best.as_ref().map_or(true, |b| b.0 < set) {
+                best = Some((set, data));
+            }
+        }
+        match best {
+            Some((set, data)) if set > 0 || !self.strict => Some(data),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::{Memory, Source};
+    use crate::ext_make::{Maker, BLOCK};
+    use crate::ext_sb::tests::{put16, put32};
+
+    fn file(size: u64, map: &[u32]) -> Inode {
+        let mut raw = vec![0u8; 128];
+        put16(&mut raw, 0, 0o100644);
+        put16(&mut raw, 26, 1);
+        put32(&mut raw, 4, size as u32);
+        put32(&mut raw, 108, (size >> 32) as u32);
+        for (i, p) in map.iter().enumerate() {
+            put32(&mut raw, 40 + i * 4, *p);
+        }
+        Inode::parse(12, &raw)
+    }
+
+    fn run(m: Maker, inode: &Inode) -> Layout {
+        let src = Memory { data: m.data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        layout(&fs, &fs, inode, false, &mut Budget::new())
+    }
+
+    fn blocks(l: &Layout) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for r in l.runs.iter() {
+            out.push((if r.is_hole() { 0 } else { r.off / BLOCK as u64 }, r.len / BLOCK as u64));
+        }
+        out
+    }
+
+    #[test]
+    fn follows_pointers() {
+        let mut m = Maker::new(128);
+        // 12 direct blocks, 256 through one table, and 2 through two levels.
+        for i in 0..256u32 {
+            m.word(500, i as usize, if i == 9 { 0 } else { 600 + i });
+        }
+        m.word(501, 0, 502);
+        m.word(502, 0, 900);
+        m.word(502, 1, 901);
+        let mut map: Vec<u32> = (100..112).collect();
+        map.extend([500, 501]);
+        let l = run(m, &file(269 * 1024 + 7, &map));
+        assert!(l.whole);
+        assert_eq!(blocks(&l), vec![(100, 12), (600, 9), (0, 1), (610, 246), (900, 2)]);
+    }
+
+    #[test]
+    fn stops_at_loops_and_wild_pointers() {
+        let mut m = Maker::new(128);
+        for i in 0..256usize {
+            m.word(500, i, 500);
+        }
+        let mut map = vec![0u32; 12];
+        map.extend([0, 0, 500]);
+        let l = run(m, &file(1 << 30, &map));
+        assert!(!l.whole);
+        let l = run(Maker::new(128), &file(3000, &[100, 0xFFFF_FFFF, 101]));
+        assert!(!l.whole);
+        assert_eq!(blocks(&l), vec![(100, 1), (0, 1), (101, 1)]);
+        // Larger than three levels can reach.
+        assert!(!run(Maker::new(128), &file(1 << 50, &[100])).whole);
+    }
+
+    fn header(entries: u32) -> u32 {
+        0xF30A | (entries << 16)
+    }
+
+    #[test]
+    fn follows_extents() {
+        let mut m = Maker::new(128);
+        // A leaf in block 500: 3 blocks at 100, a gap of 2, and 4 that were never written.
+        for (i, x) in [header(2), 84, 0, 0, 3, 100, 5, 32768 + 4, 200].iter().enumerate() {
+            m.word(500, i, *x);
+        }
+        let mut f = file(12 * 1024, &[header(1), 4 | (1 << 16), 0, 0, 500, 0]);
+        f.flags = FLAG_EXTENTS;
+        let l = run(m, &f);
+        assert!(l.whole);
+        assert_eq!(blocks(&l), vec![(100, 3), (0, 9)]);
+        // The same tree without its leaf.
+        let l = run(Maker::new(128), &f);
+        assert!(!l.whole);
+        assert_eq!(blocks(&l), vec![(0, 12)]);
+    }
+
+    #[test]
+    fn refuses_extents_outside_the_volume() {
+        let mut f = file(9 * 1024, &[header(2), 4, 0, 0, 3, 100, 3, 6, 0x00FF_FFFF]);
+        f.flags = FLAG_EXTENTS;
+        let l = run(Maker::new(128), &f);
+        assert!(!l.whole);
+        assert_eq!(blocks(&l), vec![(100, 3), (0, 6)]);
+    }
+}

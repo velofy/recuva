@@ -39,6 +39,8 @@ mod ext_inode;
 #[cfg(test)]
 #[path = "../src/ext_make.rt"]
 mod ext_make;
+#[path = "../src/ext_map.rt"]
+mod ext_map;
 #[path = "../src/ext_sb.rt"]
 mod ext_sb;
 #[path = "../src/fat.rt"]

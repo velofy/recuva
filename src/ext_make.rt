@@ -40,6 +40,11 @@ impl Maker {
         m
     }
 
+    /// Writes one 32-bit word of a block.
+    pub fn word(&mut self, block: usize, index: usize, x: u32) {
+        put32(&mut self.data, block * BLOCK + index * 4, x);
+    }
+
     /// Sets a feature that sums metadata, and sums the descriptors.
     pub fn checksums(&mut self, feature: u32) {
         for g in 0..2usize {
