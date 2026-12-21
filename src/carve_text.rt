@@ -1,0 +1,217 @@
+//! Files that are only text. They have no mark at the start and no length, but their end can
+//! be found: a file system fills the rest of a file's last block with zeros.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::model::{Health, Run};
+use crate::ranges::Ranges;
+
+const SECTOR: usize = 512;
+/// Shorter pieces of text are everywhere, in programs and in old folders.
+const LEAST: usize = 24;
+const MOST: u64 = 64 * 1024 * 1024;
+
+fn is_plain(x: u8) -> bool {
+    matches!(x, 0x20..=0x7E | b'\n' | b'\r' | b'\t' | 0x0C)
+}
+
+/// The length of the text at the start of `b`: ASCII and whole UTF-8 characters. A character
+/// that the end of `b` cuts counts if what is there fits.
+pub fn measure(b: &[u8]) -> usize {
+    let mut at = 0usize;
+    while at < b.len() {
+        let x = b[at];
+        if is_plain(x) {
+            at += 1;
+            continue;
+        }
+        let more = match x {
+            0xC2..=0xDF => 1usize,
+            0xE0..=0xEF => 2,
+            0xF0..=0xF4 => 3,
+            _ => return at,
+        };
+        let end = (at + 1 + more).min(b.len());
+        if b[at + 1..end].iter().any(|y| *y & 0xC0 != 0x80) {
+            return at;
+        }
+        at = end;
+    }
+    at
+}
+
+/// How much of a character that began in the sector before is at the start of this one.
+fn rest_of_character(b: &[u8]) -> usize {
+    b.iter().take(3).take_while(|x| **x & 0xC0 == 0x80).count()
+}
+
+/// Whether a sector is text from its first byte to its last, so that a file may go on after it.
+pub fn fills(sector: &[u8]) -> bool {
+    let from = rest_of_character(sector);
+    measure(&sector[from..from + 16]) == 16 && measure(&sector[from..SECTOR]) == SECTOR - from
+}
+
+/// Whether a file of text may start with this sector: text, and then nothing or only zeros.
+/// The byte order mark of UTF-8 counts as text.
+pub fn starts(sector: &[u8]) -> bool {
+    // Random data gets no further than this.
+    if measure(&sector[..16]) < 16 {
+        return false;
+    }
+    let sector = &sector[..SECTOR];
+    let sector = sector.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(sector);
+    let len = measure(sector);
+    if len < LEAST || sector[len..].iter().any(|x| *x != 0) {
+        return false;
+    }
+    // Text has words and lines. A key, a hash or a run of one letter doesn't.
+    let text = &sector[..len];
+    let spaces = text.iter().filter(|x| matches!(**x, b' ' | b'\n' | b'\t' | b',')).count();
+    spaces * 40 >= len && text.iter().any(|x| *x != text[0])
+}
+
+/// The file of text that starts at `off`. It is good if zeros show where it ends.
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    if off >= SECTOR as u64 {
+        let mut before = vec![0u8; SECTOR];
+        src.read_at(off - SECTOR as u64, &mut before);
+        // The middle of a file, and not its start.
+        if fills(&before) {
+            return None;
+        }
+    }
+    let wall = used.next_used(off).min(end).min(off.saturating_add(MOST));
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    let mut clean = false;
+    let mut head: Vec<u8> = Vec::new();
+    let mut last = 0u8;
+    while off + size < wall {
+        let at = off + size;
+        // Whole sectors, so that a character is cut only where one ends.
+        let want = (wall - at).min(buf.len() as u64) as usize;
+        let got = src.read_at(at, &mut buf[..want]);
+        let part = &buf[..got];
+        let skip = if size == 0 { if part.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 } } else { rest_of_character(part) };
+        let len = skip + measure(&part[skip..]);
+        if head.is_empty() {
+            head.extend_from_slice(&part[..len.min(4096)]);
+        }
+        if len > 0 {
+            last = part[..len].iter().rev().find(|x| !matches!(**x, b'\n' | b'\r' | b' ')).copied().unwrap_or(last);
+        }
+        size += len as u64;
+        if len < got {
+            let sector_end = (len + 1).div_ceil(SECTOR) * SECTOR;
+            // Text that stops where a sector does may go on somewhere else.
+            clean = len % SECTOR != 0 && part[len..sector_end.min(got)].iter().all(|x| *x == 0);
+            break;
+        }
+        if got == 0 {
+            break;
+        }
+    }
+    // A short piece whose end doesn't show is more likely a part of something else.
+    if size < LEAST as u64 || (!clean && size < 4096) {
+        return None;
+    }
+    let ext = kind(&head, last);
+    let health = if clean { Health::Good } else { Health::Partial };
+    Some(Carved { ext, name: String::new(), size, runs: vec![Run::new(off, size)], health, created: 0 })
+}
+
+/// The extension that suits a text, from its first bytes and its last visible one.
+fn kind(head: &[u8], last: u8) -> &'static str {
+    let text = String::from_utf8_lossy(head).to_string();
+    let text = text.trim_start_matches('\u{FEFF}').trim_start();
+    let low = text.get(..text.len().min(512)).unwrap_or(text).to_ascii_lowercase();
+    if low.starts_with("<!doctype html") || low.starts_with("<html") {
+        return "html";
+    }
+    if low.starts_with("<svg") || (low.starts_with("<?xml") && low.contains("<svg")) {
+        return "svg";
+    }
+    if low.starts_with("<?xml") {
+        return if low.contains("<!doctype plist") { "plist" } else { "xml" };
+    }
+    if (low.starts_with('{') && last == b'}') || (low.starts_with('[') && last == b']') {
+        return "json";
+    }
+    if low.starts_with("begin:vcalendar") {
+        return "ics";
+    }
+    if low.starts_with("begin:vcard") {
+        return "vcf";
+    }
+    if low.starts_with("return-path:") || low.starts_with("received:") || low.starts_with("delivered-to:") {
+        return "eml";
+    }
+    if low.starts_with("#!") {
+        return if low.lines().next().unwrap_or("").contains("python") { "py" } else { "sh" };
+    }
+    if low.starts_with("# ") {
+        return "md";
+    }
+    let commas: Vec<usize> = text.lines().take(4).map(|l| l.matches(',').count()).collect();
+    if commas.len() >= 3 && commas[0] > 0 && commas[..3].iter().all(|n| *n == commas[0]) {
+        return "csv";
+    }
+    "txt"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+
+    fn disk(parts: &[(usize, &[u8])]) -> Memory {
+        let mut data = vec![0xE1u8; 64 * 1024];
+        for (at, text) in parts.iter() {
+            let end = (at + text.len()).div_ceil(4096) * 4096;
+            data[*at..end].fill(0);
+            data[*at..at + text.len()].copy_from_slice(text);
+        }
+        Memory { data }
+    }
+
+    #[test]
+    fn finds_where_a_text_ends() {
+        let text = "Zwölf Boxkämpfer jagen Viktor quer über den großen Sylter Deich.\n".repeat(140);
+        let src = disk(&[(4096, text.as_bytes())]);
+        let made = carve(&src, 4096, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((made.size, made.health, made.ext), (text.len() as u64, Health::Good, "txt"));
+        assert!(starts(&src.data[4096..8192]) && !starts(&src.data[..4096]));
+        // Its second sector isn't a start of its own.
+        assert!(carve(&src, 4096 + 512, src.size(), &Ranges::new()).is_none());
+    }
+
+    #[test]
+    fn stops_in_front_of_other_data() {
+        let mut src = disk(&[]);
+        src.data[4096..8192].copy_from_slice("lost words ".repeat(400)[..4096].as_bytes());
+        let made = carve(&src, 4096, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((made.size, made.health), (4096, Health::Partial));
+    }
+
+    #[test]
+    fn leaves_what_only_looks_like_text() {
+        let mut sector = vec![0u8; 4096];
+        sector[..32].copy_from_slice(b"0123456789abcdef0123456789abcdef");
+        assert!(!starts(&sector));
+        sector[..32].fill(b' ');
+        assert!(!starts(&sector));
+        sector[..10].copy_from_slice(b"two words\n");
+        assert!(starts(&sector));
+        sector[100] = 7;
+        assert!(!starts(&sector));
+    }
+
+    #[test]
+    fn names_the_kind() {
+        assert_eq!(kind(b"<!DOCTYPE html>\n<p>", b'>'), "html");
+        assert_eq!(kind(b"{\"a\": 1}", b'}'), "json");
+        assert_eq!(kind(b"a,b,c\n1,2,3\n4,5,6\n", b'6'), "csv");
+        assert_eq!(kind(b"#!/usr/bin/env python3\n", b'3'), "py");
+        assert_eq!(kind(b"dear all, thank you\nfor this\nand that\n", b't'), "txt");
+    }
+}

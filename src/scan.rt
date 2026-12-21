@@ -8,6 +8,7 @@
 //! 5. **Rebuild**: rebuild files from their content where no record is left.
 
 use crate::carve::{self, Format};
+use crate::carve_text;
 use crate::content;
 use crate::disk::{Disk, Source};
 use crate::model::{Found, FsKind, Group, Health, Hint, Hints, Origin, Run, Sink, Volume};
@@ -521,21 +522,31 @@ fn sweep(session: &Session, src: &dyn Source) -> (Hints, Vec<(u64, Format)>) {
 /// Checks each sector of a chunk. `buf` has `LOOK` more bytes than the chunk.
 fn look(buf: &[u8], len: usize, start: u64, hints: &mut Hints, hits: &mut Vec<(u64, Format)>) {
     let mut at = 0usize;
+    // Whether the sector before was full of text, so that this one goes on with it.
+    let mut inside_text = false;
     while at < len {
         if at % 4096 == 0 && at + 4096 <= len && is_zero(&buf[at..at + 4096]) {
             at += 4096;
+            inside_text = false;
             continue;
         }
         let sector = &buf[at..at + LOOK];
+        let mut text = false;
         if !is_zero(&sector[..512]) {
             let off = start + at as u64;
-            if let Some(format) = carve::detect(sector) {
+            let format = carve::detect(sector);
+            let hint = sniff(sector);
+            text = carve_text::starts(sector) || (inside_text && carve_text::fills(sector));
+            if let Some(format) = format {
                 hits.push((off, format));
+            } else if text && !inside_text && hint.is_none() {
+                hits.push((off, Format::Text));
             }
-            if let Some(hint) = sniff(sector) {
+            if let Some(hint) = hint {
                 hints.push((hint, off));
             }
         }
+        inside_text = text && carve_text::fills(sector);
         at += 512;
     }
 }
@@ -601,6 +612,9 @@ fn rebuild(session: &Session, src: &dyn Source, sink: &Collector, hits: Vec<(u64
     // One whose blocks are a guess gets the content that starts in the same place, if that
     // checks out and is as long as the record says.
     let mut unsure: BTreeMap<u64, u32> = BTreeMap::new();
+    // The blocks of those in good health. Text in there is a part of them, such as the table at
+    // the end of a PDF.
+    let mut healthy: Vec<(u64, u64)> = Vec::new();
     for f in session.files().iter() {
         if f.origin == Origin::Live || f.codec != crate::model::Codec::Plain {
             continue;
@@ -608,11 +622,13 @@ fn rebuild(session: &Session, src: &dyn Source, sink: &Collector, hits: Vec<(u64
         if let Some(run) = f.runs.first() {
             if f.health == Health::Good {
                 known.insert(run.off);
+                healthy.extend(f.runs.iter().filter(|r| !r.is_hole()).map(|r| (r.off, r.len)));
             } else {
                 unsure.insert(run.off, f.id);
             }
         }
     }
+    let healthy = Ranges::build(healthy);
     let next = AtomicUsize::new(0);
     let claimed: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
     let made: Mutex<Vec<(u64, carve::Carved)>> = Mutex::new(Vec::new());
@@ -627,7 +643,11 @@ fn rebuild(session: &Session, src: &dyn Source, sink: &Collector, hits: Vec<(u64
                     }
                     session.done.fetch_add(1, Ordering::Relaxed);
                     let (off, format) = hits[i];
-                    if known.contains(&off) || used.contains(off) || within(&claimed, off) {
+                    if known.contains(&off)
+                        || used.contains(off)
+                        || within(&claimed, off)
+                        || (format == Format::Text && healthy.contains(off))
+                    {
                         continue;
                     }
                     if let Some(file) = carve::carve(src, format, off, size, &used) {
