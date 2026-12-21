@@ -85,6 +85,16 @@ fn fits(s: &Start, g: &Geometry) -> bool {
     g.grid.has(s.own) && g.grid.offset(s.own) == s.off
 }
 
+/// Whether a name is one that every camera gives to its folders in `DCIM`: a number from
+/// 100 to 999 and five letters, as the DCF standard says.
+pub fn camera_folder(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 8
+        && b[0] != b'0'
+        && b[..3].iter().all(|x| x.is_ascii_digit())
+        && b[3..].iter().all(|x| x.is_ascii_alphanumeric() || *x == b'_')
+}
+
 /// Reports the files of the folders, under those that lead to them.
 fn rebuild(tree: &mut Tree, starts: &[Start], sink: &mut dyn Sink) {
     let known: HashSet<u32> = starts.iter().map(|s| s.own).collect();
@@ -92,7 +102,8 @@ fn rebuild(tree: &mut Tree, starts: &[Start], sink: &mut dyn Sink) {
     // First the folders whose parent is gone. The others are read through theirs, which
     // has their name.
     for s in starts.iter().filter(|s| s.up == s.own || !known.contains(&s.up)) {
-        tree.add(s.own, format!("Lost folder {}", s.own));
+        let name = if s.up == 0 { tree.guess_name(s.own) } else { None };
+        tree.add(s.own, name.unwrap_or_else(|| format!("Lost folder {}", s.own)));
     }
     tree.collect(sink);
     // What is left has a parent that doesn't list it any more, or is in a circle.
@@ -173,9 +184,9 @@ mod tests {
         assert_eq!(
             names,
             [
-                "Lost folder 100/100CANON/IMG_0001.BIN",
-                "Lost folder 100/100CANON/IMG_0002.BIN",
-                "Lost folder 100/100CANON/IMG_0003.BIN",
+                "DCIM/100CANON/IMG_0001.BIN",
+                "DCIM/100CANON/IMG_0002.BIN",
+                "DCIM/100CANON/IMG_0003.BIN",
                 "Lost folder 5000/a letter.bin",
             ]
         );
@@ -187,6 +198,13 @@ mod tests {
         assert!(read(&src, get("IMG_0003.BIN")) == noise(3, 2500));
         // The third took the start of the second.
         assert!(get("IMG_0002.BIN").health != Health::Unknown);
+    }
+
+    #[test]
+    fn a_camera_folder_gets_its_name_back() {
+        assert!(camera_folder("100CANON") && camera_folder("999_ABC1") && camera_folder("101msdcf"));
+        assert!(!camera_folder("099CANON") && !camera_folder("100CANO") && !camera_folder("100 ANON"));
+        assert!(!camera_folder("10OCANON") && !camera_folder("CANON100"));
     }
 
     #[test]
