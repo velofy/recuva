@@ -1,0 +1,86 @@
+//! Works out where a lost NTFS volume started, from its records alone.
+//!
+//! A record says which cluster something is in, counted from the volume's start. If the thing
+//! itself is found on the disk and can be told apart from others of its kind, the
+//! difference is the start.
+
+use crate::disk::{read_vec, Source};
+use crate::ntfs_lost::Group;
+use crate::ntfs_mft::{main_stream, Map};
+use crate::ntfs_names as names;
+use crate::ntfs_record::{Record, INDEX};
+use crate::ntfs_tree::known_as;
+use crate::model::Run;
+use std::collections::{BTreeMap, HashMap};
+
+/// The most index blocks that are read to find a start.
+const MAX_BLOCKS: usize = 16384;
+
+/// Starts that follow from a file table's records of itself and of its copy.
+pub fn from_tables(groups: &[Group]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for group in groups.iter() {
+        for r in group.records.iter().filter(|r| r.number < 2) {
+            let titled = |title: &str| r.names.iter().any(|n| n.text == title);
+            // The first record is the table's own. The second is the copy's, and lies one record
+            // after the start of the table or of the copy.
+            let own = r.number == 0 && titled("$MFT");
+            if !own && !titled("$MFTMirr") {
+                continue;
+            }
+            if let Some(first) = main_stream(r).and_then(|s| s.runs.first()).filter(|run| !run.is_hole()) {
+                let begins = r.at.saturating_sub(r.number * r.size as u64);
+                if let Some(start) = begins.checked_sub(first.off.saturating_mul(group.cluster)) {
+                    out.push(start);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Starts that follow from index blocks: each names its directory, and the directory's record
+/// says which cluster it is in. The start that most blocks agree on comes first.
+pub fn from_indexes(src: &dyn Source, groups: &[Group], blocks: &[u64]) -> Vec<u64> {
+    let mut dirs: HashMap<u64, Vec<(Map, u64)>> = HashMap::new();
+    for group in groups.iter().filter(|g| g.cluster > 0) {
+        for r in group.records.iter() {
+            if let Some(map) = index_map(r, group.cluster) {
+                dirs.entry(known_as(r)).or_default().push((map, group.cluster));
+            }
+        }
+    }
+    let mut votes: BTreeMap<u64, u32> = BTreeMap::new();
+    let step = blocks.len().div_ceil(MAX_BLOCKS).max(1);
+    for at in blocks.iter().step_by(if dirs.is_empty() { usize::MAX } else { step }) {
+        let mut b = read_vec(src, *at, 4096);
+        let block = match names::block(&mut b) {
+            Some(block) => block,
+            None => continue,
+        };
+        for (map, cluster) in dirs.get(&block.owner).map_or(&[][..], |all| &all[..]) {
+            // A block smaller than a cluster is counted in sectors.
+            let unit = if *cluster > 4096 { 512 } else { *cluster };
+            if let Some(place) = block.vcn.checked_mul(unit).and_then(|off| map.place(off)) {
+                if let Some(start) = at.checked_sub(place) {
+                    *votes.entry(start).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut out: Vec<(u64, u32)> = votes.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.iter().take(16).map(|v| v.0).collect()
+}
+
+/// A directory's index as runs in bytes from the volume's start.
+fn index_map(r: &Record, cluster: u64) -> Option<Map> {
+    let index = r.streams.iter().find(|s| s.kind == INDEX && s.vcn == 0)?;
+    let bytes = |run: &Run| -> Run {
+        let len = run.len.saturating_mul(cluster);
+        if run.is_hole() { Run::hole(len) } else { Run::new(run.off.saturating_mul(cluster), len) }
+    };
+    Some(Map::new(index.runs.iter().map(bytes).collect()))
+}
