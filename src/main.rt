@@ -30,6 +30,7 @@ mod exfat;
 mod ext;
 mod ext_crc;
 mod ext_dir;
+mod ext_fast;
 mod ext_fs;
 mod ext_inode;
 mod ext_jbd;

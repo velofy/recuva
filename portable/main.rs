@@ -56,6 +56,8 @@ mod ext;
 mod ext_crc;
 #[path = "../src/ext_dir.rt"]
 mod ext_dir;
+#[path = "../src/ext_fast.rt"]
+mod ext_fast;
 #[path = "../src/ext_fs.rt"]
 mod ext_fs;
 #[path = "../src/ext_inode.rt"]
