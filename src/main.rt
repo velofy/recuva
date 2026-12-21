@@ -51,6 +51,7 @@ mod inflate;
 mod json;
 mod kernel;
 mod lznt1;
+mod lzvn;
 mod model;
 mod ntfs;
 mod ntfs_lost;

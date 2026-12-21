@@ -98,6 +98,8 @@ mod kernel {
 }
 #[path = "../src/lznt1.rt"]
 mod lznt1;
+#[path = "../src/lzvn.rt"]
+mod lzvn;
 #[path = "../src/model.rt"]
 mod model;
 #[path = "../src/ntfs.rt"]
