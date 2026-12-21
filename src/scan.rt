@@ -476,8 +476,11 @@ fn lost_volumes(src: &dyn Source, hints: &Hints, known: &[Volume]) -> Vec<Volume
             continue;
         }
         if let Some(mut v) = volume::probe(src, base, src.size() - base) {
-            v.lost = true;
-            out.push(v);
+            // A header can be a copy that leads back to a volume that was already read.
+            if !known.iter().chain(out.iter()).any(|k| k.base == v.base && k.fs == v.fs) {
+                v.lost = true;
+                out.push(v);
+            }
         }
         if out.len() >= 64 {
             break;
