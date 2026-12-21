@@ -1,0 +1,172 @@
+//! Turning HFS+ records into files.
+
+use crate::decmpfs;
+use crate::hfs_node::{layout, File, Fork, Header, Layout, Space, FIRST_USER, ROOT};
+use crate::hfs_records::{Records, DATA, RESOURCE};
+use crate::model::{push_run, Found, FsKind, Health, Origin, Run, Sink};
+use crate::text::hfs_time;
+use std::collections::HashMap;
+
+/// The folder where the content of hard links is.
+const LINKS: &str = "HFS+ Private Data";
+
+/// Finds the path of folders, and remembers it.
+pub struct Folders<'a> {
+    from: Vec<&'a Records>,
+    top: String,
+    known: HashMap<u32, String>,
+}
+
+impl<'a> Folders<'a> {
+    /// `from` has the places to look for a folder, best first. Every path starts with `top`.
+    pub fn new(from: Vec<&'a Records>, top: &str) -> Folders<'a> {
+        Folders { from, top: top.to_string(), known: HashMap::new() }
+    }
+
+    pub fn path(&mut self, id: u32) -> String {
+        let mut chain: Vec<(u32, String)> = Vec::new();
+        let mut at = id;
+        let mut path = loop {
+            if at <= ROOT {
+                break self.top.clone();
+            }
+            if let Some(p) = self.known.get(&at) {
+                break p.clone();
+            }
+            let step = self.from.iter().find_map(|r| r.folders.get(&at)).cloned();
+            match step {
+                Some((parent, name)) if chain.len() < 256 => {
+                    chain.push((at, name));
+                    at = parent;
+                }
+                _ => {
+                    let p = join(&self.top, &format!("Lost folder {}", at));
+                    self.known.insert(at, p.clone());
+                    break p;
+                }
+            }
+        };
+        while let Some((id, name)) = chain.pop() {
+            path = join(&path, &name);
+            self.known.insert(id, path.clone());
+        }
+        path
+    }
+}
+
+fn join(path: &str, name: &str) -> String {
+    if path.is_empty() { name.to_string() } else { format!("{}/{}", path, name) }
+}
+
+pub fn fork(space: &Space, records: &Records, id: u32, which: u8, fork: &Fork) -> Layout {
+    layout(space, fork, &|n| records.more(id, which, n))
+}
+
+/// The number that a hard link points to.
+pub fn link(f: &File) -> Option<u32> {
+    if &f.finder == b"hlnkhfs+" && f.link >= FIRST_USER { Some(f.link) } else { None }
+}
+
+/// The number of a file that hard links point to.
+fn linked(f: &File, private: Option<u32>) -> Option<u32> {
+    if Some(f.parent) != private {
+        return None;
+    }
+    f.name.strip_prefix("iNode").and_then(|n| n.parse::<u32>().ok())
+}
+
+/// Makes a file with the name of one record and the content of another. They differ for a
+/// hard link only.
+pub fn build(space: &Space, records: &Records, named: &File, f: &File, path: String, origin: Origin) -> Found {
+    let mut out = Found::new(named.name.clone(), path, f.data.size, FsKind::HfsPlus, origin);
+    out.created = hfs_time(f.created);
+    out.modified = hfs_time(f.modified);
+    let resource = fork(space, records, f.id, RESOURCE, &f.fork);
+    let attrs = records.attrs.get(&f.id);
+    let packed = attrs.and_then(|all| all.iter().find(|a| a.packed && !a.value.is_empty()));
+    if f.data.size == 0 {
+        if let Some(a) = packed {
+            if decmpfs::apply(&mut out, &a.value, resource.runs.clone()) {
+                if resource.missing > 0 {
+                    out.health = Health::Partial;
+                }
+                return out;
+            }
+        }
+        if f.fork.size > 0 {
+            // An old font or a custom icon has nothing but a resource fork.
+            out = Found { name: format!("{}.rsrc", named.name), size: f.fork.size, ext: "rsrc".to_string(), ..out };
+            out.runs = resource.runs;
+            if resource.missing > 0 {
+                out.health = Health::Partial;
+            }
+            return out;
+        }
+    }
+    let data = fork(space, records, f.id, DATA, &f.data);
+    out.runs = data.runs;
+    if data.missing > 0 {
+        out.health = if data.missing >= f.data.size { Health::Poor } else { Health::Partial };
+    }
+    out
+}
+
+/// The blocks that a file uses besides its content: they come after it in a live file's
+/// runs, where nothing reads them.
+fn extra(space: &Space, records: &Records, f: &File, have: &[Run]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    let resource = fork(space, records, f.id, RESOURCE, &f.fork);
+    let mut all = vec![resource];
+    for a in records.attrs.get(&f.id).into_iter().flatten() {
+        all.push(layout(space, &a.fork, &|_| None));
+    }
+    for run in all.iter().flat_map(|l| l.runs.iter()) {
+        if !run.is_hole() && !have.contains(run) {
+            push_run(&mut out, *run);
+        }
+    }
+    out
+}
+
+/// Reports the files that the catalog lists, and the volume's own.
+pub fn report_live(h: &Header, live: &Records, sink: &mut dyn Sink) {
+    let private = live.folders.iter().find(|(_, x)| x.0 == ROOT && x.1 == LINKS).map(|(id, _)| *id);
+    let mut targets: HashMap<u32, &File> = HashMap::new();
+    let mut used: HashMap<u32, u32> = HashMap::new();
+    for (_, f) in live.files.iter() {
+        if let Some(n) = linked(f, private) {
+            targets.insert(n, f);
+        }
+        if let Some(n) = link(f) {
+            *used.entry(n).or_insert(0) += 1;
+        }
+    }
+    let mut folders = Folders::new(vec![live], "");
+    for (_, f) in live.files.iter() {
+        if linked(f, private).is_some_and(|n| used.contains_key(&n)) {
+            continue;
+        }
+        let content = match link(f) {
+            Some(n) => targets.get(&n).copied().unwrap_or(f),
+            None => f,
+        };
+        let mut file = build(&h.space, live, f, content, folders.path(f.parent), Origin::Live);
+        let more = extra(&h.space, live, content, &file.runs);
+        file.runs.extend_from_slice(&more);
+        sink.emit(file);
+    }
+    let own = [
+        ("allocation", 6u32, &h.allocation),
+        ("extents", 3, &h.extents),
+        ("catalog", 4, &h.catalog),
+        ("attributes", 8, &h.attributes),
+        ("startup", 7, &h.startup),
+    ];
+    for (name, id, part) in own {
+        if part.blocks > 0 {
+            let mut file = Found::new(name.to_string(), "HFS+ volume files".to_string(), part.size, FsKind::HfsPlus, Origin::Live);
+            file.runs = fork(&h.space, live, id, DATA, part).runs;
+            sink.emit(file);
+        }
+    }
+}

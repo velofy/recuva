@@ -185,7 +185,7 @@ impl Records {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::hfs_node::forge;
 

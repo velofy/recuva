@@ -46,6 +46,7 @@ mod fat_space;
 mod fat_table;
 mod fat_tree;
 mod hfs;
+mod hfs_files;
 mod hfs_node;
 mod hfs_records;
 mod http;
