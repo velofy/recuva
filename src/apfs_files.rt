@@ -1,0 +1,207 @@
+//! Turning APFS records into files: their folders, and where their content is.
+
+use crate::apfs_node::Place;
+use crate::apfs_records::{Extent, Inode, Records, ROOT};
+use crate::model::{push_run, Found, FsKind, Origin, Run};
+use std::collections::{BTreeMap, HashMap};
+
+/// Finds the path of folders, and remembers it.
+pub struct Folders<'a> {
+    /// Where to look for a folder, best first.
+    from: Vec<&'a Records>,
+    /// What every path starts with.
+    top: String,
+    known: HashMap<u64, String>,
+}
+
+impl<'a> Folders<'a> {
+    pub fn new(from: Vec<&'a Records>, top: &str) -> Folders<'a> {
+        Folders { from, top: top.to_string(), known: HashMap::new() }
+    }
+
+    fn step(&self, id: u64) -> Option<(u64, String)> {
+        for records in self.from.iter() {
+            if let Some(n) = records.names_of(id).first() {
+                return Some((n.parent, n.name.clone()));
+            }
+            for i in records.inodes_of(id).iter() {
+                if i.is_dir() && !i.name.is_empty() {
+                    return Some((i.parent, i.name.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// The path of a folder. One that no record names becomes `Lost folder <id>`.
+    pub fn path(&mut self, id: u64) -> String {
+        let mut chain: Vec<(u64, String)> = Vec::new();
+        let mut at = id;
+        let mut path = loop {
+            if at <= ROOT {
+                break self.top.clone();
+            }
+            if let Some(p) = self.known.get(&at) {
+                break p.clone();
+            }
+            match self.step(at) {
+                Some((parent, name)) if chain.len() < 256 => {
+                    chain.push((at, name));
+                    at = parent;
+                }
+                _ => {
+                    let p = join(&self.top, &format!("Lost folder {}", at));
+                    self.known.insert(at, p.clone());
+                    break p;
+                }
+            }
+        };
+        while let Some((id, name)) = chain.pop() {
+            path = join(&path, &name);
+            self.known.insert(id, path.clone());
+        }
+        path
+    }
+}
+
+pub fn join(path: &str, name: &str) -> String {
+    if path.is_empty() { name.to_string() } else { format!("{}/{}", path, name) }
+}
+
+/// Where a stream's bytes are, and how many of them no record places.
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    pub runs: Vec<Run>,
+    pub missing: u64,
+}
+
+/// Puts a piece of a stream where no better one is yet.
+fn paint(map: &mut BTreeMap<u64, (u64, Run)>, from: u64, to: u64, run: Run) {
+    let mut at = from;
+    if let Some((_, (end, _))) = map.range(..=at).next_back() {
+        at = at.max(*end);
+    }
+    while at < to {
+        let next = map.range(at..to).next().map(|(s, piece)| (*s, piece.0));
+        let (stop, resume) = next.unwrap_or((to, to));
+        if stop > at {
+            let off = if run.is_hole() { run.off } else { run.off + (at - from) };
+            map.insert(at, (stop, Run::new(off, stop - at)));
+        }
+        at = resume;
+    }
+}
+
+/// Lays out the first `size` bytes of a stream as they were at transaction `xid`. The
+/// extents may come from many versions of the tree. Where they disagree, the version that
+/// was current at `xid` wins, and then the ones nearest to it.
+pub fn layout(place: &Place, extents: &[Extent], size: u64, xid: u64) -> Layout {
+    let size = size.div_ceil(place.block).saturating_mul(place.block);
+    let mut order: Vec<(bool, u64, usize)> = Vec::with_capacity(extents.len());
+    for (i, e) in extents.iter().enumerate() {
+        order.push((e.xid > xid, e.xid.abs_diff(xid), i));
+    }
+    order.sort();
+    let mut map: BTreeMap<u64, (u64, Run)> = BTreeMap::new();
+    for (_, _, i) in order.iter() {
+        let e = &extents[*i];
+        let to = e.at.saturating_add(e.len).min(size);
+        if e.at >= to {
+            continue;
+        }
+        if e.block == 0 {
+            paint(&mut map, e.at, to, Run::hole(to - e.at));
+            continue;
+        }
+        let end = e.block.saturating_add((to - e.at).div_ceil(place.block));
+        if let Some(off) = place.offset(e.block) {
+            if end <= place.blocks {
+                paint(&mut map, e.at, to, Run::new(off, to - e.at));
+            }
+        }
+    }
+    let mut out = Layout::default();
+    let mut at = 0u64;
+    for (from, (to, run)) in map.iter() {
+        if *from > at {
+            out.missing += *from - at;
+            push_run(&mut out.runs, Run::hole(*from - at));
+        }
+        push_run(&mut out.runs, *run);
+        at = *to;
+    }
+    if size > at {
+        out.missing += size - at;
+        push_run(&mut out.runs, Run::hole(size - at));
+    }
+    out
+}
+
+fn seconds(ns: u64) -> i64 {
+    (ns / 1_000_000_000) as i64
+}
+
+/// Makes the file that an inode describes, under the given name.
+pub fn build(place: &Place, records: &Records, i: &Inode, name: &str, path: String, origin: Origin) -> (Found, Layout) {
+    let mut file = Found::new(name.to_string(), path, i.size, FsKind::Apfs, origin);
+    file.created = seconds(i.created);
+    file.modified = seconds(i.modified);
+    let at = layout(place, records.extents_of(i.stream), i.size, i.xid);
+    file.runs = at.runs.clone();
+    (file, at)
+}
+
+/// Every name that a file has: a hard link gives it more than one.
+pub fn names(records: &Records, i: &Inode) -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = Vec::new();
+    for n in records.names_of(i.id).iter() {
+        if !out.iter().any(|x| x.0 == n.parent && x.1 == n.name) {
+            out.push((n.parent, n.name.clone()));
+        }
+    }
+    if out.is_empty() {
+        let name = if i.name.is_empty() { format!("File {}", i.id) } else { i.name.clone() };
+        out.push((i.parent, name));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e(at: u64, blocks: u64, block: u64, xid: u64) -> Extent {
+        Extent { stream: 1, at: at * 4096, len: blocks * 4096, block, xid }
+    }
+
+    #[test]
+    fn lays_out_the_version_that_was_asked_for() {
+        let place = Place { base: 100, block: 4096, blocks: 1000 };
+        let all = [e(0, 4, 10, 5), e(0, 2, 50, 8), e(4, 2, 14, 5), e(8, 1, 0, 5), e(9, 9, 995, 5)];
+        let old = layout(&place, &all, 9 * 4096 - 5, 6);
+        assert_eq!(old.missing, 2 * 4096);
+        assert_eq!(old.runs, vec![Run::new(100 + 10 * 4096, 6 * 4096), Run::hole(3 * 4096)]);
+        let new = layout(&place, &all, 3 * 4096, 8);
+        assert_eq!(new.missing, 0);
+        assert_eq!(new.runs, vec![Run::new(100 + 50 * 4096, 2 * 4096), Run::new(100 + 12 * 4096, 4096)]);
+        // The last extent runs past the end of the container.
+        assert_eq!(layout(&place, &all[4..], 20 * 4096, 9).missing, 20 * 4096);
+    }
+
+    #[test]
+    fn a_cycle_of_folders_ends() {
+        let mut r = Records::new();
+        for (id, parent) in [(20u64, 21u64), (21, 20), (22, 2), (23, 99)] {
+            let (_, v) = crate::apfs_records::forge::inode(id, parent, id, 0x41ED, 0, &format!("d{}", id));
+            let mut b = crate::apfs_node::forge::node(&[((id | (3 << 60)).to_le_bytes().to_vec(), v)], 0, false, false);
+            crate::apfs_node::forge::seal(&mut b, 9, 1, 3, 14);
+            r.add(&b);
+        }
+        r.sort();
+        let mut f = Folders::new(vec![&r], "Disk");
+        assert!(f.path(20).starts_with("Disk/Lost folder"));
+        assert_eq!(f.path(22), "Disk/d22");
+        assert_eq!(f.path(23), "Disk/Lost folder 99/d23");
+        assert_eq!(f.path(2), "Disk");
+    }
+}
