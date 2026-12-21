@@ -2,21 +2,35 @@
 
 use crate::carve::Carved;
 use crate::disk::Source;
+use crate::gzip;
 use crate::ranges::Ranges;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Todo,
+    /// GZ and TGZ.
+    Gzip,
 }
 
-pub fn detect(_sector: &[u8]) -> Option<Kind> {
-    None
+pub fn detect(sector: &[u8]) -> Option<Kind> {
+    if sector.len() < 512 {
+        return None;
+    }
+    // One look at the first byte or two ends most calls.
+    match sector[0] {
+        0x1F if gzip::starts(sector) => Some(Kind::Gzip),
+        _ => None,
+    }
 }
 
-pub fn carve(_src: &dyn Source, _kind: Kind, _off: u64, _end: u64, _used: &Ranges) -> Option<Carved> {
-    None
+pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    match kind {
+        Kind::Gzip => gzip::carve(src, off, end, used),
+    }
 }
 
-pub fn agrees(_ext: &str, _head: &[u8]) -> Option<bool> {
-    None
+pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
+    match ext {
+        "gz" | "tgz" => Some(head.starts_with(&[0x1F, 0x8B])),
+        _ => None,
+    }
 }

@@ -1,0 +1,564 @@
+//! DEFLATE (RFC 1951) as a stream: checks compressed data of any size without keeping it, says
+//! where it breaks, and can stop at any byte and go on from there with other data.
+//!
+//! `inflate.rt` is for data that is in memory.
+
+use crate::crc32;
+use crate::join::{strangeness, Gaps, Rules};
+use crate::kernel::le64;
+use crate::tape::{whole_blocks, Window};
+
+/// How far back a copy can reach.
+const REACH: usize = 32 * 1024;
+/// How many blocks before a break a gap can start.
+const EDGES: u64 = 32;
+const ROOM: usize = 2 * REACH + 512;
+/// The order in which a block lists the lengths of the codes for lengths.
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    /// There is more.
+    Open,
+    /// The last block is over.
+    Done,
+    /// This isn't DEFLATE data.
+    Broken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    None,
+    Stored(u32),
+    Coded,
+}
+
+/// A table that gives a code's symbol from the next `bits` bits: the symbol times 16, plus the
+/// code's length, or 0 if there is no such code.
+#[derive(Clone)]
+struct Codes {
+    bits: u32,
+    table: Vec<u16>,
+}
+
+impl Codes {
+    /// Builds the table from each symbol's code length. `None` if the lengths can't be a code.
+    fn build(lengths: &[u8]) -> Option<Codes> {
+        let mut count = [0u32; 16];
+        for n in lengths.iter() {
+            count[*n as usize] += 1;
+        }
+        count[0] = 0;
+        let bits = (1..16).rev().find(|n| count[*n] > 0).unwrap_or(1) as u32;
+        let mut left = 1i64;
+        let mut next = [0u32; 16];
+        let mut code = 0u32;
+        for n in 1..16 {
+            code = (code + count[n - 1]) << 1;
+            next[n] = code;
+            left = left * 2 - count[n] as i64;
+            if left < 0 {
+                return None;
+            }
+        }
+        // A code may have a gap only if it has one symbol, or none.
+        if left > 0 && count.iter().sum::<u32>() > 1 {
+            return None;
+        }
+        let mut table = vec![0u16; 1 << bits];
+        for (symbol, n) in lengths.iter().enumerate() {
+            if *n == 0 {
+                continue;
+            }
+            let n = *n as u32;
+            // Codes start with their first bit, and the data with its lowest.
+            let mut at = (next[n as usize].reverse_bits() >> (32 - n)) as usize;
+            next[n as usize] += 1;
+            while at < table.len() {
+                table[at] = (symbol as u16) << 4 | n as u16;
+                at += 1 << n;
+            }
+        }
+        Some(Codes { bits, table })
+    }
+
+    fn find(&self, bits: u64) -> (usize, u32) {
+        let x = self.table[(bits & ((1u64 << self.bits) - 1)) as usize];
+        ((x >> 4) as usize, (x & 15) as u32)
+    }
+}
+
+#[derive(Clone)]
+pub struct Stream {
+    /// The next byte to take from the tape, and the bits that were taken and not used.
+    at: u64,
+    bits: u64,
+    held: u32,
+    block: Block,
+    last: bool,
+    letters: Codes,
+    distances: Codes,
+    /// The last output, for copies. `done` of `made` bytes are in the CRC.
+    room: Vec<u8>,
+    made: usize,
+    done: usize,
+    crc: u32,
+    /// The size of the output so far.
+    pub size: u64,
+    pub state: State,
+    /// How many blocks were opened, without those with the fixed codes.
+    blocks: u32,
+}
+
+impl Stream {
+    /// A stream that starts at `at` on the tape.
+    pub fn new(at: u64) -> Stream {
+        let none = Codes { bits: 1, table: vec![0, 0] };
+        Stream {
+            at,
+            bits: 0,
+            held: 0,
+            block: Block::None,
+            last: false,
+            letters: none.clone(),
+            distances: none,
+            room: vec![0u8; ROOM],
+            made: 0,
+            done: 0,
+            crc: 0,
+            size: 0,
+            state: State::Open,
+            blocks: 0,
+        }
+    }
+
+    /// The first byte after the stream, once it is done.
+    pub fn end(&self) -> u64 {
+        self.at - (self.held / 8) as u64
+    }
+
+    /// The CRC-32 of the output so far.
+    pub fn crc(&self) -> u32 {
+        crc32::update(self.crc, &self.room[self.done..self.made])
+    }
+
+    /// Fills up the bits to at least 48.
+    fn fill(&mut self, b: &[u8], i: &mut usize) {
+        if self.held < 48 {
+            self.bits |= le64(b, *i) << self.held;
+            let n = (63 - self.held) / 8;
+            *i += n as usize;
+            self.held += n * 8;
+        }
+    }
+
+    fn take(&mut self, n: u32) -> u32 {
+        let x = self.bits & ((1u64 << n) - 1);
+        self.bits >>= n;
+        self.held -= n;
+        x as u32
+    }
+
+    /// Reads up to about `until` on the tape. Adds the output to `out`, if it is given.
+    pub fn run(&mut self, w: &mut Window, until: u64, out: &mut Option<Vec<u8>>) -> State {
+        if self.state == State::Open {
+            self.state = self.go(w, until, out);
+        }
+        self.state
+    }
+
+    fn go(&mut self, w: &mut Window, until: u64, out: &mut Option<Vec<u8>>) -> State {
+        while self.at < until {
+            let want = (until - self.at).clamp(8, 32 * 1024) as usize;
+            if self.at > w.len() {
+                return State::Broken;
+            }
+            // Give back the whole bytes that no symbol used yet.
+            self.at -= (self.held / 8) as u64;
+            self.held %= 8;
+            self.bits &= (1 << self.held) - 1;
+            let mut i = 0usize;
+            // A block's header may take 300 bytes, and a symbol eight.
+            let b = w.at(self.at, want + 1024);
+            let state = self.part(b, &mut i, want, out);
+            self.at += i as u64;
+            if state != State::Open {
+                self.flush(out);
+                return if self.end() > w.len() { State::Broken } else { state };
+            }
+        }
+        State::Open
+    }
+
+    /// Reads the blocks in `b` until `want` bytes of it are used.
+    fn part(&mut self, b: &[u8], i: &mut usize, want: usize, out: &mut Option<Vec<u8>>) -> State {
+        while *i < want {
+            match self.block {
+                Block::None => {
+                    if self.last {
+                        return State::Done;
+                    }
+                    if !self.open(b, i) {
+                        return State::Broken;
+                    }
+                }
+                Block::Stored(left) => {
+                    // The bits that were taken go back.
+                    *i -= (self.held / 8) as usize;
+                    self.held = 0;
+                    self.bits = 0;
+                    let n = (left as usize).min(want.saturating_sub(*i)).min(ROOM - self.made);
+                    self.room[self.made..self.made + n].copy_from_slice(&b[*i..*i + n]);
+                    self.made += n;
+                    self.size += n as u64;
+                    *i += n;
+                    self.block = if n as u32 == left { Block::None } else { Block::Stored(left - n as u32) };
+                    if self.made == ROOM {
+                        self.flush(out);
+                    }
+                }
+                Block::Coded => {
+                    if !self.symbols(b, i, want) {
+                        return State::Broken;
+                    }
+                    if self.made > ROOM - 300 {
+                        self.flush(out);
+                    }
+                }
+            }
+        }
+        if self.block == Block::None && self.last { State::Done } else { State::Open }
+    }
+
+    /// Reads a block's header.
+    fn open(&mut self, b: &[u8], i: &mut usize) -> bool {
+        self.fill(b, i);
+        self.last = self.take(1) == 1;
+        let kind = self.take(2);
+        // Garbage opens blocks with the fixed codes easily, and the others hardly ever.
+        self.blocks += (kind != 1) as u32;
+        match kind {
+            0 => {
+                self.take(self.held % 8);
+                self.fill(b, i);
+                let (n, not) = (self.take(16), self.take(16));
+                self.block = if n == 0 { Block::None } else { Block::Stored(n) };
+                n == !not & 0xFFFF
+            }
+            1 => {
+                let mut lengths = [8u8; 288];
+                for n in lengths[144..256].iter_mut() {
+                    *n = 9;
+                }
+                for n in lengths[256..280].iter_mut() {
+                    *n = 7;
+                }
+                self.codes(&lengths, &[5; 32])
+            }
+            2 => self.lists(b, i),
+            _ => false,
+        }
+    }
+
+    fn codes(&mut self, letters: &[u8], distances: &[u8]) -> bool {
+        match (Codes::build(letters), Codes::build(distances)) {
+            (Some(l), Some(d)) => {
+                self.letters = l;
+                self.distances = d;
+                self.block = Block::Coded;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Reads the two codes of a block, which are themselves coded.
+    fn lists(&mut self, b: &[u8], i: &mut usize) -> bool {
+        self.fill(b, i);
+        let (letters, distances, count) = (self.take(5) as usize + 257, self.take(5) as usize + 1, self.take(4) as usize + 4);
+        if letters > 286 || distances > 30 {
+            return false;
+        }
+        let mut short = [0u8; 19];
+        for at in ORDER[..count].iter() {
+            self.fill(b, i);
+            short[*at as usize] = self.take(3) as u8;
+        }
+        let code = match Codes::build(&short) {
+            Some(code) => code,
+            None => return false,
+        };
+        let mut all = [0u8; 320];
+        let mut n = 0usize;
+        while n < letters + distances {
+            self.fill(b, i);
+            let (symbol, len) = code.find(self.bits);
+            if len == 0 {
+                return false;
+            }
+            self.take(len);
+            let (value, times) = match symbol {
+                16 if n == 0 => return false,
+                16 => (all[n - 1], 3 + self.take(2)),
+                17 => (0, 3 + self.take(3)),
+                18 => (0, 11 + self.take(7)),
+                _ => (symbol as u8, 1),
+            };
+            if n + times as usize > letters + distances {
+                return false;
+            }
+            for _ in 0..times {
+                all[n] = value;
+                n += 1;
+            }
+        }
+        // A block needs its end mark.
+        all[256] > 0 && self.codes(&all[..letters], &all[letters..letters + distances])
+    }
+
+    /// Reads symbols until the block ends, the input is used or the room is full.
+    fn symbols(&mut self, b: &[u8], i: &mut usize, want: usize) -> bool {
+        while *i < want && self.made <= ROOM - 300 {
+            self.fill(b, i);
+            let (symbol, len) = self.letters.find(self.bits);
+            if len == 0 {
+                return false;
+            }
+            self.take(len);
+            if symbol < 256 {
+                self.room[self.made] = symbol as u8;
+                self.made += 1;
+                self.size += 1;
+                continue;
+            }
+            if symbol == 256 {
+                self.block = Block::None;
+                return true;
+            }
+            let len = match symbol {
+                257..=264 => symbol - 254,
+                265..=284 => {
+                    let extra = (symbol - 261) / 4;
+                    let base = 3 + ((4 + (symbol - 261) % 4) << extra);
+                    base + self.take(extra as u32) as usize
+                }
+                285 => 258,
+                _ => return false,
+            };
+            let (symbol, bits) = self.distances.find(self.bits);
+            if bits == 0 || symbol > 29 {
+                return false;
+            }
+            self.take(bits);
+            let back = if symbol < 4 {
+                symbol + 1
+            } else {
+                let extra = symbol / 2 - 1;
+                1 + ((2 + symbol % 2) << extra) + self.take(extra as u32) as usize
+            };
+            if back as u64 > self.size || back > self.made {
+                return false;
+            }
+            for _ in 0..len {
+                self.room[self.made] = self.room[self.made - back];
+                self.made += 1;
+            }
+            self.size += len as u64;
+        }
+        true
+    }
+
+    /// Takes the new output into the CRC, and keeps what copies may still need.
+    fn flush(&mut self, out: &mut Option<Vec<u8>>) {
+        self.crc = crc32::update(self.crc, &self.room[self.done..self.made]);
+        if let Some(out) = out {
+            out.extend_from_slice(&self.room[self.done..self.made]);
+        }
+        if self.made > REACH {
+            let from = self.made - REACH;
+            self.room.copy_within(from..self.made, 0);
+            self.made = REACH;
+        }
+        self.done = self.made;
+    }
+}
+
+/// Finds the gap in a stream that starts at `from` and breaks, or ends with data that `check`
+/// refuses. Garbage passes for symbols until its block ends, so the gap can start well before the
+/// break: tries each block's edge there, last one first. `known` is the gap's size, if it is known.
+pub fn mend(w: &Window, from: u64, known: Option<u64>, rules: &Rules, check: &dyn Fn(&Stream, &mut Window) -> bool) -> Option<(u64, u64)> {
+    let mut whole = Window::new(w.tape.clone());
+    let mut stream = Stream::new(from);
+    while stream.run(&mut whole, stream.at + (1 << 20), &mut None) == State::Open {}
+    let end = stream.at;
+    // Go there again, and keep a copy of the stream at each edge on the way.
+    let first = whole_blocks(from + 1, 0, 4096).max((end - end % 4096).saturating_sub(EDGES * 4096));
+    let mut copies: Vec<(u64, Stream)> = Vec::new();
+    let mut stream = Stream::new(from);
+    let mut edge = first;
+    while edge <= end {
+        // A block's header is up to 300 bytes long.
+        if edge > from + 512 && stream.run(&mut whole, edge - 512, &mut None) != State::Open {
+            break;
+        }
+        copies.push((edge, stream.clone()));
+        edge += 4096;
+    }
+    // How far the stream goes on over a gap: how many blocks open, or `None` at once if all of it fits.
+    let goes_on = |copy: &(u64, Stream), gap: u64| -> Option<u32> {
+        let mut w = Window::narrow(w.tape.cut(copy.0, gap));
+        let mut stream = copy.1.clone();
+        let blocks = stream.blocks;
+        let mut step = 4096u64;
+        while stream.run(&mut w, stream.at + step, &mut None) == State::Open {
+            step = (step * 2).min(1 << 20);
+        }
+        if stream.state == State::Done && check(&stream, &mut w) { None } else { Some(stream.blocks - blocks) }
+    };
+    if let Some(gap) = known {
+        return copies.iter().rev().find(|c| goes_on(c, gap).is_none()).map(|c| (c.0, gap));
+    }
+    let last = copies.last()?.0;
+    let mut close: Vec<(u32, u64, u64)> = Vec::new();
+    // The more there is to win, the further the search goes.
+    let reach = rules.reach.min((64 * (end - from)).max(4 << 20));
+    let mut gaps = Gaps::new(&w.tape, last, last, 4096, reach, rules.used);
+    while let Some(gap) = gaps.next(rules.used) {
+        // Most gaps are small, so try more edges for those.
+        let edges = if gap < 8 << 20 { EDGES as usize } else { 4 };
+        for copy in copies.iter().rev().take(edges) {
+            match goes_on(copy, gap) {
+                None => return Some((copy.0, gap)),
+                Some(n) if n > 2 => close.push((n, copy.0, gap)),
+                _ => {}
+            }
+        }
+    }
+    // More blocks fit than garbage could have, so there is another gap further on. The stream falls
+    // in step again after a few blocks of garbage, and also in other compressed files, but not for
+    // as long.
+    let most = close.iter().map(|c| c.0).max()?;
+    let close: Vec<(u64, u64)> = close.iter().filter(|c| c.0 + 1 >= most).map(|c| (c.1, c.2)).collect();
+    least_strange(w, &close, rules)
+}
+
+/// Of places that are all possible, finds the one that takes in the fewest foreign blocks, and then
+/// the one that leaves out the least.
+fn least_strange(w: &Window, close: &[(u64, u64)], rules: &Rules) -> Option<(u64, u64)> {
+    let first = close.iter().map(|c| c.0).min()?;
+    let soonest = close.iter().map(|c| c.0 + c.1).min()?;
+    let before = strangeness(&w.tape, first, close.iter().map(|c| c.0).max()?, first, rules.used);
+    let after = strangeness(&w.tape, soonest, close.iter().map(|c| c.0 + c.1).max()?, first, rules.used);
+    let cost = |c: &(u64, u64)| -> i64 {
+        let (n, k) = (((c.0 - first) / 4096) as usize, ((c.0 + c.1 - soonest) / 4096) as usize);
+        before[..n].iter().sum::<i64>() + after[k..].iter().sum::<i64>() + 10 * (before.len() - n + k) as i64
+    };
+    close.iter().min_by_key(|c| cost(c)).copied()
+}
+
+/// Reads a stream of a small file into memory: at most `most` bytes.
+pub fn read(w: &mut Window, at: u64, most: usize) -> Option<Vec<u8>> {
+    let mut stream = Stream::new(at);
+    let mut out = Some(Vec::new());
+    loop {
+        match stream.run(w, stream.at + 4096, &mut out) {
+            State::Open if stream.size <= most as u64 => {}
+            State::Done => return out,
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::tape::Tape;
+
+    /// The squares of 0 to 119 with a comma after each, as zlib writes them at its best level: one
+    /// block with codes of its own.
+    pub const SQUARES: [u8; 279] = [
+        0x25, 0x91, 0xC9, 0x01, 0xC4, 0x30, 0x08, 0x03, 0x1B, 0xE2, 0x61, 0x0E, 0x83, 0xE9, 0xBF, 0xB1,
+        0x1D, 0x65, 0x5F, 0x26, 0x41, 0xC0, 0x20, 0x8E, 0xB9, 0x95, 0xAD, 0x79, 0x5B, 0x5C, 0xCB, 0xB6,
+        0x5A, 0xEB, 0xB2, 0xE7, 0xE6, 0xE7, 0x98, 0x07, 0x6F, 0x15, 0x59, 0x14, 0x8B, 0x04, 0x4D, 0x5C,
+        0xDE, 0xB7, 0x96, 0x51, 0xE8, 0xA9, 0x46, 0x57, 0xC5, 0xFB, 0xCA, 0x6E, 0xAC, 0xDD, 0x69, 0x6B,
+        0x74, 0xCD, 0x3B, 0x7C, 0x0F, 0xFF, 0x1F, 0xF9, 0x45, 0xB7, 0xAD, 0xBE, 0x14, 0xFA, 0xA1, 0x83,
+        0x3B, 0xAD, 0x5C, 0x3D, 0x3D, 0x68, 0xEE, 0xA9, 0x29, 0xA5, 0x71, 0x57, 0x73, 0x5B, 0x00, 0x2D,
+        0x92, 0x81, 0xC8, 0x5F, 0x89, 0x01, 0xC2, 0x38, 0xA2, 0x70, 0x11, 0xC7, 0x59, 0x8B, 0x3C, 0x65,
+        0x51, 0xC7, 0x21, 0xA3, 0x22, 0x5A, 0xD1, 0xE8, 0xDF, 0x53, 0x76, 0xD1, 0xA5, 0x2A, 0x92, 0xFE,
+        0x82, 0x86, 0x3C, 0xE9, 0x97, 0x45, 0xE7, 0xD4, 0x8C, 0x1C, 0xA6, 0xE5, 0x63, 0x6E, 0x2E, 0x04,
+        0x75, 0x60, 0x29, 0x51, 0x55, 0xC2, 0x57, 0x05, 0x69, 0x35, 0xCC, 0x35, 0xDA, 0x56, 0x6B, 0xDC,
+        0xC3, 0x3E, 0xD7, 0xB5, 0x70, 0x6A, 0x63, 0x32, 0x76, 0xB5, 0xF3, 0x1D, 0x45, 0xCB, 0xBF, 0x3E,
+        0x64, 0xA9, 0x72, 0xDC, 0xA4, 0xA2, 0x2F, 0xB5, 0x3D, 0x74, 0xE9, 0x47, 0xBF, 0x39, 0x57, 0xE6,
+        0x50, 0x31, 0xCC, 0xB4, 0xB9, 0xCC, 0x9D, 0x81, 0x60, 0x16, 0x96, 0x27, 0xEB, 0x5F, 0xC0, 0xF7,
+        0x4A, 0xB7, 0x68, 0x98, 0xDF, 0x83, 0x7E, 0xB5, 0x07, 0x0A, 0x22, 0x28, 0x71, 0x93, 0x2D, 0xF7,
+        0x9D, 0xEF, 0x56, 0x32, 0xEB, 0xC4, 0x17, 0xD7, 0x91, 0xC1, 0x8D, 0x02, 0x9B, 0x11, 0xBB, 0xAB,
+        0xCE, 0x3D, 0x52, 0x71, 0xC9, 0x47, 0x6F, 0x59, 0xEA, 0x4F, 0xEE, 0xC6, 0xFF, 0xD2, 0x29, 0xCF,
+        0xE3, 0xCA, 0xFE, 0x18, 0x5D, 0x22, 0xF6, 0x3B, 0xCA, 0x77, 0x9F, 0xAC, 0xFB, 0x1D, 0x48, 0x57,
+        0xCB, 0xD5, 0x01, 0xCB, 0xD9, 0xE8, 0x07
+    ];
+
+    pub fn squares() -> String {
+        (0..120).map(|i| format!("{},", i * i)).collect()
+    }
+
+    /// Writes `data` as stored blocks of `n` bytes.
+    pub fn stored(data: &[u8], n: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let count = data.len().div_ceil(n);
+        for (i, part) in data.chunks(n).enumerate() {
+            out.push((i + 1 == count) as u8);
+            out.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(!(part.len() as u16)).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    fn unpack(data: &[u8]) -> Option<Vec<u8>> {
+        let src = Memory { data: data.to_vec() };
+        read(&mut Window::new(Tape::new(&src, 0, data.len() as u64)), 0, 1 << 20)
+    }
+
+    #[test]
+    fn stored_and_fixed_blocks() {
+        let text = squares();
+        assert_eq!(unpack(&stored(text.as_bytes(), 700)).unwrap(), text.as_bytes());
+        // `a` and a copy of 11 more from the byte before, with the fixed codes.
+        assert_eq!(unpack(&[0x4B, 0x4C, 0x44, 0, 0]).unwrap(), b"aaaaaaaaaaaa");
+        assert!(unpack(&[0x07]).is_none());
+        assert!(unpack(&[]).is_none());
+    }
+
+    #[test]
+    fn a_block_with_its_own_codes() {
+        assert_eq!(unpack(&SQUARES).unwrap(), squares().as_bytes());
+        let src = Memory { data: SQUARES.to_vec() };
+        let mut w = Window::new(Tape::new(&src, 0, SQUARES.len() as u64));
+        let mut stream = Stream::new(0);
+        assert_eq!(stream.run(&mut w, 1 << 20, &mut None), State::Done);
+        assert_eq!((stream.end(), stream.size), (SQUARES.len() as u64, squares().len() as u64));
+        assert_eq!(stream.crc(), crc32::update(0, squares().as_bytes()));
+        // Damage in any byte changes the result, and none makes it panic.
+        for i in 0..SQUARES.len() {
+            let mut data = SQUARES.to_vec();
+            data[i] ^= 0x55;
+            assert_ne!(unpack(&data).as_deref(), Some(squares().as_bytes()));
+        }
+    }
+
+    #[test]
+    fn a_copy_of_the_stream_goes_on() {
+        let text = squares().repeat(300);
+        let file = stored(text.as_bytes(), 50_000);
+        let src = Memory { data: file.clone() };
+        let mut w = Window::new(Tape::new(&src, 0, file.len() as u64));
+        let mut first = Stream::new(0);
+        assert_eq!(first.run(&mut w, 70_000, &mut None), State::Open);
+        let mut second = first.clone();
+        for stream in [&mut first, &mut second] {
+            assert_eq!(stream.run(&mut w, u64::MAX, &mut None), State::Done);
+            assert_eq!(stream.crc(), crc32::update(0, text.as_bytes()));
+        }
+    }
+}

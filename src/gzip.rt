@@ -1,0 +1,135 @@
+//! GZ files (RFC 1952): DEFLATE streams, each with its content's CRC and size after it.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::flate::{self, State, Stream};
+use crate::join::{made, title, Path, Rules};
+use crate::kernel::{le16, le32, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+
+pub fn starts(b: &[u8]) -> bool {
+    b.starts_with(&[0x1F, 0x8B, 8]) && b[3] & 0xE0 == 0 && matches!(b[8], 0 | 2 | 4) && (b[9] < 14 || b[9] == 255)
+}
+
+/// The size of a member's header, and the name in it.
+fn header(w: &mut Window, at: u64) -> (u64, String) {
+    let b = w.at(at, 4096);
+    let flags = b[3];
+    let mut n = 10usize;
+    let mut name = String::new();
+    if flags & 4 != 0 {
+        n += 2 + le16(b, n) as usize;
+    }
+    for bit in [8u8, 16] {
+        if flags & bit != 0 {
+            let from = n;
+            while u8_at(b, n) != 0 {
+                n += 1;
+            }
+            if bit == 8 {
+                name = b.get(from..n).unwrap_or(&[]).iter().map(|x| *x as char).collect();
+            }
+            n += 1;
+        }
+    }
+    (at + n as u64 + if flags & 2 != 0 { 2 } else { 0 }, name)
+}
+
+/// Whether the eight bytes after a stream are its CRC and its size.
+fn proved(s: &Stream, w: &mut Window) -> bool {
+    let b = w.at(s.end(), 8);
+    le32(b, 0) == s.crc() && le32(b, 4) == s.size as u32
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let rules = Rules { used, reach: 64 << 20, steps: 1, weak: false };
+    let created = w.le32(4) as i64;
+    let mut path = Path::default();
+    let mut at = 0u64;
+    let mut name = String::new();
+    // A file can have several members, one after the other.
+    while at == 0 || starts(w.at(at, 16)) && at % 512 != 0 {
+        let (from, called) = header(&mut w, at);
+        if at == 0 {
+            name = called;
+        }
+        let mut stream = Stream::new(from);
+        while stream.run(&mut w, from.max(stream.end()) + (1 << 20), &mut None) == State::Open {}
+        if stream.state == State::Done && proved(&stream, &mut w) {
+            at = stream.end() + 8;
+            path.whole = true;
+            continue;
+        }
+        path.whole = false;
+        if path.joins < 4
+            && let Some((edge, gap)) = flate::mend(&w, from, None, &rules, &proved)
+        {
+            w.set(w.tape.cut(edge, gap));
+            path.joins += 1;
+            continue;
+        }
+        if stream.size < 4096 {
+            return None;
+        }
+        // What is there can still be unpacked up to the break.
+        at = stream.end().min(w.len());
+        break;
+    }
+    // The extension comes back by itself.
+    let mut name = title(&name);
+    if let Some(stem) = name.strip_suffix(".gz") {
+        name = stem.to_string();
+    }
+    let tar = name.ends_with(".tar") || w.len() > 0 && is_tar(&mut w);
+    let ext = if tar { "tgz" } else { "gz" };
+    let name = name.strip_suffix(".tar").unwrap_or(&name).to_string();
+    made(&w, at, path, used, ext, name, created)
+}
+
+/// Whether the content starts as an archive does.
+fn is_tar(w: &mut Window) -> bool {
+    let (from, _) = header(w, 0);
+    let mut stream = Stream::new(from);
+    let mut out = Some(Vec::new());
+    while out.as_ref().is_some_and(|x: &Vec<u8>| x.len() < 512) && stream.run(w, stream.end() + 4096, &mut out) == State::Open {}
+    out.is_some_and(|x| x.get(257..262) == Some(b"ustar"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crc32;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    fn file(data: &[u8], packed: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1F, 0x8B, 8, 8, 0, 0xA6, 0x9C, 0x65, 2, 3];
+        out.extend_from_slice(b"notes.txt\0");
+        out.extend_from_slice(packed);
+        out.extend_from_slice(&crc32::update(0, data).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn two_members_and_a_gap() {
+        let text = flate::tests::squares();
+        let long = text.repeat(200);
+        let mut all = file(long.as_bytes(), &flate::tests::stored(long.as_bytes(), 9000));
+        all.extend(file(text.as_bytes(), &flate::tests::SQUARES));
+        assert!(starts(&all));
+        for (at, gap) in [(0usize, 0usize), (53248, 12288)] {
+            let mut data = all[..at].to_vec();
+            data.resize(at + gap, 0x20);
+            data.extend_from_slice(&all[at..]);
+            data.resize(262_144, 0);
+            let src = Memory { data };
+            let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+            assert_eq!(c.runs.last(), Some(&Run::new(if gap > 0 { (at + gap) as u64 } else { 0 }, (all.len() - at) as u64)));
+            assert_eq!((c.ext, c.name.as_str(), c.created), ("gz", "notes.txt", 1_704_764_928));
+            assert_eq!((c.size, c.health), (all.len() as u64, Health::Good));
+        }
+    }
+}
