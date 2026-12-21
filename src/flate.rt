@@ -173,15 +173,14 @@ impl Stream {
             if self.at > w.len() {
                 return State::Broken;
             }
-            // Give back the whole bytes that no symbol used yet.
-            self.at -= (self.held / 8) as u64;
-            self.held %= 8;
-            self.bits &= (1 << self.held) - 1;
             let mut i = 0usize;
             // A block's header may take 300 bytes, and a symbol eight.
             let b = w.at(self.at, want + 1024);
             let state = self.part(b, &mut i, want, out);
-            self.at += i as u64;
+            // Give back the whole bytes that no symbol used yet.
+            self.at += i as u64 - (self.held / 8) as u64;
+            self.held %= 8;
+            self.bits &= (1 << self.held) - 1;
             if state != State::Open {
                 self.flush(out);
                 return if self.end() > w.len() { State::Broken } else { state };
