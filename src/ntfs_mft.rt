@@ -234,7 +234,7 @@ impl Mft {
         let (runs, _) = place_runs(boot, &own.runs);
         let map = Map::new(runs);
         let mut out = Mft { boot: *boot, map, count: 0, made: r.created, old: false };
-        out.resize(own.size);
+        out.resize(own);
         Some(out)
     }
 
@@ -264,14 +264,30 @@ impl Mft {
             next = part.vcn + more.clusters;
             self.map = Map::new(runs);
             // The next part's record can be in this part.
-            self.resize(own.size);
+            self.resize(own);
         }
     }
 
-    /// Counts the records. No size from the disk gives more than the volume can hold.
-    fn resize(&mut self, size: u64) {
+    /// Counts the records that were ever written: the clusters after them can have records
+    /// of an older volume. No size from the disk gives more than the volume can hold.
+    fn resize(&mut self, own: &Stream) {
+        let size = if own.init > 0 { own.init } else { own.size };
         let bytes = if size == 0 { self.map.len() } else { size.min(self.map.len()) };
         self.count = bytes.min(self.boot.bytes()) / self.boot.record as u64;
+    }
+
+    /// The pieces of the table that have records in use.
+    pub fn pieces(&self) -> Vec<Run> {
+        let mut left = self.count.saturating_mul(self.boot.record as u64);
+        let mut out: Vec<Run> = Vec::new();
+        for run in self.map.runs.iter() {
+            let len = run.len.min(left);
+            left -= len;
+            if !run.is_hole() && len > 0 {
+                out.push(Run::new(run.off, len));
+            }
+        }
+        out
     }
 
     /// Reads one record.
