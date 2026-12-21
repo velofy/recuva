@@ -1,0 +1,35 @@
+name: A file didn't come back, or came back wrong
+description: The most useful report there is
+labels: [recovery]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If the file matters, stop using the disk now, and copy it with `recuva image` before you try anything else.
+        Please don't attach images that have private files in them.
+  - type: input
+    id: version
+    attributes: { label: "`recuva version`, and your system" }
+    validations: { required: true }
+  - type: dropdown
+    id: fs
+    attributes:
+      label: File system
+      options: [NTFS, FAT32 or FAT16, exFAT, ext4 or ext3 or ext2, APFS, HFS+, None or unknown]
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened to the files
+      description: Deleted, formatted, partition lost, and what was written to the disk after that. Is it an SSD?
+    validations: { required: true }
+  - type: textarea
+    id: result
+    attributes:
+      label: What Recuva found, and what it should have found
+      description: Kind and size of the files, and the health that it gave them
+    validations: { required: true }
+  - type: textarea
+    id: image
+    attributes:
+      label: How to make a small image that shows it, if you can
