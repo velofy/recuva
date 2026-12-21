@@ -1,0 +1,207 @@
+//! Reading the source. Nothing in the engine can write to it: the file is opened
+//! read-only, and `Source` has no method that writes.
+
+use crate::kernel::fit;
+use crate::model::Run;
+use crate::platform;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub trait Source: Send + Sync {
+    fn size(&self) -> u64;
+    /// The size of a logical sector.
+    fn sector(&self) -> u32;
+    /// Reads at any offset. Returns how many bytes are inside the source, and fills the
+    /// rest of `buf` with zeros. A sector that can't be read counts, and gives zeros.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> usize;
+}
+
+/// Reads `len` bytes into a new vector, with zeros past the end of the source.
+pub fn read_vec(src: &dyn Source, off: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    src.read_at(off, &mut buf);
+    buf
+}
+
+const BLOCK: u64 = 64 * 1024;
+const SHARDS: usize = 16;
+const BLOCKS_PER_SHARD: usize = 96;
+
+struct Shard {
+    blocks: HashMap<u64, Arc<Vec<u8>>>,
+    order: VecDeque<u64>,
+}
+
+/// A disk, a partition or an image of one.
+pub struct Disk {
+    file: File,
+    size: u64,
+    sector: u32,
+    shards: Vec<Mutex<Shard>>,
+    bad: Mutex<Vec<Run>>,
+    read: AtomicU64,
+}
+
+impl Disk {
+    pub fn open(path: &str) -> Result<Disk, String> {
+        let (file, size, sector) = platform::open(path)?;
+        if size == 0 {
+            return Err(format!("{} is empty, or its size can't be read", path));
+        }
+        let mut shards = Vec::new();
+        for _ in 0..SHARDS {
+            shards.push(Mutex::new(Shard { blocks: HashMap::new(), order: VecDeque::new() }));
+        }
+        Ok(Disk {
+            file,
+            size,
+            sector: if sector < 512 { 512 } else { sector },
+            shards,
+            bad: Mutex::new(Vec::new()),
+            read: AtomicU64::new(0),
+        })
+    }
+
+    /// The bytes that were read from the device so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.read.load(Ordering::Relaxed)
+    }
+
+    /// The ranges that the device refused to give.
+    pub fn bad_ranges(&self) -> Vec<Run> {
+        self.bad.lock().unwrap().clone()
+    }
+
+    /// Reads an aligned range from the device. Splits a range that fails, so one bad
+    /// sector costs one sector.
+    fn device(&self, off: u64, buf: &mut [u8]) {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = off + done as u64;
+            match platform::read_at(&self.file, at, &mut buf[done..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    done += n;
+                    self.read.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    let rest = buf.len() - done;
+                    let sector = self.sector as usize;
+                    if rest <= sector {
+                        for x in buf[done..].iter_mut() {
+                            *x = 0;
+                        }
+                        self.bad.lock().unwrap().push(Run::new(at, rest as u64));
+                        return;
+                    }
+                    let half = (rest / 2).div_ceil(sector) * sector;
+                    let half = if half >= rest { sector } else { half };
+                    let (first, second) = buf[done..].split_at_mut(half);
+                    self.device(at, first);
+                    self.device(at + half as u64, second);
+                    return;
+                }
+            }
+        }
+        for x in buf[done..].iter_mut() {
+            *x = 0;
+        }
+    }
+
+    fn block(&self, index: u64) -> Arc<Vec<u8>> {
+        let shard = &self.shards[(index % SHARDS as u64) as usize];
+        {
+            let held = shard.lock().unwrap();
+            if let Some(found) = held.blocks.get(&index) {
+                return found.clone();
+            }
+        }
+        let start = index * BLOCK;
+        let len = fit(start, BLOCK, self.size) as usize;
+        // The last block of an image may end inside a sector.
+        let sector = self.sector as usize;
+        let mut data = vec![0u8; len.div_ceil(sector) * sector];
+        self.device(start, &mut data);
+        let data = Arc::new(data);
+        let mut held = shard.lock().unwrap();
+        if !held.blocks.contains_key(&index) {
+            held.blocks.insert(index, data.clone());
+            held.order.push_back(index);
+            if held.order.len() > BLOCKS_PER_SHARD {
+                if let Some(old) = held.order.pop_front() {
+                    held.blocks.remove(&old);
+                }
+            }
+        }
+        data
+    }
+}
+
+impl Source for Disk {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn sector(&self) -> u32 {
+        self.sector
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
+        let len = fit(off, buf.len() as u64, self.size) as usize;
+        for x in buf[len..].iter_mut() {
+            *x = 0;
+        }
+        if len == 0 {
+            return 0;
+        }
+        let sector = self.sector as u64;
+        // A large aligned read goes straight to the device.
+        if len as u64 >= BLOCK && off % sector == 0 && len as u64 % sector == 0 {
+            self.device(off, &mut buf[..len]);
+            return len;
+        }
+        let mut done = 0usize;
+        while done < len {
+            let at = off + done as u64;
+            let block = self.block(at / BLOCK);
+            let from = (at % BLOCK) as usize;
+            if from >= block.len() {
+                break;
+            }
+            let n = (block.len() - from).min(len - done);
+            buf[done..done + n].copy_from_slice(&block[from..from + n]);
+            done += n;
+        }
+        for x in buf[done..len].iter_mut() {
+            *x = 0;
+        }
+        len
+    }
+}
+
+/// Bytes in memory, for tests and for content that is already decoded.
+pub struct Memory {
+    pub data: Vec<u8>,
+}
+
+impl Source for Memory {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn sector(&self) -> u32 {
+        512
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
+        let len = fit(off, buf.len() as u64, self.data.len() as u64) as usize;
+        if len > 0 {
+            let from = off as usize;
+            buf[..len].copy_from_slice(&self.data[from..from + len]);
+        }
+        for x in buf[len..].iter_mut() {
+            *x = 0;
+        }
+        len
+    }
+}

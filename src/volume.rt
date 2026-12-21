@@ -1,0 +1,68 @@
+//! Recognizing file systems, and calling the module that reads each.
+
+use crate::disk::Source;
+use crate::model::{FsKind, Hints, Sink, Volume};
+use crate::parts;
+use crate::{apfs, exfat, ext, fat, hfs, ntfs};
+
+/// Recognizes the file system that starts at `base`.
+pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
+    if let Some(v) = ntfs::probe(src, base, len) {
+        return Some(v);
+    }
+    if let Some(v) = exfat::probe(src, base, len) {
+        return Some(v);
+    }
+    if let Some(v) = apfs::probe(src, base, len) {
+        return Some(v);
+    }
+    if let Some(v) = hfs::probe(src, base, len) {
+        return Some(v);
+    }
+    if let Some(v) = ext::probe(src, base, len) {
+        return Some(v);
+    }
+    fat::probe(src, base, len)
+}
+
+/// The volumes that the partition tables list, or the one that fills the source.
+pub fn list(src: &dyn Source) -> Vec<Volume> {
+    let mut out: Vec<Volume> = Vec::new();
+    for p in parts::list(src) {
+        if let Some(mut v) = probe(src, p.off, p.len) {
+            if v.label.is_empty() {
+                v.label = p.label.clone();
+            }
+            out.push(v);
+        }
+    }
+    if out.is_empty() {
+        if let Some(v) = probe(src, 0, src.size()) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Reports the live and deleted files that the volume's own records describe.
+pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
+    match vol.fs {
+        FsKind::Ntfs => ntfs::scan(src, vol, sink),
+        FsKind::ExFat => exfat::scan(src, vol, sink),
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => fat::scan(src, vol, sink),
+        FsKind::Ext => ext::scan(src, vol, sink),
+        FsKind::Apfs => apfs::scan(src, vol, sink),
+        FsKind::HfsPlus => hfs::scan(src, vol, sink),
+        FsKind::Raw => {}
+    }
+}
+
+/// Reports what the deep sweep's hints lead to and `scan` can't reach.
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    ntfs::harvest(src, hints, vols, sink);
+    fat::harvest(src, hints, vols, sink);
+    exfat::harvest(src, hints, vols, sink);
+    ext::harvest(src, hints, vols, sink);
+    apfs::harvest(src, hints, vols, sink);
+    hfs::harvest(src, hints, vols, sink);
+}

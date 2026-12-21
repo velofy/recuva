@@ -1,0 +1,115 @@
+//! Reading a found file's content out of its runs.
+
+use crate::disk::Source;
+use crate::kernel::fit;
+use crate::lznt1;
+use crate::model::{Codec, Found};
+
+const STEP: usize = 1024 * 1024;
+
+/// Reads `buf.len()` bytes at `off` of the file. Returns how many are inside it.
+pub fn read(src: &dyn Source, file: &Found, off: u64, buf: &mut [u8]) -> usize {
+    let len = fit(off, buf.len() as u64, file.size) as usize;
+    if len == 0 {
+        return 0;
+    }
+    match file.codec {
+        Codec::Plain => {
+            if !file.inline.is_empty() {
+                copy_inline(&file.inline, off, &mut buf[..len]);
+            } else {
+                stored(src, file, off, &mut buf[..len]);
+            }
+        }
+        Codec::NtfsLz { unit } => lznt1::read(src, file, unit, off, &mut buf[..len]),
+        Codec::Decmpfs { kind } => crate::hfs::read_compressed(src, file, kind, off, &mut buf[..len]),
+    }
+    len
+}
+
+fn copy_inline(from: &[u8], off: u64, buf: &mut [u8]) {
+    let n = fit(off, buf.len() as u64, from.len() as u64) as usize;
+    if n > 0 {
+        let at = off as usize;
+        buf[..n].copy_from_slice(&from[at..at + n]);
+    }
+    for x in buf[n..].iter_mut() {
+        *x = 0;
+    }
+}
+
+/// Reads the bytes that the runs store, with no decoding. Holes and what is past the
+/// last run read as zeros.
+pub fn stored(src: &dyn Source, file: &Found, off: u64, buf: &mut [u8]) {
+    let mut done = 0usize;
+    let mut start = 0u64;
+    for run in file.runs.iter() {
+        let end = start.saturating_add(run.len);
+        let at = off + done as u64;
+        if done == buf.len() {
+            return;
+        }
+        if at < end && at >= start {
+            let skip = at - start;
+            let n = fit(skip, (buf.len() - done) as u64, run.len) as usize;
+            let part = &mut buf[done..done + n];
+            if run.is_hole() {
+                for x in part.iter_mut() {
+                    *x = 0;
+                }
+            } else {
+                src.read_at(run.off.saturating_add(skip), part);
+            }
+            done += n;
+        }
+        start = end;
+    }
+    for x in buf[done..].iter_mut() {
+        *x = 0;
+    }
+}
+
+/// Passes the whole file to `each`, in order. Stops if that returns false.
+pub fn stream(src: &dyn Source, file: &Found, each: &mut dyn FnMut(&[u8]) -> bool) {
+    let mut buf = vec![0u8; STEP];
+    if file.codec == Codec::Plain && file.inline.is_empty() {
+        let mut left = file.size;
+        for run in file.runs.iter() {
+            let mut at = 0u64;
+            while at < run.len && left > 0 {
+                let n = fit(at, STEP as u64, run.len).min(left) as usize;
+                if run.is_hole() {
+                    for x in buf[..n].iter_mut() {
+                        *x = 0;
+                    }
+                } else {
+                    src.read_at(run.off.saturating_add(at), &mut buf[..n]);
+                }
+                if !each(&buf[..n]) {
+                    return;
+                }
+                at += n as u64;
+                left -= n as u64;
+            }
+        }
+        for x in buf.iter_mut() {
+            *x = 0;
+        }
+        while left > 0 {
+            let n = left.min(STEP as u64) as usize;
+            if !each(&buf[..n]) {
+                return;
+            }
+            left -= n as u64;
+        }
+        return;
+    }
+    let mut off = 0u64;
+    while off < file.size {
+        let n = read(src, file, off, &mut buf);
+        if n == 0 || !each(&buf[..n]) {
+            return;
+        }
+        off += n as u64;
+    }
+}

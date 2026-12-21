@@ -1,0 +1,114 @@
+//! A set of byte ranges, kept sorted and joined.
+
+#[derive(Clone, Debug, Default)]
+pub struct Ranges {
+    /// Pairs of a start and an end, sorted, with a gap between each.
+    all: Vec<(u64, u64)>,
+}
+
+impl Ranges {
+    pub fn new() -> Ranges {
+        Ranges { all: Vec::new() }
+    }
+
+    /// Builds a set from ranges in any order. Each is a start and a length.
+    pub fn build(mut from: Vec<(u64, u64)>) -> Ranges {
+        from.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut all: Vec<(u64, u64)> = Vec::new();
+        for (start, len) in from {
+            let end = start.saturating_add(len);
+            if end == start {
+                continue;
+            }
+            if let Some(last) = all.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            all.push((start, end));
+        }
+        Ranges { all }
+    }
+
+    /// The index of the first range that ends after `at`.
+    fn after(&self, at: u64) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.all.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.all[mid].1 <= at {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    pub fn contains(&self, at: u64) -> bool {
+        match self.all.get(self.after(at)) {
+            Some(r) => r.0 <= at,
+            None => false,
+        }
+    }
+
+    /// How many of `len` bytes at `start` are in the set.
+    pub fn covered(&self, start: u64, len: u64) -> u64 {
+        let end = start.saturating_add(len);
+        let mut sum = 0u64;
+        let mut i = self.after(start);
+        while i < self.all.len() && self.all[i].0 < end {
+            let from = self.all[i].0.max(start);
+            let to = self.all[i].1.min(end);
+            sum += to - from;
+            i += 1;
+        }
+        sum
+    }
+
+    /// The first byte at or after `at` that isn't in the set.
+    pub fn next_free(&self, at: u64) -> u64 {
+        match self.all.get(self.after(at)) {
+            Some(r) if r.0 <= at => r.1,
+            _ => at,
+        }
+    }
+
+    /// The first byte at or after `at` that is in the set, or `u64::MAX`.
+    pub fn next_used(&self, at: u64) -> u64 {
+        match self.all.get(self.after(at)) {
+            Some(r) => r.0.max(at),
+            None => u64::MAX,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        let mut sum = 0u64;
+        for r in self.all.iter() {
+            sum += r.1 - r.0;
+        }
+        sum
+    }
+
+    pub fn len(&self) -> usize {
+        self.all.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ranges;
+
+    #[test]
+    fn joins_and_finds() {
+        let r = Ranges::build(vec![(100, 50), (0, 10), (150, 10), (120, 5)]);
+        assert_eq!(r.len(), 2);
+        assert!(r.contains(0) && !r.contains(10) && r.contains(159) && !r.contains(160));
+        assert_eq!(r.covered(5, 100), 10);
+        assert_eq!(r.next_free(100), 160);
+        assert_eq!(r.next_free(20), 20);
+        assert_eq!(r.next_used(20), 100);
+        assert_eq!(r.next_used(500), u64::MAX);
+    }
+}

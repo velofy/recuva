@@ -1,0 +1,62 @@
+//! Finding files by their content. Each family of formats has its own module, with the
+//! same three functions as this one.
+
+use crate::disk::Source;
+use crate::model::{Health, Run};
+use crate::ranges::Ranges;
+use crate::{carve_doc, carve_image, carve_media};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    Image(carve_image::Kind),
+    Media(carve_media::Kind),
+    Doc(carve_doc::Kind),
+}
+
+/// A file that was rebuilt from its content.
+#[derive(Clone, Debug)]
+pub struct Carved {
+    pub ext: &'static str,
+    /// A name that the content suggests, such as a photo's date, or an empty string.
+    pub name: String,
+    pub size: u64,
+    pub runs: Vec<Run>,
+    /// `Good` only if the structure was walked to its end and what can be checked fits.
+    pub health: Health,
+    /// Seconds since 1970 from the content, or 0.
+    pub created: i64,
+}
+
+/// Recognizes the start of a file. `sector` has 4096 bytes, and the sweep calls this for
+/// every 512-byte sector that isn't zero.
+pub fn detect(sector: &[u8]) -> Option<Format> {
+    if let Some(k) = carve_image::detect(sector) {
+        return Some(Format::Image(k));
+    }
+    if let Some(k) = carve_media::detect(sector) {
+        return Some(Format::Media(k));
+    }
+    carve_doc::detect(sector).map(Format::Doc)
+}
+
+/// Rebuilds the file that starts at `off`. `end` is the end of the source. `used` has the
+/// blocks of live files, which a fragment can't be in.
+pub fn carve(src: &dyn Source, format: Format, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    match format {
+        Format::Image(k) => carve_image::carve(src, k, off, end, used),
+        Format::Media(k) => carve_media::carve(src, k, off, end, used),
+        Format::Doc(k) => carve_doc::carve(src, k, off, end, used),
+    }
+}
+
+/// Whether the first bytes of a file fit its lower-case extension. `None` if the extension
+/// says nothing.
+pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
+    if let Some(yes) = carve_image::agrees(ext, head) {
+        return Some(yes);
+    }
+    if let Some(yes) = carve_media::agrees(ext, head) {
+        return Some(yes);
+    }
+    carve_doc::agrees(ext, head)
+}

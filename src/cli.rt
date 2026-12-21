@@ -1,0 +1,411 @@
+//! The command line.
+
+use crate::api;
+use crate::disk::Disk;
+use crate::image;
+use crate::json;
+use crate::model::{Found, Health, Origin};
+use crate::platform;
+use crate::recover::{self, Job};
+use crate::scan::{self, Options, Session};
+use crate::text::{show_size, show_time};
+use std::io::{IsTerminal, Write};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const VERSION: &str = "0.1.0";
+
+const HELP: &str = "Recuva by Velofy. File recovery for macOS, Windows and Linux.
+
+usage: recuva <command> [options]
+
+  recuva                          open the interface
+  recuva devices                  list the disks and partitions
+  recuva scan <source>            find deleted files
+  recuva recover <source> --to <folder>
+                                  find deleted files and copy them out
+  recuva image <source> <file>    copy a failing disk to an image, to scan that
+  recuva ui [<source>]            open the interface
+
+A source is a disk, a partition or an image of one. It is only ever read.
+
+options for scan and recover:
+  --quick           read the file systems' records only (seconds)
+  --deep            read every sector too (default)
+  --type <a,b>      keep these extensions or groups: jpg,mov,image,video,audio,document
+  --match <text>    keep files whose path has this text
+  --all             keep live files and files whose content is gone too
+  --everywhere      look for content inside live files too
+  --threads <n>     use this many threads
+  --json            print JSON
+
+options for ui:
+  --port <n>        listen on this port of 127.0.0.1
+  --no-open         do not open a browser
+
+exit codes: 0 done, 1 something failed, 2 wrong usage";
+
+struct Args {
+    words: Vec<String>,
+    quick: bool,
+    all: bool,
+    everywhere: bool,
+    json: bool,
+    no_open: bool,
+    types: Vec<String>,
+    text: String,
+    to: String,
+    threads: usize,
+    port: u16,
+}
+
+fn parse(args: Vec<String>) -> Result<Args, String> {
+    let mut a = Args {
+        words: Vec::new(),
+        quick: false,
+        all: false,
+        everywhere: false,
+        json: false,
+        no_open: false,
+        types: Vec::new(),
+        text: String::new(),
+        to: String::new(),
+        threads: 0,
+        port: 0,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].clone();
+        i += 1;
+        let mut value = || -> Result<String, String> {
+            let v = args.get(i).cloned();
+            i += 1;
+            match v {
+                Some(v) => Ok(v),
+                None => Err(format!("{} needs a value", arg)),
+            }
+        };
+        match arg.as_str() {
+            "--quick" => a.quick = true,
+            "--deep" => a.quick = false,
+            "--all" => a.all = true,
+            "--everywhere" => a.everywhere = true,
+            "--json" => a.json = true,
+            "--no-open" => a.no_open = true,
+            "--type" => {
+                for t in value()?.split(',') {
+                    a.types.push(t.trim().trim_start_matches('.').to_ascii_lowercase());
+                }
+            }
+            "--match" => a.text = value()?.to_lowercase(),
+            "--to" => a.to = value()?,
+            "--threads" => match value()?.parse::<usize>() {
+                Ok(n) => a.threads = n,
+                Err(_) => return Err("--threads needs a number".to_string()),
+            },
+            "--port" => match value()?.parse::<u16>() {
+                Ok(n) => a.port = n,
+                Err(_) => return Err("--port needs a number below 65536".to_string()),
+            },
+            other if other.starts_with("--") => return Err(format!("unknown option {}", other)),
+            _ => a.words.push(arg),
+        }
+    }
+    Ok(a)
+}
+
+pub fn run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match dispatch(args) {
+        Ok(()) => 0,
+        Err((code, text)) => {
+            eprintln!("recuva: {}", text);
+            code
+        }
+    };
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+fn dispatch(args: Vec<String>) -> Result<(), (i32, String)> {
+    let usage = |e: String| (2, e);
+    let failed = |e: String| (1, e);
+    let command = match args.first() {
+        Some(c) => c.clone(),
+        None => "ui".to_string(),
+    };
+    let rest: Vec<String> = args.into_iter().skip(1).collect();
+    match command.as_str() {
+        "help" | "--help" | "-h" => {
+            println!("{}", HELP);
+            Ok(())
+        }
+        "version" | "--version" | "-V" => {
+            println!("recuva {} ({})", VERSION, platform::system());
+            Ok(())
+        }
+        "devices" => {
+            let a = parse(rest).map_err(usage)?;
+            devices(a.json);
+            Ok(())
+        }
+        "scan" => {
+            let a = parse(rest).map_err(usage)?;
+            let source = a.words.first().cloned().ok_or((2, "scan needs a source. Try: recuva devices".to_string()))?;
+            let session = scanned(&source, &a).map_err(failed)?;
+            let files = chosen(&session, &a);
+            if a.json {
+                print_json(&session, &files);
+            } else {
+                print_table(&session, &files);
+            }
+            Ok(())
+        }
+        "recover" => {
+            let a = parse(rest).map_err(usage)?;
+            let source = a.words.first().cloned().ok_or((2, "recover needs a source. Try: recuva devices".to_string()))?;
+            if a.to.is_empty() {
+                return Err((2, "recover needs --to <folder>".to_string()));
+            }
+            recover::check_dest(&a.to, &source).map_err(failed)?;
+            let session = scanned(&source, &a).map_err(failed)?;
+            let files = chosen(&session, &a);
+            write_out(&session, &files, &a).map_err(failed)
+        }
+        "image" => {
+            let a = parse(rest).map_err(usage)?;
+            if a.words.len() != 2 {
+                return Err((2, "image needs a source and a new file".to_string()));
+            }
+            copy(&a.words[0], &a.words[1]).map_err(failed)
+        }
+        "ui" => {
+            let a = parse(rest).map_err(usage)?;
+            let source = a.words.first().cloned().unwrap_or_default();
+            api::serve(a.port, !a.no_open, &source).map_err(failed)
+        }
+        other => Err((2, format!("unknown command {}. Try: recuva help", other))),
+    }
+}
+
+fn devices(as_json: bool) {
+    let all = platform::devices();
+    if as_json {
+        let mut out = String::from("[");
+        for (i, d) in all.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&device_json(d));
+        }
+        out.push(']');
+        println!("{}", out);
+        return;
+    }
+    println!("{:<24} {:>10}  {:<10} {:<10} {}", "SOURCE", "SIZE", "KIND", "SYSTEM", "NAME");
+    for d in all.iter() {
+        let mut name = d.name.clone();
+        if !d.model.is_empty() && d.model != d.name {
+            name = format!("{}  {}", name, d.model);
+        }
+        if d.trim {
+            name.push_str("  [SSD with TRIM]");
+        }
+        println!("{:<24} {:>10}  {:<10} {:<10} {}", d.path, show_size(d.size), d.kind, d.fs, name);
+    }
+    if !platform::elevated() {
+        eprintln!("\n{}", platform::elevation_hint());
+    }
+}
+
+pub fn device_json(d: &platform::Device) -> String {
+    let mut out = String::from("{");
+    json::put_str(&mut out, "path", &d.path);
+    json::put_str(&mut out, "name", &d.name);
+    json::put_str(&mut out, "model", &d.model);
+    json::put_num(&mut out, "size", d.size);
+    json::put_str(&mut out, "kind", &d.kind);
+    json::put_str(&mut out, "fs", &d.fs);
+    json::put_str(&mut out, "mount", &d.mount);
+    json::put_str(&mut out, "parent", &d.parent);
+    json::put_bool(&mut out, "removable", d.removable);
+    json::put_bool(&mut out, "ssd", d.ssd);
+    json::put_bool(&mut out, "trim", d.trim);
+    out.push('}');
+    out
+}
+
+/// Runs a scan, with a progress line if a person is watching.
+fn scanned(source: &str, a: &Args) -> Result<Arc<Session>, String> {
+    let options = Options { deep: !a.quick, everywhere: a.everywhere, threads: a.threads };
+    let session = Arc::new(Session::new(source, options)?);
+    let worker = session.clone();
+    let handle = std::thread::spawn(move || scan::run(&worker));
+    let watched = std::io::stderr().is_terminal();
+    while !session.finished() {
+        std::thread::sleep(Duration::from_millis(if watched { 100 } else { 10 }));
+        if watched {
+            let (done, total) = session.progress();
+            let part = if total > 0 { done as f64 * 100.0 / total as f64 } else { 0.0 };
+            let speed = session.disk.bytes_read() as f64 / (session.millis().max(1) as f64 / 1000.0);
+            eprint!(
+                "\r\x1b[K{:<13} {:>5.1}%  {} files  {}/s",
+                session.stage().name(),
+                part,
+                session.count(),
+                show_size(speed as u64)
+            );
+        }
+    }
+    let _ = handle.join();
+    if watched {
+        eprint!("\r\x1b[K");
+    }
+    for n in session.notes().iter() {
+        eprintln!("note: {}", n);
+    }
+    Ok(session)
+}
+
+fn chosen(session: &Session, a: &Args) -> Vec<Arc<Found>> {
+    let mut out = session.files();
+    out.retain(|f| {
+        (a.all || recover::worth(f))
+            && (a.types.is_empty() || a.types.iter().any(|t| *t == f.ext || t.as_str() == f.group().name()))
+            && (a.text.is_empty() || format!("{}/{}", f.path, f.name).to_lowercase().contains(a.text.as_str()))
+    });
+    out
+}
+
+fn print_table(session: &Session, files: &[Arc<Found>]) {
+    for v in session.volumes().iter() {
+        println!(
+            "{} {} at {}, {}{}",
+            v.fs.name(),
+            if v.label.is_empty() { "(no label)" } else { v.label.as_str() },
+            v.base,
+            show_size(v.len),
+            if v.lost { ", lost" } else { "" }
+        );
+    }
+    println!("\n{:>7} {:<8} {:<8} {:>10}  {:<19}  {}", "ID", "ORIGIN", "HEALTH", "SIZE", "CHANGED", "FILE");
+    for f in files.iter() {
+        let at = if f.path.is_empty() { f.name.clone() } else { format!("{}/{}", f.path, f.name) };
+        println!(
+            "{:>7} {:<8} {:<8} {:>10}  {:<19}  {}",
+            f.id,
+            f.origin.name(),
+            f.health.name(),
+            show_size(f.size),
+            show_time(f.modified),
+            at
+        );
+    }
+    summary(session, files);
+}
+
+fn summary(session: &Session, files: &[Arc<Found>]) {
+    let bytes = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
+    let good = files.iter().filter(|f| f.health == Health::Good).count();
+    let secs = session.millis() as f64 / 1000.0;
+    println!(
+        "\n{} files, {}. {} in good health. Read {} in {:.2} s ({}/s).",
+        files.len(),
+        show_size(bytes),
+        good,
+        show_size(session.disk.bytes_read()),
+        secs,
+        show_size((session.disk.bytes_read() as f64 / secs.max(0.001)) as u64)
+    );
+}
+
+pub fn file_json(f: &Found) -> String {
+    let mut out = String::from("{");
+    json::put_num(&mut out, "id", f.id as u64);
+    json::put_str(&mut out, "name", &f.name);
+    json::put_str(&mut out, "path", &f.path);
+    json::put_str(&mut out, "ext", &f.ext);
+    json::put_str(&mut out, "group", f.group().name());
+    json::put_num(&mut out, "size", f.size);
+    json::put_str(&mut out, "origin", f.origin.name());
+    json::put_str(&mut out, "health", f.health.name());
+    json::put_str(&mut out, "fs", f.fs.name());
+    json::put_num(&mut out, "volume", f.volume as u64);
+    json::put_int(&mut out, "created", f.created);
+    json::put_int(&mut out, "modified", f.modified);
+    json::put_num(&mut out, "fragments", f.runs.len() as u64);
+    out.push('}');
+    out
+}
+
+fn print_json(session: &Session, files: &[Arc<Found>]) {
+    println!("{{\"source\":{},\"millis\":{},\"read\":{},\"volumes\":[", quoted(&session.path), session.millis(), session.disk.bytes_read());
+    for (i, v) in session.volumes().iter().enumerate() {
+        let mut out = String::from(if i > 0 { ",{" } else { "{" });
+        json::put_str(&mut out, "fs", v.fs.name());
+        json::put_str(&mut out, "label", &v.label);
+        json::put_num(&mut out, "offset", v.base);
+        json::put_num(&mut out, "size", v.len);
+        json::put_bool(&mut out, "lost", v.lost);
+        println!("{}}}", out);
+    }
+    println!("],\"files\":[");
+    for (i, f) in files.iter().enumerate() {
+        println!("{}{}", if i > 0 { "," } else { "" }, file_json(f));
+    }
+    println!("]}}");
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::new();
+    json::string(&mut out, s);
+    out
+}
+
+fn write_out(session: &Session, files: &[Arc<Found>], a: &Args) -> Result<(), String> {
+    let job = Job::new(&a.to, files);
+    let threads = if a.threads > 0 { a.threads } else { 4 };
+    recover::run(&*session.disk, &session.path, files, &session.volumes(), &job, threads);
+    let failed = job.failed.load(Ordering::SeqCst);
+    let live = files.iter().filter(|f| f.origin == Origin::Live).count();
+    for e in job.errors.lock().unwrap().iter() {
+        eprintln!("recuva: {}", e);
+    }
+    summary(session, files);
+    println!(
+        "Copied {} files to {}{}.\nManifest: {}",
+        files.len() as u64 - failed,
+        a.to,
+        if live > 0 { format!(", {} of them live", live) } else { String::new() },
+        job.manifest.lock().unwrap()
+    );
+    if failed > 0 { Err(format!("{} files could not be written", failed)) } else { Ok(()) }
+}
+
+fn copy(source: &str, to: &str) -> Result<(), String> {
+    recover::check_dest(&parent(to), source)?;
+    let disk = Disk::open(source)?;
+    let watched = std::io::stderr().is_terminal();
+    let n = image::copy(&disk, to, &mut |done, total| {
+        if watched {
+            eprint!("\r\x1b[K{:>5.1}%  {} of {}", done as f64 * 100.0 / total as f64, show_size(done), show_size(total));
+        }
+        true
+    })?;
+    if watched {
+        eprint!("\r\x1b[K");
+    }
+    let bad = disk.bad_ranges();
+    let lost = bad.iter().fold(0u64, |sum, r| sum + r.len);
+    println!("Copied {} to {}. {} bytes in {} places could not be read.", show_size(n), to, lost, bad.len());
+    Ok(())
+}
+
+fn parent(path: &str) -> String {
+    match path.rfind(|c| c == '/' || c == '\\') {
+        Some(0) => "/".to_string(),
+        Some(at) => path[..at].to_string(),
+        None => ".".to_string(),
+    }
+}

@@ -1,0 +1,296 @@
+//! The types that every part of the engine shares.
+
+/// Marks a run that has no bytes on the disk: a sparse hole, which reads as zeros.
+pub const HOLE: u64 = u64::MAX;
+
+/// A piece of a file: `len` bytes at the absolute byte offset `off` of the source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Run {
+    pub off: u64,
+    pub len: u64,
+}
+
+impl Run {
+    pub fn new(off: u64, len: u64) -> Run {
+        Run { off, len }
+    }
+    pub fn hole(len: u64) -> Run {
+        Run { off: HOLE, len }
+    }
+    pub fn is_hole(&self) -> bool {
+        self.off == HOLE
+    }
+}
+
+/// Adds a run, and joins it to the last one if they touch.
+pub fn push_run(runs: &mut Vec<Run>, run: Run) {
+    if run.len == 0 {
+        return;
+    }
+    if let Some(last) = runs.last_mut() {
+        let both_holes = last.is_hole() && run.is_hole();
+        let touching = !last.is_hole() && !run.is_hole() && last.off.saturating_add(last.len) == run.off;
+        if both_holes || touching {
+            last.len = last.len.saturating_add(run.len);
+            return;
+        }
+    }
+    runs.push(run);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FsKind {
+    Raw,
+    Ntfs,
+    Fat12,
+    Fat16,
+    Fat32,
+    ExFat,
+    Ext,
+    Apfs,
+    HfsPlus,
+}
+
+impl FsKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            FsKind::Raw => "Raw",
+            FsKind::Ntfs => "NTFS",
+            FsKind::Fat12 => "FAT12",
+            FsKind::Fat16 => "FAT16",
+            FsKind::Fat32 => "FAT32",
+            FsKind::ExFat => "exFAT",
+            FsKind::Ext => "ext4",
+            FsKind::Apfs => "APFS",
+            FsKind::HfsPlus => "HFS+",
+        }
+    }
+}
+
+/// Where a file was found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    /// The file system still lists it.
+    Live,
+    /// The file system's own records still describe it, marked as deleted.
+    Deleted,
+    /// Its record was found outside the current file system: after a format, or in a
+    /// journal, an old checkpoint or an orphaned node.
+    Lost,
+    /// No record is left. It was rebuilt from its content.
+    Carved,
+}
+
+impl Origin {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Origin::Live => "live",
+            Origin::Deleted => "deleted",
+            Origin::Lost => "lost",
+            Origin::Carved => "carved",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Health {
+    /// The content was checked, or nothing else uses its blocks.
+    Good,
+    /// Some of it is gone or was reused.
+    Partial,
+    /// The record is there, but the content isn't the file's any more.
+    Poor,
+    /// Not graded yet.
+    Unknown,
+}
+
+impl Health {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Health::Good => "good",
+            Health::Partial => "partial",
+            Health::Poor => "poor",
+            Health::Unknown => "unknown",
+        }
+    }
+}
+
+/// How a file's bytes are stored in its runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Codec {
+    Plain,
+    /// NTFS compression. `unit` is the size of a compression unit in bytes.
+    NtfsLz { unit: u32 },
+    /// HFS+ and APFS compression. `kind` is the type in the `decmpfs` header. The file's
+    /// `inline` holds the attribute's payload, and `runs` the resource fork, if it has one.
+    Decmpfs { kind: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Image,
+    Video,
+    Audio,
+    Document,
+    Archive,
+    Database,
+    Code,
+    Other,
+}
+
+impl Group {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Group::Image => "image",
+            Group::Video => "video",
+            Group::Audio => "audio",
+            Group::Document => "document",
+            Group::Archive => "archive",
+            Group::Database => "database",
+            Group::Code => "code",
+            Group::Other => "other",
+        }
+    }
+}
+
+/// The group of a lower-case extension.
+pub fn group_of(ext: &str) -> Group {
+    match ext {
+        "jpg" | "jpeg" | "jpe" | "png" | "gif" | "bmp" | "webp" | "heic" | "heif" | "avif" | "tif" | "tiff" | "psd"
+        | "ico" | "icns" | "svg" | "cr2" | "cr3" | "crw" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "dng" | "orf"
+        | "raf" | "rw2" | "pef" | "srw" | "x3f" | "3fr" | "erf" | "jp2" | "jxl" | "exr" | "hdr" | "ai" | "eps"
+        | "tga" | "qoi" | "sketch" | "fig" | "xcf" => Group::Image,
+        "mp4" | "mov" | "m4v" | "avi" | "mkv" | "webm" | "wmv" | "flv" | "mpg" | "mpeg" | "3gp" | "3g2" | "mts"
+        | "m2ts" | "ts" | "vob" | "mxf" | "r3d" | "braw" | "insv" | "lrv" => Group::Video,
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "aif" | "aiff" | "aifc" | "caf" | "mid"
+        | "midi" | "amr" | "ape" => Group::Audio,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "rtf" | "txt" | "md"
+        | "csv" | "tsv" | "pages" | "numbers" | "key" | "epub" | "mobi" | "log" | "eml" | "msg" | "pst" | "ost"
+        | "mbox" | "vcf" | "ics" | "djvu" | "tex" => Group::Document,
+        "zip" | "rar" | "7z" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "lz4" | "tar" | "iso" | "dmg" | "cab" | "jar"
+        | "apk" | "ipa" | "deb" | "rpm" | "pkg" | "vhd" | "vhdx" | "vmdk" | "qcow2" => Group::Archive,
+        "sqlite" | "sqlite3" | "db" | "db3" | "mdb" | "accdb" | "sql" | "realm" | "wal" | "parquet" | "kdbx" => {
+            Group::Database
+        }
+        "c" | "h" | "cc" | "cpp" | "hpp" | "rs" | "rt" | "go" | "py" | "js" | "jsx" | "tsx" | "java" | "kt"
+        | "swift" | "rb" | "php" | "cs" | "sh" | "html" | "htm" | "css" | "json" | "xml" | "yaml" | "yml" | "toml"
+        | "ini" | "ipynb" | "plist" | "antt" => Group::Code,
+        _ => Group::Other,
+    }
+}
+
+/// The lower-case extension of a name, or an empty string.
+pub fn ext_of(name: &str) -> String {
+    match name.rfind('.') {
+        Some(at) if at > 0 && name.len() - at <= 9 => name[at + 1..].to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// A file that can be recovered.
+#[derive(Clone, Debug)]
+pub struct Found {
+    /// Its place in the session's list. The session sets it.
+    pub id: u32,
+    pub name: String,
+    /// Its folder in the old file system, with `/` between names and none at the ends.
+    pub path: String,
+    pub ext: String,
+    pub size: u64,
+    pub runs: Vec<Run>,
+    /// Content that was stored inside a record, such as a small file in an MFT entry.
+    /// If it isn't empty and the codec is `Plain`, it is the whole file.
+    pub inline: Vec<u8>,
+    pub codec: Codec,
+    pub origin: Origin,
+    pub health: Health,
+    pub fs: FsKind,
+    /// The index of its volume in the session's list.
+    pub volume: u16,
+    /// Seconds since 1970, or 0 if unknown.
+    pub created: i64,
+    pub modified: i64,
+}
+
+impl Found {
+    pub fn new(name: String, path: String, size: u64, fs: FsKind, origin: Origin) -> Found {
+        let ext = ext_of(&name);
+        Found {
+            id: 0,
+            name,
+            path,
+            ext,
+            size,
+            runs: Vec::new(),
+            inline: Vec::new(),
+            codec: Codec::Plain,
+            origin,
+            health: Health::Unknown,
+            fs,
+            volume: 0,
+            created: 0,
+            modified: 0,
+        }
+    }
+    pub fn group(&self) -> Group {
+        group_of(&self.ext)
+    }
+}
+
+/// A file system that was recognized on the source.
+#[derive(Clone, Debug)]
+pub struct Volume {
+    pub fs: FsKind,
+    /// Its first byte on the source, and its length.
+    pub base: u64,
+    pub len: u64,
+    pub label: String,
+    /// The size of a cluster or an allocation block.
+    pub block: u32,
+    /// Whether no partition table lists it.
+    pub lost: bool,
+}
+
+/// What a scan of a volume reports to.
+pub trait Sink {
+    /// Takes a file. The sink fills in `id`, `volume` and `health`.
+    fn emit(&mut self, file: Found);
+    /// Says how far the current step is.
+    fn progress(&mut self, done: u64, total: u64);
+    /// Whether the user has asked to stop. Check it in every long loop.
+    fn stopped(&self) -> bool;
+    /// Records something worth telling the user.
+    fn note(&mut self, text: String);
+}
+
+/// What the deep sweep saw at a sector, to be looked at after it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hint {
+    /// The first sector of an NTFS, FAT or exFAT volume.
+    Boot,
+    /// An NTFS file record (`FILE`).
+    MftRecord,
+    /// An NTFS directory index block (`INDX`).
+    NtfsIndex,
+    /// A FAT directory's first cluster: its `.` and `..` entries.
+    FatDir,
+    /// An exFAT directory's cluster.
+    ExFatDir,
+    /// An ext2, ext3 or ext4 superblock. The offset is the superblock's own.
+    ExtSuper,
+    /// A block of an ext3 or ext4 journal.
+    ExtJournal,
+    /// An APFS container superblock (`NXSB`).
+    ApfsContainer,
+    /// An APFS volume superblock (`APSB`).
+    ApfsVolume,
+    /// An APFS B-tree node of a file system tree.
+    ApfsNode,
+    /// An HFS+ or HFSX volume header. The offset is the header's own.
+    HfsHeader,
+    /// An HFS+ B-tree node that may be a catalog leaf.
+    HfsNode,
+}
+
+/// A hint and the absolute byte offset of its sector.
+pub type Hints = Vec<(Hint, u64)>;

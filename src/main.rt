@@ -1,0 +1,41 @@
+#![dialect(Rust)]
+//! Recuva by Velofy: file recovery for macOS, Windows and Linux.
+//!
+//! Every file in this folder is read by two compilers. The Rattle compiler
+//! proves the program memory safe and builds the Linux executable. Cargo builds
+//! the same files for macOS and Windows through `portable/main.rs`.
+
+mod apfs;
+mod api;
+mod carve;
+mod carve_doc;
+mod carve_image;
+mod carve_media;
+mod cli;
+mod content;
+mod crc32;
+mod disk;
+mod exfat;
+mod ext;
+mod fat;
+mod hfs;
+mod http;
+mod image;
+mod inflate;
+mod json;
+mod kernel;
+mod lznt1;
+mod model;
+mod ntfs;
+mod parts;
+mod platform;
+mod ranges;
+mod recover;
+mod scan;
+mod sha256;
+mod text;
+mod volume;
+
+fn main() {
+    cli::run();
+}

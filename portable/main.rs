@@ -1,0 +1,80 @@
+//! The Cargo root for macOS and Windows (and Linux without the Rattle toolchain).
+//!
+//! It lists the same `.rt` files as `src/main.rt`. They are ordinary Rust text,
+//! so rustc reads them unchanged. The one exception is `kernel.rt`, which has
+//! contracts: `build.rs` erases those, as the Rattle compiler does after it
+//! has proved them.
+#![allow(dead_code)]
+
+#[path = "../src/apfs.rt"]
+mod apfs;
+#[path = "../src/api.rt"]
+mod api;
+#[path = "../src/carve.rt"]
+mod carve;
+#[path = "../src/carve_doc.rt"]
+mod carve_doc;
+#[path = "../src/carve_image.rt"]
+mod carve_image;
+#[path = "../src/carve_media.rt"]
+mod carve_media;
+#[path = "../src/cli.rt"]
+mod cli;
+#[path = "../src/content.rt"]
+mod content;
+#[path = "../src/crc32.rt"]
+mod crc32;
+#[path = "../src/disk.rt"]
+mod disk;
+#[path = "../src/exfat.rt"]
+mod exfat;
+#[path = "../src/ext.rt"]
+mod ext;
+#[path = "../src/fat.rt"]
+mod fat;
+#[path = "../src/hfs.rt"]
+mod hfs;
+#[path = "../src/http.rt"]
+mod http;
+#[path = "../src/image.rt"]
+mod image;
+#[path = "../src/inflate.rt"]
+mod inflate;
+#[path = "../src/json.rt"]
+mod json;
+mod kernel {
+    include!(concat!(env!("OUT_DIR"), "/kernel.rs"));
+}
+#[path = "../src/lznt1.rt"]
+mod lznt1;
+#[path = "../src/model.rt"]
+mod model;
+#[path = "../src/ntfs.rt"]
+mod ntfs;
+#[path = "../src/parts.rt"]
+mod parts;
+#[cfg(target_os = "linux")]
+#[path = "../src/platform.rt"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+#[path = "../src/ranges.rt"]
+mod ranges;
+#[path = "../src/recover.rt"]
+mod recover;
+#[path = "../src/scan.rt"]
+mod scan;
+#[path = "../src/sha256.rt"]
+mod sha256;
+#[path = "../src/text.rt"]
+mod text;
+#[path = "../src/volume.rt"]
+mod volume;
+
+fn main() {
+    cli::run();
+}

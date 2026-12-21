@@ -1,0 +1,34 @@
+//! Copying a failing disk to an image, so that every later scan reads the copy.
+
+use crate::disk::{Disk, Source};
+use std::fs::OpenOptions;
+use std::io::Write;
+
+/// Copies the source to a new file. Unreadable sectors become zeros. `each` gets the
+/// bytes done and in all, and stops the copy by returning false.
+pub fn copy(disk: &Disk, to: &str, each: &mut dyn FnMut(u64, u64) -> bool) -> Result<u64, String> {
+    let mut out = match OpenOptions::new().write(true).create_new(true).open(to) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("can't create {}: {}", to, e)),
+    };
+    let size = disk.size();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut at = 0u64;
+    while at < size {
+        let n = disk.read_at(at, &mut buf);
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = out.write_all(&buf[..n]) {
+            return Err(format!("can't write {}: {}", to, e));
+        }
+        at += n as u64;
+        if !each(at, size) {
+            return Err("stopped".to_string());
+        }
+    }
+    match out.sync_all() {
+        Ok(()) => Ok(at),
+        Err(e) => Err(format!("can't finish {}: {}", to, e)),
+    }
+}

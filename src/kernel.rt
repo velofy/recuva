@@ -1,0 +1,63 @@
+//! The part of the engine that has contracts.
+//!
+//! Every offset that comes from a damaged disk goes through these functions
+//! before it is used. They never panic, whatever the disk says, and the ones
+//! that pick a length are proved to stay inside the volume.
+
+/// A byte, or 0 past the end.
+#[never_panics]
+pub fn u8_at(b: &[u8], o: usize) -> u8 {
+    match b.get(o) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+#[never_panics]
+pub fn le16(b: &[u8], o: usize) -> u16 {
+    (u8_at(b, o) as u16) | ((u8_at(b, o.saturating_add(1)) as u16) << 8)
+}
+
+#[never_panics]
+pub fn le32(b: &[u8], o: usize) -> u32 {
+    (le16(b, o) as u32) | ((le16(b, o.saturating_add(2)) as u32) << 16)
+}
+
+#[never_panics]
+pub fn le64(b: &[u8], o: usize) -> u64 {
+    (le32(b, o) as u64) | ((le32(b, o.saturating_add(4)) as u64) << 32)
+}
+
+#[never_panics]
+pub fn be16(b: &[u8], o: usize) -> u16 {
+    ((u8_at(b, o) as u16) << 8) | (u8_at(b, o.saturating_add(1)) as u16)
+}
+
+#[never_panics]
+pub fn be32(b: &[u8], o: usize) -> u32 {
+    ((be16(b, o) as u32) << 16) | (be16(b, o.saturating_add(2)) as u32)
+}
+
+#[never_panics]
+pub fn be64(b: &[u8], o: usize) -> u64 {
+    ((be32(b, o) as u64) << 32) | (be32(b, o.saturating_add(4)) as u64)
+}
+
+/// How many bytes a read of `want` bytes at `off` may take from a volume of `total` bytes.
+#[total]
+pub fn fit(off: u64, want: u64, total: u64) -> u64
+    ensures { (result ≤ want) × (result ≤ total) }
+{
+    if off < total {
+        let left = total - off;
+        if want < left { want } else { left }
+    } else {
+        0
+    }
+}
+
+/// Whether two byte ranges share a byte. Never overflows.
+#[never_panics]
+pub fn overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+}

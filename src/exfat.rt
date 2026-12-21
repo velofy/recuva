@@ -1,0 +1,21 @@
+//! exFAT.
+
+use crate::disk::Source;
+use crate::model::{Hint, Hints, Sink, Volume};
+
+/// Recognizes the file system that starts at `base`. `len` is the room it may take.
+pub fn probe(_src: &dyn Source, _base: u64, _len: u64) -> Option<Volume> {
+    None
+}
+
+/// Reports every live and deleted file that the volume's own records describe.
+pub fn scan(_src: &dyn Source, _vol: &Volume, _sink: &mut dyn Sink) {}
+
+/// Recognizes a structure of this file system at the start of a sector.
+/// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
+pub fn sniff(_sector: &[u8]) -> Option<Hint> {
+    None
+}
+
+/// Reports files from what the sweep saw, that `scan` can't reach.
+pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}

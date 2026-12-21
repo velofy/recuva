@@ -1,0 +1,8 @@
+/target
+/build
+/dist
+/tests/out
+*.img
+*.dmg
+.DS_Store
+__pycache__/

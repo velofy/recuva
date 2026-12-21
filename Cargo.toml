@@ -1,0 +1,22 @@
+[package]
+name = "recuva"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "File recovery for macOS, Windows and Linux, written in Rattle."
+repository = "https://github.com/velofy/recuva"
+build = "portable/build.rs"
+publish = false
+
+[[bin]]
+name = "recuva"
+path = "portable/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,22 @@
+//! Recognizing and rebuilding photos and pictures. See `carve.rt`.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::ranges::Ranges;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Todo,
+}
+
+pub fn detect(_sector: &[u8]) -> Option<Kind> {
+    None
+}
+
+pub fn carve(_src: &dyn Source, _kind: Kind, _off: u64, _end: u64, _used: &Ranges) -> Option<Carved> {
+    None
+}
+
+pub fn agrees(_ext: &str, _head: &[u8]) -> Option<bool> {
+    None
+}

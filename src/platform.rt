@@ -1,0 +1,224 @@
+//! Linux: listing and opening disks. The macOS and Windows versions are in `portable/`.
+
+use std::fs::{self, File};
+use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, MetadataExt};
+
+/// A disk or a partition that can be scanned.
+#[derive(Clone, Debug, Default)]
+pub struct Device {
+    pub path: String,
+    pub name: String,
+    pub model: String,
+    pub size: u64,
+    /// `disk`, `partition` or `image`.
+    pub kind: String,
+    /// What the system says it holds, such as `ext4`, or an empty string.
+    pub fs: String,
+    pub mount: String,
+    /// The disk that a partition is on.
+    pub parent: String,
+    pub removable: bool,
+    pub ssd: bool,
+    /// Whether the system tells the drive which blocks are free. After that, most SSDs
+    /// give zeros for a deleted file.
+    pub trim: bool,
+}
+
+fn first_line(path: &str) -> String {
+    match fs::read_to_string(path) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+fn mounts() -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let all = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    for line in all.lines() {
+        let w: Vec<&str> = line.split(' ').collect();
+        if w.len() > 2 && w[0].starts_with("/dev/") {
+            out.push((w[0].to_string(), w[1].replace("\\040", " "), w[2].to_string()));
+        }
+    }
+    out
+}
+
+pub fn devices() -> Vec<Device> {
+    let mut out = Vec::new();
+    let mounts = mounts();
+    let entries = match fs::read_dir("/sys/block") {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    let mut names: Vec<String> = Vec::new();
+    for e in entries {
+        if let Ok(e) = e {
+            names.push(e.file_name().to_string_lossy().to_string());
+        }
+    }
+    names.sort();
+    for name in names.iter() {
+        if name.starts_with("ram") || name.starts_with("zram") {
+            continue;
+        }
+        let dir = format!("/sys/block/{}", name);
+        let size = first_line(&format!("{}/size", dir)).parse::<u64>().unwrap_or(0) * 512;
+        if size == 0 {
+            continue;
+        }
+        let path = format!("/dev/{}", name);
+        let ssd = first_line(&format!("{}/queue/rotational", dir)) == "0";
+        let trim = first_line(&format!("{}/queue/discard_max_bytes", dir)).parse::<u64>().unwrap_or(0) > 0;
+        let removable = first_line(&format!("{}/removable", dir)) == "1";
+        let (mount, kind_fs) = mounted(&mounts, &path);
+        out.push(Device {
+            path: path.clone(),
+            name: name.clone(),
+            model: first_line(&format!("{}/device/model", dir)),
+            size,
+            kind: "disk".to_string(),
+            fs: kind_fs,
+            mount,
+            parent: String::new(),
+            removable,
+            ssd,
+            trim,
+        });
+        let mut parts: Vec<String> = Vec::new();
+        if let Ok(all) = fs::read_dir(&dir) {
+            for e in all {
+                if let Ok(e) = e {
+                    let part = e.file_name().to_string_lossy().to_string();
+                    if part.starts_with(name.as_str()) {
+                        parts.push(part);
+                    }
+                }
+            }
+        }
+        parts.sort();
+        for part in parts.iter() {
+            let size = first_line(&format!("{}/{}/size", dir, part)).parse::<u64>().unwrap_or(0) * 512;
+            let at = format!("/dev/{}", part);
+            let (mount, kind_fs) = mounted(&mounts, &at);
+            out.push(Device {
+                path: at,
+                name: part.clone(),
+                model: String::new(),
+                size,
+                kind: "partition".to_string(),
+                fs: kind_fs,
+                mount,
+                parent: path.clone(),
+                removable,
+                ssd,
+                trim,
+            });
+        }
+    }
+    out
+}
+
+fn mounted(all: &[(String, String, String)], path: &str) -> (String, String) {
+    for (dev, at, fs) in all.iter() {
+        if dev == path {
+            return (at.clone(), fs.clone());
+        }
+    }
+    (String::new(), String::new())
+}
+
+/// Opens a source read-only. Gives its size and its sector size too.
+pub fn open(path: &str) -> Result<(File, u64, u32), String> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("can't open {}: {}", path, e)),
+    };
+    let size = match file.seek(SeekFrom::End(0)) {
+        Ok(n) => n,
+        Err(e) => return Err(format!("can't find the size of {}: {}", path, e)),
+    };
+    let mut sector = 512u32;
+    if let Some(name) = path.strip_prefix("/dev/") {
+        let one = first_line(&format!("/sys/class/block/{}/queue/logical_block_size", name));
+        let up = first_line(&format!("/sys/class/block/{}/../queue/logical_block_size", name));
+        sector = one.parse::<u32>().or(up.parse::<u32>()).unwrap_or(512);
+    }
+    Ok((file, size, sector))
+}
+
+pub fn read_at(file: &File, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+    match file.read_at(buf, off) {
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("{}", e)),
+    }
+}
+
+/// Whether writing into `dir` would write to the disk that is being recovered.
+pub fn on_source(dir: &str, source: &str) -> bool {
+    let to = match fs::metadata(dir) {
+        Ok(m) => m.dev(),
+        Err(_) => return false,
+    };
+    let from = match fs::metadata(source) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let rdev = from.rdev();
+    if rdev == 0 {
+        // An image is a file. Another file beside it does it no harm.
+        return false;
+    }
+    let disk = |dev: u64| {
+        let major = (dev >> 8) & 0xFFF;
+        let minor = (dev & 0xFF) | ((dev >> 12) & 0xF_FF00);
+        match fs::canonicalize(format!("/sys/dev/block/{}:{}", major, minor)) {
+            Ok(p) => {
+                let p = p.to_string_lossy().to_string();
+                let is_part = fs::metadata(format!("{}/partition", p)).is_ok();
+                match p.rfind('/') {
+                    Some(at) if is_part => p[..at].to_string(),
+                    _ => p,
+                }
+            }
+            Err(_) => format!("{}", dev),
+        }
+    };
+    disk(to) == disk(rdev)
+}
+
+/// Whether this process may read raw disks.
+pub fn elevated() -> bool {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let ids: Vec<&str> = rest.split_whitespace().collect();
+            return ids.len() > 1 && ids[1] == "0";
+        }
+    }
+    false
+}
+
+pub fn elevation_hint() -> &'static str {
+    "Run it with sudo to read disks directly."
+}
+
+/// Opens a page in the user's browser. Returns whether it could.
+pub fn open_url(_url: &str) -> bool {
+    false
+}
+
+pub fn home() -> String {
+    std::env::var("HOME").unwrap_or("/".to_string())
+}
+
+pub fn system() -> &'static str {
+    "linux"
+}
+
+/// Sets a recovered file's time of last change.
+pub fn set_modified(file: &File, secs: i64) {
+    if secs > 0 {
+        let _ = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64));
+    }
+}

@@ -1,0 +1,194 @@
+//! Names, times and sizes.
+
+/// Decodes UTF-16, little-endian. A broken pair becomes U+FFFD.
+pub fn utf16le(b: &[u8]) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        units.push((pair[0] as u16) | ((pair[1] as u16) << 8));
+    }
+    utf16(&units)
+}
+
+/// Decodes UTF-16, big-endian.
+pub fn utf16be(b: &[u8]) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        units.push((pair[1] as u16) | ((pair[0] as u16) << 8));
+    }
+    utf16(&units)
+}
+
+fn utf16(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let mut i = 0usize;
+    while i < units.len() {
+        let a = units[i] as u32;
+        i += 1;
+        if (0xD800..0xDC00).contains(&a) && i < units.len() {
+            let b = units[i] as u32;
+            if (0xDC00..0xE000).contains(&b) {
+                i += 1;
+                let c = 0x10000 + ((a - 0xD800) << 10) + (b - 0xDC00);
+                out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                continue;
+            }
+        }
+        out.push(char::from_u32(a).unwrap_or('\u{FFFD}'));
+    }
+    out
+}
+
+/// Decodes UTF-8, and replaces what isn't.
+pub fn utf8(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).to_string()
+}
+
+/// The upper half of code page 437, which FAT short names use by default.
+const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{A0}";
+
+pub fn cp437(b: &[u8]) -> String {
+    let mut out = String::new();
+    for x in b.iter() {
+        if *x < 128 {
+            out.push(*x as char);
+        } else {
+            out.push(CP437.chars().nth(*x as usize - 128).unwrap_or('_'));
+        }
+    }
+    out
+}
+
+/// Whether a name could be real: no control characters and not mostly replacements.
+pub fn plausible(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut odd = 0usize;
+    let mut all = 0usize;
+    for c in name.chars() {
+        all += 1;
+        if (c as u32) < 32 || c == '/' {
+            return false;
+        }
+        if c == '\u{FFFD}' {
+            odd += 1;
+        }
+    }
+    odd * 4 < all
+}
+
+/// Makes one path component safe to create on any system. The result is never empty,
+/// `.` or `..`, and has no separator.
+pub fn safe_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        let bad = (c as u32) < 32 || c == '\u{7F}' || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        out.push(if bad { '_' } else { c });
+        if out.len() >= 200 {
+            break;
+        }
+    }
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    let stem = match out.find('.') {
+        Some(at) => out[..at].to_ascii_uppercase(),
+        None => out.to_ascii_uppercase(),
+    };
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+    if device { format!("_{}", out) } else { out }
+}
+
+/// 100 ns steps since 1601 (NTFS) to Unix seconds.
+pub fn filetime(t: u64) -> i64 {
+    if t == 0 {
+        return 0;
+    }
+    (t / 10_000_000) as i64 - 11_644_473_600
+}
+
+/// Seconds since 1904 (HFS+) to Unix seconds.
+pub fn hfs_time(t: u32) -> i64 {
+    if t == 0 { 0 } else { t as i64 - 2_082_844_800 }
+}
+
+/// A FAT date and time, which have no zone, to Unix seconds.
+pub fn dos_time(date: u16, time: u16) -> i64 {
+    if date == 0 {
+        return 0;
+    }
+    let year = 1980 + (date >> 9) as i64;
+    let month = ((date >> 5) & 15) as i64;
+    let day = (date & 31) as i64;
+    if !(1..=12).contains(&month) || day < 1 {
+        return 0;
+    }
+    let secs = (time >> 11) as i64 * 3600 + ((time >> 5) & 63) as i64 * 60 + (time & 31) as i64 * 2;
+    days(year, month, day) * 86400 + secs
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar.
+pub fn days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// `2026-12-21 15:04:05`, in UTC, or `-` for 0.
+pub fn show_time(t: i64) -> String {
+    if t == 0 {
+        return "-".to_string();
+    }
+    let day = t.div_euclid(86400);
+    let sec = t.rem_euclid(86400);
+    let z = day + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, sec / 3600, sec / 60 % 60, sec % 60)
+}
+
+/// `1.4 GB`, in powers of 1000, as disks are sold.
+pub fn show_size(n: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let mut x = n as f64;
+    let mut i = 0usize;
+    while x >= 1000.0 && i < 5 {
+        x /= 1000.0;
+        i += 1;
+    }
+    if i == 0 { format!("{} B", n) } else { format!("{:.1} {}", x, units[i]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times() {
+        assert_eq!(show_time(filetime(132_223_104_000_000_000)), "2020-01-01 00:00:00");
+        assert_eq!(show_time(dos_time(0x5021, 0)), "2020-01-01 00:00:00");
+        assert_eq!(show_time(1_000_000_000), "2001-09-09 01:46:40");
+        assert_eq!(days(1970, 1, 1), 0);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(safe_name("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(safe_name(".."), "_");
+        assert_eq!(safe_name("con.txt"), "_con.txt");
+        assert_eq!(utf16le(&[0x41, 0, 0x3D, 0xD8, 0, 0xDE]), "A\u{1F600}");
+    }
+}

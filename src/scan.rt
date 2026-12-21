@@ -1,0 +1,595 @@
+//! A scan, from the partition table to the last rebuilt file.
+//!
+//! 1. **Volumes**: read the partition tables and recognize each file system.
+//! 2. **Records**: let each file system's module list its live and deleted files.
+//! 3. **Sweep** (deep scans): read the whole source once, in parallel. Each sector is
+//!    checked for the start of a known file format and for file system structures.
+//! 4. **Lost records**: follow those structures: old volumes, orphaned records, journals.
+//! 5. **Rebuild**: rebuild files from their content where no record is left.
+
+use crate::carve::{self, Format};
+use crate::content;
+use crate::disk::{Disk, Source};
+use crate::model::{Found, FsKind, Group, Health, Hint, Hints, Origin, Run, Sink, Volume};
+use crate::ranges::Ranges;
+use crate::volume;
+use crate::{apfs, exfat, ext, fat, hfs, ntfs};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const CHUNK: usize = 4 * 1024 * 1024;
+/// How far past a sector the detectors can look.
+pub const LOOK: usize = 4096;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Read the whole source, and not just the file systems' records.
+    pub deep: bool,
+    /// Look for file content inside live files too.
+    pub everywhere: bool,
+    /// 0 picks a number for the machine.
+    pub threads: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    Waiting,
+    Volumes,
+    Records,
+    Sweep,
+    LostRecords,
+    Rebuild,
+    Done,
+    Stopped,
+}
+
+impl Stage {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Stage::Waiting => "waiting",
+            Stage::Volumes => "volumes",
+            Stage::Records => "records",
+            Stage::Sweep => "sweep",
+            Stage::LostRecords => "lost-records",
+            Stage::Rebuild => "rebuild",
+            Stage::Done => "done",
+            Stage::Stopped => "stopped",
+        }
+    }
+    fn from_code(n: u32) -> Stage {
+        match n {
+            0 => Stage::Waiting,
+            1 => Stage::Volumes,
+            2 => Stage::Records,
+            3 => Stage::Sweep,
+            4 => Stage::LostRecords,
+            5 => Stage::Rebuild,
+            6 => Stage::Done,
+            _ => Stage::Stopped,
+        }
+    }
+    fn code(&self) -> u32 {
+        match self {
+            Stage::Waiting => 0,
+            Stage::Volumes => 1,
+            Stage::Records => 2,
+            Stage::Sweep => 3,
+            Stage::LostRecords => 4,
+            Stage::Rebuild => 5,
+            Stage::Done => 6,
+            Stage::Stopped => 7,
+        }
+    }
+}
+
+/// One scan of one source. The interface reads it while the scan runs.
+pub struct Session {
+    pub path: String,
+    pub disk: Arc<Disk>,
+    pub options: Options,
+    files: Mutex<Vec<Arc<Found>>>,
+    volumes: Mutex<Vec<Volume>>,
+    notes: Mutex<Vec<String>>,
+    stage: AtomicU32,
+    done: AtomicU64,
+    total: AtomicU64,
+    stop: AtomicBool,
+    pause: AtomicBool,
+    began: Instant,
+    /// Milliseconds that the scan took, once it has ended.
+    took: AtomicU64,
+}
+
+impl Session {
+    pub fn new(path: &str, options: Options) -> Result<Session, String> {
+        Ok(Session {
+            path: path.to_string(),
+            disk: Arc::new(Disk::open(path)?),
+            options,
+            files: Mutex::new(Vec::new()),
+            volumes: Mutex::new(Vec::new()),
+            notes: Mutex::new(Vec::new()),
+            stage: AtomicU32::new(0),
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            began: Instant::now(),
+            took: AtomicU64::new(0),
+        })
+    }
+
+    pub fn stage(&self) -> Stage {
+        Stage::from_code(self.stage.load(Ordering::SeqCst))
+    }
+    pub fn finished(&self) -> bool {
+        matches!(self.stage(), Stage::Done | Stage::Stopped)
+    }
+    /// How far the current stage is, as bytes or items done and in all.
+    pub fn progress(&self) -> (u64, u64) {
+        (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
+    }
+    pub fn millis(&self) -> u64 {
+        let took = self.took.load(Ordering::SeqCst);
+        if took > 0 { took } else { self.began.elapsed().as_millis() as u64 }
+    }
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.pause.store(false, Ordering::SeqCst);
+    }
+    pub fn set_paused(&self, on: bool) {
+        self.pause.store(on, Ordering::SeqCst);
+    }
+    pub fn paused(&self) -> bool {
+        self.pause.load(Ordering::SeqCst)
+    }
+    /// The files found so far. Cheap: each is shared.
+    pub fn files(&self) -> Vec<Arc<Found>> {
+        self.files.lock().unwrap().clone()
+    }
+    pub fn file(&self, id: u32) -> Option<Arc<Found>> {
+        self.files.lock().unwrap().get(id as usize).cloned()
+    }
+    pub fn count(&self) -> usize {
+        self.files.lock().unwrap().len()
+    }
+    pub fn volumes(&self) -> Vec<Volume> {
+        self.volumes.lock().unwrap().clone()
+    }
+    pub fn notes(&self) -> Vec<String> {
+        self.notes.lock().unwrap().clone()
+    }
+    pub fn note(&self, text: String) {
+        self.notes.lock().unwrap().push(text);
+    }
+
+    fn enter(&self, stage: Stage, total: u64) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        self.stage.store(stage.code(), Ordering::SeqCst);
+    }
+
+    /// Waits while the scan is paused. Returns whether to stop.
+    fn halted(&self) -> bool {
+        while self.pause.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn threads(&self) -> usize {
+        if self.options.threads > 0 {
+            return self.options.threads.min(64);
+        }
+        match std::thread::available_parallelism() {
+            Ok(n) => n.get().clamp(2, 16),
+            Err(_) => 4,
+        }
+    }
+
+    fn push(&self, mut file: Found) {
+        let mut files = self.files.lock().unwrap();
+        file.id = files.len() as u32;
+        files.push(Arc::new(file));
+    }
+}
+
+/// Says which files are the same one: where the content starts, and its size.
+fn identity(file: &Found) -> (u64, u64) {
+    for run in file.runs.iter() {
+        if !run.is_hole() {
+            return (run.off, file.size);
+        }
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for x in file.name.as_bytes().iter().chain(file.inline.iter()) {
+        h = (h ^ (*x as u64)).wrapping_mul(0x100_0000_01b3);
+    }
+    (h | (1 << 63), file.size)
+}
+
+struct Collector<'a> {
+    session: &'a Session,
+    volume: u16,
+    seen: HashSet<(u64, u64)>,
+    /// Where deleted files are kept until the live ones are all known.
+    held: Vec<Found>,
+    used: Vec<(u64, u64)>,
+}
+
+impl<'a> Sink for Collector<'a> {
+    fn emit(&mut self, mut file: Found) {
+        file.volume = self.volume;
+        if file.origin == Origin::Live {
+            for run in file.runs.iter() {
+                if !run.is_hole() {
+                    self.used.push((run.off, run.len));
+                }
+            }
+            self.seen.insert(identity(&file));
+            file.health = Health::Good;
+            self.session.push(file);
+            return;
+        }
+        if file.size == 0 || !self.seen.insert(identity(&file)) {
+            return;
+        }
+        self.held.push(file);
+    }
+    fn progress(&mut self, done: u64, total: u64) {
+        self.session.total.store(total, Ordering::Relaxed);
+        self.session.done.store(done, Ordering::Relaxed);
+    }
+    fn stopped(&self) -> bool {
+        self.session.halted()
+    }
+    fn note(&mut self, text: String) {
+        self.session.note(text);
+    }
+}
+
+/// Grades a deleted file by what has become of its blocks.
+fn grade(src: &dyn Source, file: &mut Found, used: &Ranges) {
+    if !file.inline.is_empty() && file.runs.is_empty() {
+        file.health = Health::Good;
+        return;
+    }
+    let mut stored = 0u64;
+    let mut reused = 0u64;
+    for run in file.runs.iter() {
+        if !run.is_hole() {
+            stored += run.len;
+            reused += used.covered(run.off, run.len);
+        }
+    }
+    let mapped = file.runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
+    let short = file.codec == crate::model::Codec::Plain && mapped < file.size;
+    if stored == 0 {
+        file.health = Health::Poor;
+        return;
+    }
+    let mut head = vec![0u8; LOOK.min(file.size as usize)];
+    content::read(src, file, 0, &mut head);
+    let blank = head.iter().all(|x| *x == 0);
+    let fits = carve::agrees(&file.ext, &head);
+    file.health = if reused >= stored || blank || fits == Some(false) {
+        Health::Poor
+    } else if reused > 0 || short {
+        Health::Partial
+    } else {
+        Health::Good
+    };
+}
+
+/// Runs the whole scan on this thread and its helpers. Returns when it is done or stopped.
+pub fn run(session: &Session) {
+    let src: &dyn Source = &*session.disk;
+    session.enter(Stage::Volumes, 0);
+    let mut vols = volume::list(src);
+    *session.volumes.lock().unwrap() = vols.clone();
+
+    let mut sink = Collector { session, volume: 0, seen: HashSet::new(), held: Vec::new(), used: Vec::new() };
+    session.enter(Stage::Records, 0);
+    for (i, vol) in vols.iter().enumerate() {
+        if session.halted() {
+            break;
+        }
+        sink.volume = i as u16;
+        volume::scan(src, vol, &mut sink);
+    }
+    release(session, src, &mut sink);
+
+    if session.options.deep && !session.halted() {
+        let (hints, hits) = sweep(session, src);
+        if !session.halted() {
+            session.enter(Stage::LostRecords, 0);
+            for vol in lost_volumes(src, &hints, &vols) {
+                if session.halted() {
+                    break;
+                }
+                vols.push(vol.clone());
+                *session.volumes.lock().unwrap() = vols.clone();
+                sink.volume = (vols.len() - 1) as u16;
+                let mut old = Demote { inner: &mut sink };
+                volume::scan(src, &vol, &mut old);
+            }
+            sink.volume = 0;
+            volume::harvest(src, &hints, &vols, &mut sink);
+            release(session, src, &mut sink);
+        }
+        if !session.halted() {
+            rebuild(session, src, &sink, hits);
+        }
+    }
+    let bad = session.disk.bad_ranges();
+    if !bad.is_empty() {
+        let lost = bad.iter().fold(0u64, |sum, r| sum + r.len);
+        session.note(format!("{} bytes could not be read, in {} places. They are zeros in the output.", lost, bad.len()));
+    }
+    session.took.store(session.began.elapsed().as_millis().max(1) as u64, Ordering::SeqCst);
+    let end = if session.stop.load(Ordering::SeqCst) { Stage::Stopped } else { Stage::Done };
+    session.enter(end, 0);
+}
+
+/// Grades the deleted files that were held back, and adds them to the session.
+fn release(session: &Session, src: &dyn Source, sink: &mut Collector) {
+    let used = Ranges::build(sink.used.clone());
+    let held = std::mem::take(&mut sink.held);
+    for mut file in held {
+        if file.health == Health::Unknown {
+            grade(src, &mut file, &used);
+        }
+        session.push(file);
+    }
+}
+
+/// Reports a lost volume's live files as lost: nothing protects their blocks now.
+struct Demote<'a, 'b> {
+    inner: &'a mut Collector<'b>,
+}
+
+impl<'a, 'b> Sink for Demote<'a, 'b> {
+    fn emit(&mut self, mut file: Found) {
+        file.origin = Origin::Lost;
+        self.inner.emit(file);
+    }
+    fn progress(&mut self, done: u64, total: u64) {
+        self.inner.progress(done, total);
+    }
+    fn stopped(&self) -> bool {
+        self.inner.stopped()
+    }
+    fn note(&mut self, text: String) {
+        self.inner.note(text);
+    }
+}
+
+pub fn is_zero(b: &[u8]) -> bool {
+    let mut parts = b.chunks_exact(64);
+    for p in parts.by_ref() {
+        let mut x = 0u8;
+        for y in p.iter() {
+            x |= *y;
+        }
+        if x != 0 {
+            return false;
+        }
+    }
+    parts.remainder().iter().all(|x| *x == 0)
+}
+
+/// Reads the whole source once.
+fn sweep(session: &Session, src: &dyn Source) -> (Hints, Vec<(u64, Format)>) {
+    let size = src.size();
+    session.enter(Stage::Sweep, size);
+    let next = AtomicU64::new(0);
+    let hints: Mutex<Hints> = Mutex::new(Vec::new());
+    let hits: Mutex<Vec<(u64, Format)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..session.threads() {
+            scope.spawn(|| {
+                let mut buf = vec![0u8; CHUNK + LOOK];
+                let mut my_hints: Hints = Vec::new();
+                let mut my_hits: Vec<(u64, Format)> = Vec::new();
+                loop {
+                    let start = next.fetch_add(CHUNK as u64, Ordering::Relaxed);
+                    if start >= size || session.halted() {
+                        break;
+                    }
+                    let got = src.read_at(start, &mut buf);
+                    let here = got.min(CHUNK);
+                    look(&buf, here, start, &mut my_hints, &mut my_hits);
+                    session.done.fetch_add(here as u64, Ordering::Relaxed);
+                }
+                hints.lock().unwrap().append(&mut my_hints);
+                hits.lock().unwrap().append(&mut my_hits);
+            });
+        }
+    });
+    let mut hints = std::mem::take(&mut *hints.lock().unwrap());
+    let mut hits = std::mem::take(&mut *hits.lock().unwrap());
+    hints.sort_by(|a, b| a.1.cmp(&b.1));
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
+    (hints, hits)
+}
+
+/// Checks each sector of a chunk. `buf` has `LOOK` more bytes than the chunk.
+fn look(buf: &[u8], len: usize, start: u64, hints: &mut Hints, hits: &mut Vec<(u64, Format)>) {
+    let mut at = 0usize;
+    while at < len {
+        if at % 4096 == 0 && at + 4096 <= len && is_zero(&buf[at..at + 4096]) {
+            at += 4096;
+            continue;
+        }
+        let sector = &buf[at..at + LOOK];
+        if !is_zero(&sector[..512]) {
+            let off = start + at as u64;
+            if let Some(format) = carve::detect(sector) {
+                hits.push((off, format));
+            }
+            if let Some(hint) = sniff(sector) {
+                hints.push((hint, off));
+            }
+        }
+        at += 512;
+    }
+}
+
+fn sniff(sector: &[u8]) -> Option<Hint> {
+    if let Some(h) = ntfs::sniff(sector) {
+        return Some(h);
+    }
+    if let Some(h) = fat::sniff(sector) {
+        return Some(h);
+    }
+    if let Some(h) = exfat::sniff(sector) {
+        return Some(h);
+    }
+    if let Some(h) = ext::sniff(sector) {
+        return Some(h);
+    }
+    if let Some(h) = apfs::sniff(sector) {
+        return Some(h);
+    }
+    hfs::sniff(sector)
+}
+
+/// Volumes whose first structure is still on the source, though no table lists them.
+fn lost_volumes(src: &dyn Source, hints: &Hints, known: &[Volume]) -> Vec<Volume> {
+    let mut out: Vec<Volume> = Vec::new();
+    for (hint, off) in hints.iter() {
+        let base = match hint {
+            Hint::Boot | Hint::ApfsContainer => *off,
+            Hint::ExtSuper | Hint::HfsHeader => off.saturating_sub(1024),
+            _ => continue,
+        };
+        // A header inside a volume that was already read is its own copy.
+        let mut inside = false;
+        for v in known.iter().chain(out.iter()) {
+            if v.base == base || (base > v.base && base < v.base.saturating_add(v.len) && *hint != Hint::Boot) {
+                inside = true;
+            }
+        }
+        if inside {
+            continue;
+        }
+        if let Some(mut v) = volume::probe(src, base, src.size() - base) {
+            v.lost = true;
+            out.push(v);
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+/// Rebuilds files from their content, where the sweep saw one start.
+fn rebuild(session: &Session, src: &dyn Source, sink: &Collector, hits: Vec<(u64, Format)>) {
+    session.enter(Stage::Rebuild, hits.len() as u64);
+    let used = if session.options.everywhere { Ranges::new() } else { Ranges::build(sink.used.clone()) };
+    // A file that a record already gives in good health needs no second copy.
+    let mut known: HashSet<u64> = HashSet::new();
+    for f in session.files().iter() {
+        if f.health == Health::Good && f.origin != Origin::Live {
+            if let Some(run) = f.runs.first() {
+                known.insert(run.off);
+            }
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let claimed: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+    let made: Mutex<Vec<(u64, carve::Carved)>> = Mutex::new(Vec::new());
+    let size = src.size();
+    std::thread::scope(|scope| {
+        for _ in 0..session.threads() {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= hits.len() || session.halted() {
+                        return;
+                    }
+                    session.done.fetch_add(1, Ordering::Relaxed);
+                    let (off, format) = hits[i];
+                    if known.contains(&off) || used.contains(off) || within(&claimed, off) {
+                        continue;
+                    }
+                    if let Some(file) = carve::carve(src, format, off, size, &used) {
+                        if file.health == Health::Good {
+                            let mut all = claimed.lock().unwrap();
+                            for run in file.runs.iter() {
+                                all.insert(run.off, run.off.saturating_add(run.len));
+                            }
+                        }
+                        made.lock().unwrap().push((off, file));
+                    }
+                }
+            });
+        }
+    });
+    let mut made = std::mem::take(&mut *made.lock().unwrap());
+    made.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut count = 0u32;
+    for (off, file) in made {
+        // Something that a whole file contains, such as a photo's thumbnail.
+        let nested = {
+            let all = claimed.lock().unwrap();
+            match all.range(..off).next_back() {
+                Some((_, end)) => off < *end,
+                None => false,
+            }
+        };
+        if nested {
+            continue;
+        }
+        count += 1;
+        let name = if file.name.is_empty() { format!("{}-{:06}", file.ext, count) } else { file.name.clone() };
+        let mut found =
+            Found::new(format!("{}.{}", name, file.ext), String::new(), file.size, FsKind::Raw, Origin::Carved);
+        found.ext = file.ext.to_string();
+        found.runs = file.runs;
+        found.health = file.health;
+        found.created = file.created;
+        found.modified = file.created;
+        session.push(found);
+    }
+}
+
+fn within(claimed: &Mutex<BTreeMap<u64, u64>>, off: u64) -> bool {
+    let all = claimed.lock().unwrap();
+    match all.range(..off).next_back() {
+        Some((_, end)) => off < *end,
+        None => false,
+    }
+}
+
+/// How many files each group has, with their bytes.
+pub fn totals(files: &[Arc<Found>]) -> Vec<(Group, u64, u64)> {
+    let mut out = vec![
+        (Group::Image, 0u64, 0u64),
+        (Group::Video, 0, 0),
+        (Group::Audio, 0, 0),
+        (Group::Document, 0, 0),
+        (Group::Archive, 0, 0),
+        (Group::Database, 0, 0),
+        (Group::Code, 0, 0),
+        (Group::Other, 0, 0),
+    ];
+    for f in files.iter() {
+        let g = f.group();
+        for t in out.iter_mut() {
+            if t.0 == g {
+                t.1 += 1;
+                t.2 = t.2.saturating_add(f.size);
+            }
+        }
+    }
+    out
+}
+
+/// Keeps `Run` in this module's public surface for the callers that build files by hand.
+pub fn whole(off: u64, len: u64) -> Vec<Run> {
+    vec![Run::new(off, len)]
+}

@@ -1,0 +1,259 @@
+//! Just enough JSON: a writer for replies and manifests, and a reader for requests.
+
+/// Appends a string literal, with its quotes.
+pub fn string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            c if (c as u32) < 32 || c == '\u{2028}' || c == '\u{2029}' || c == '\u{7F}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Appends `"name":`, after a comma if the object already has a member.
+pub fn key(out: &mut String, name: &str) {
+    if !out.ends_with('{') {
+        out.push(',');
+    }
+    string(out, name);
+    out.push(':');
+}
+
+pub fn put_str(out: &mut String, name: &str, value: &str) {
+    key(out, name);
+    string(out, value);
+}
+
+pub fn put_num(out: &mut String, name: &str, value: u64) {
+    key(out, name);
+    out.push_str(&format!("{}", value));
+}
+
+pub fn put_int(out: &mut String, name: &str, value: i64) {
+    key(out, name);
+    out.push_str(&format!("{}", value));
+}
+
+pub fn put_bool(out: &mut String, name: &str, value: bool) {
+    key(out, name);
+    out.push_str(if value { "true" } else { "false" });
+}
+
+#[derive(Clone, Debug)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    List(Vec<Value>),
+    Map(Vec<(String, Value)>),
+}
+
+impl Value {
+    pub fn get(&self, name: &str) -> &Value {
+        if let Value::Map(all) = self {
+            for (k, v) in all.iter() {
+                if k == name {
+                    return v;
+                }
+            }
+        }
+        &Value::Null
+    }
+    pub fn as_str(&self) -> &str {
+        match self {
+            Value::Str(s) => s.as_str(),
+            _ => "",
+        }
+    }
+    pub fn as_bool(&self) -> bool {
+        matches!(self, Value::Bool(true))
+    }
+    pub fn as_u64(&self) -> u64 {
+        match self {
+            Value::Num(x) if *x > 0.0 => *x as u64,
+            _ => 0,
+        }
+    }
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+}
+
+pub fn parse(text: &str) -> Option<Value> {
+    let b = text.as_bytes();
+    let mut p = Parser { b, at: 0 };
+    let v = p.value(0)?;
+    p.space();
+    if p.at == b.len() { Some(v) } else { None }
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn space(&mut self) {
+        while self.at < self.b.len() && matches!(self.b[self.at], b' ' | b'\n' | b'\r' | b'\t') {
+            self.at += 1;
+        }
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        self.space();
+        if self.at < self.b.len() && self.b[self.at] == c {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn word(&mut self, w: &str, v: Value) -> Option<Value> {
+        let end = self.at + w.len();
+        if end <= self.b.len() && &self.b[self.at..end] == w.as_bytes() {
+            self.at = end;
+            Some(v)
+        } else {
+            None
+        }
+    }
+    fn value(&mut self, depth: u32) -> Option<Value> {
+        self.space();
+        if depth > 32 || self.at >= self.b.len() {
+            return None;
+        }
+        match self.b[self.at] {
+            b'n' => self.word("null", Value::Null),
+            b't' => self.word("true", Value::Bool(true)),
+            b'f' => self.word("false", Value::Bool(false)),
+            b'"' => Some(Value::Str(self.text()?)),
+            b'[' => {
+                self.at += 1;
+                let mut all = Vec::new();
+                if self.eat(b']') {
+                    return Some(Value::List(all));
+                }
+                loop {
+                    all.push(self.value(depth + 1)?);
+                    if self.eat(b']') {
+                        return Some(Value::List(all));
+                    }
+                    if !self.eat(b',') {
+                        return None;
+                    }
+                }
+            }
+            b'{' => {
+                self.at += 1;
+                let mut all = Vec::new();
+                if self.eat(b'}') {
+                    return Some(Value::Map(all));
+                }
+                loop {
+                    self.space();
+                    let name = self.text()?;
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    all.push((name, self.value(depth + 1)?));
+                    if self.eat(b'}') {
+                        return Some(Value::Map(all));
+                    }
+                    if !self.eat(b',') {
+                        return None;
+                    }
+                }
+            }
+            _ => {
+                let from = self.at;
+                while self.at < self.b.len() && matches!(self.b[self.at], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    self.at += 1;
+                }
+                let text = std::str::from_utf8(&self.b[from..self.at]).ok()?;
+                match text.parse::<f64>() {
+                    Ok(x) => Some(Value::Num(x)),
+                    Err(_) => None,
+                }
+            }
+        }
+    }
+    fn text(&mut self) -> Option<String> {
+        if self.at >= self.b.len() || self.b[self.at] != b'"' {
+            return None;
+        }
+        self.at += 1;
+        let mut out: Vec<u8> = Vec::new();
+        while self.at < self.b.len() {
+            let c = self.b[self.at];
+            self.at += 1;
+            match c {
+                b'"' => return String::from_utf8(out).ok(),
+                b'\\' => {
+                    let e = *self.b.get(self.at)?;
+                    self.at += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'b' => out.push(8),
+                        b'f' => out.push(12),
+                        b'u' => {
+                            let mut c = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&c) && self.b.get(self.at) == Some(&b'\\') {
+                                self.at += 2;
+                                let low = self.hex4()?;
+                                if (0xDC00..0xE000).contains(&low) {
+                                    c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                                }
+                            }
+                            let ch = char::from_u32(c).unwrap_or('\u{FFFD}');
+                            let mut tmp = String::new();
+                            tmp.push(ch);
+                            out.extend_from_slice(tmp.as_bytes());
+                        }
+                        other => out.push(other),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        None
+    }
+    fn hex4(&mut self) -> Option<u32> {
+        let mut n = 0u32;
+        for _ in 0..4 {
+            let c = *self.b.get(self.at)?;
+            self.at += 1;
+            n = n * 16 + (c as char).to_digit(16)?;
+        }
+        Some(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round() {
+        let v = parse("{\"ids\":[1,2.5],\"to\":\"/tmp/\\u00e9\\\"x\",\"ok\":true,\"n\":null}").unwrap();
+        assert_eq!(v.get("to").as_str(), "/tmp/\u{e9}\"x");
+        assert!(v.get("ok").as_bool());
+        let mut out = String::from("{");
+        put_str(&mut out, "a", "x\"\n");
+        put_num(&mut out, "b", 7);
+        out.push('}');
+        assert_eq!(out, "{\"a\":\"x\\\"\\n\",\"b\":7}");
+        assert!(parse("{\"a\":}").is_none());
+    }
+}

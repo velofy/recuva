@@ -1,0 +1,211 @@
+//! Writing files out: to another disk, under safe names, with a manifest.
+
+use crate::content;
+use crate::disk::Source;
+use crate::json;
+use crate::model::{Found, Health, Origin, Volume};
+use crate::platform;
+use crate::sha256::Sha256;
+use crate::text::safe_name;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// What a running recovery has done so far.
+pub struct Job {
+    pub dest: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub files_done: AtomicU64,
+    pub bytes_done: AtomicU64,
+    pub failed: AtomicU64,
+    pub stop: AtomicBool,
+    pub ended: AtomicBool,
+    pub errors: Mutex<Vec<String>>,
+    /// Where the manifest is, once there is one.
+    pub manifest: Mutex<String>,
+}
+
+impl Job {
+    pub fn new(dest: &str, files: &[Arc<Found>]) -> Job {
+        Job {
+            dest: dest.to_string(),
+            files: files.len() as u64,
+            bytes: files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size)),
+            files_done: AtomicU64::new(0),
+            bytes_done: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            errors: Mutex::new(Vec::new()),
+            manifest: Mutex::new(String::new()),
+        }
+    }
+    fn fail(&self, text: String) {
+        self.failed.fetch_add(1, Ordering::SeqCst);
+        let mut all = self.errors.lock().unwrap();
+        if all.len() < 200 {
+            all.push(text);
+        }
+    }
+}
+
+/// Makes sure that writing to `dest` can't harm what is being recovered, and creates it.
+pub fn check_dest(dest: &str, source: &str) -> Result<(), String> {
+    if dest.is_empty() {
+        return Err("choose a folder to recover to".to_string());
+    }
+    // Ask about the nearest folder that exists, before anything is created.
+    let mut near = PathBuf::from(dest);
+    while fs::metadata(&near).is_err() {
+        match near.parent() {
+            Some(up) if !up.as_os_str().is_empty() => near = up.to_path_buf(),
+            _ => {
+                near = PathBuf::from(".");
+                break;
+            }
+        }
+    }
+    if platform::on_source(&near.to_string_lossy(), source) {
+        return Err(format!(
+            "{} is on the disk that you are recovering from. Writing there could destroy the files that you want back. Choose another disk.",
+            dest
+        ));
+    }
+    match fs::create_dir_all(dest) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(format!("can't create {}: {}", dest, e)),
+    }
+}
+
+/// The folder of a file below the destination. Every part is made safe.
+fn folder(dest: &str, file: &Found, volumes: &[Volume]) -> PathBuf {
+    let mut out = PathBuf::from(dest);
+    if file.origin == Origin::Carved {
+        out.push("Rebuilt");
+        out.push(file.group().name());
+        return out;
+    }
+    let label = match volumes.get(file.volume as usize) {
+        Some(v) if !v.label.is_empty() => v.label.clone(),
+        Some(v) => v.fs.name().to_string(),
+        None => "Volume".to_string(),
+    };
+    out.push(safe_name(&label));
+    for part in file.path.split('/') {
+        if !part.is_empty() {
+            out.push(safe_name(part));
+        }
+    }
+    out
+}
+
+/// Creates a new file. If the name is taken, adds a number to it.
+fn create(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
+    let name = safe_name(name);
+    let (stem, ext) = match name.rfind('.') {
+        Some(at) if at > 0 => (name[..at].to_string(), name[at..].to_string()),
+        _ => (name.clone(), String::new()),
+    };
+    for n in 1..10_000u32 {
+        let try_name = if n == 1 { name.clone() } else { format!("{} ({}){}", stem, n, ext) };
+        let path = dir.join(&try_name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((f, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("can't create {}: {}", path.display(), e)),
+        }
+    }
+    Err(format!("too many files are named {}", name))
+}
+
+fn one(src: &dyn Source, file: &Found, volumes: &[Volume], job: &Job) -> Result<(PathBuf, String), String> {
+    let dir = folder(&job.dest, file, volumes);
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return Err(format!("can't create {}: {}", dir.display(), e));
+    }
+    let (mut out, path) = create(&dir, &file.name)?;
+    let mut hash = Sha256::new();
+    let mut problem: Option<String> = None;
+    content::stream(src, file, &mut |part: &[u8]| {
+        hash.update(part);
+        if let Err(e) = out.write_all(part) {
+            problem = Some(format!("can't write {}: {}", path.display(), e));
+            return false;
+        }
+        job.bytes_done.fetch_add(part.len() as u64, Ordering::Relaxed);
+        !job.stop.load(Ordering::Relaxed)
+    });
+    if let Some(text) = problem {
+        return Err(text);
+    }
+    platform::set_modified(&out, file.modified);
+    Ok((path, hash.finish()))
+}
+
+/// Writes the files, a few at a time, and then the manifest.
+pub fn run(src: &dyn Source, source: &str, files: &[Arc<Found>], volumes: &[Volume], job: &Job, threads: usize) {
+    let next = AtomicUsize::new(0);
+    let lines: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads.clamp(1, 16) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= files.len() || job.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let file = &files[i];
+                    match one(src, file, volumes, job) {
+                        Ok((path, hash)) => {
+                            let mut line = String::from("{");
+                            json::put_str(&mut line, "file", &path.to_string_lossy());
+                            json::put_num(&mut line, "size", file.size);
+                            json::put_str(&mut line, "sha256", &hash);
+                            json::put_str(&mut line, "origin", file.origin.name());
+                            json::put_str(&mut line, "health", file.health.name());
+                            json::put_str(&mut line, "was", &format!("{}/{}", file.path, file.name));
+                            if let Some(run) = file.runs.first() {
+                                if !run.is_hole() {
+                                    json::put_num(&mut line, "offset", run.off);
+                                }
+                            }
+                            line.push('}');
+                            lines.lock().unwrap().push((file.id, line));
+                        }
+                        Err(text) => job.fail(text),
+                    }
+                    job.files_done.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let mut lines = std::mem::take(&mut *lines.lock().unwrap());
+    lines.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::from("{\"tool\":\"recuva by velofy\",\"source\":");
+    json::string(&mut out, source);
+    out.push_str(",\"files\":[\n");
+    for (i, (_, line)) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str(line);
+    }
+    out.push_str("\n]}\n");
+    match create(Path::new(&job.dest), "recuva-manifest.json") {
+        Ok((mut f, path)) => match f.write_all(out.as_bytes()) {
+            Ok(()) => *job.manifest.lock().unwrap() = path.to_string_lossy().to_string(),
+            Err(e) => job.fail(format!("can't write the manifest: {}", e)),
+        },
+        Err(text) => job.fail(text),
+    }
+    job.ended.store(true, Ordering::SeqCst);
+}
+
+/// The files that a recovery takes by default: everything that isn't live, except what
+/// is known to be gone.
+pub fn worth(file: &Found) -> bool {
+    file.origin != Origin::Live && file.health != Health::Poor
+}

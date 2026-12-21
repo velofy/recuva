@@ -1,0 +1,7 @@
+//! What the interface can ask the engine for.
+
+/// Serves the interface until the process ends. `open` says whether to open a browser.
+/// `source` is scanned at once if it isn't empty.
+pub fn serve(_port: u16, _open: bool, _source: &str) -> Result<(), String> {
+    Err("the interface isn't in this build".to_string())
+}

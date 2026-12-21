@@ -1,0 +1,13 @@
+//! DEFLATE and zlib, to check and read compressed content.
+
+/// Inflates a raw DEFLATE stream from the start of `input`. Stops at `limit` bytes of
+/// output. Returns the output and how many bytes of input the stream took, or `None`
+/// if the stream is broken.
+pub fn inflate(_input: &[u8], _limit: usize) -> Option<(Vec<u8>, usize)> {
+    None
+}
+
+/// Inflates a zlib stream, and checks its header and Adler-32.
+pub fn zlib(_input: &[u8], _limit: usize) -> Option<(Vec<u8>, usize)> {
+    None
+}
