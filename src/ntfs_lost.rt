@@ -9,11 +9,11 @@ use crate::disk::{read_vec, Source};
 use crate::kernel::{fit, le32};
 use crate::model::{ext_of, Sink};
 use crate::ntfs_folders::Library;
+use crate::ntfs_guests;
 use crate::ntfs_mft::{main_stream, Boot, Mft};
 use crate::ntfs_names as names;
 use crate::ntfs_record::{self as record, number_of, Record, COMPRESSED, ENCRYPTED, INDEX};
 use crate::ntfs_start;
-use crate::ntfs_guests;
 use crate::ntfs_tree::{known_as, report, Tree};
 use crate::ranges::Ranges;
 use crate::text;
@@ -216,13 +216,15 @@ fn cluster_of(r: &Record) -> Option<u64> {
     None
 }
 
-/// The records of one volume.
-type Lot = (Boot, Vec<Record>);
+/// A volume's start, and the sizes of its clusters and its records.
+type Key = (u64, u64, usize);
+/// The records of each volume.
+type Lots = BTreeMap<Key, Vec<Record>>;
 
 /// Finds the volume that each group belongs to. Files whose clusters can't be found that way
 /// are left out, but not the small ones that are inside their records.
-fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink) -> Vec<Lot> {
-    let mut lots: BTreeMap<(u64, u64, usize), Vec<Record>> = BTreeMap::new();
+fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink) -> Vec<(Boot, Vec<Record>)> {
+    let mut lots: Lots = BTreeMap::new();
     let mut starts: Vec<u64> = clues.tables.iter().map(|t| t.boot.base).collect();
     starts.extend_from_slice(&clues.starts);
     starts.extend(ntfs_start::from_tables(&all));
@@ -236,12 +238,15 @@ fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink)
         left = assign(src, &starts, left, &mut lots, sink);
     }
     for mut group in left {
+        // Nothing proves where it belongs. There can be one place that nothing speaks against.
+        let key = match (home(clues, &group), only_lot(&lots, &group)) {
+            (Some(table), _) => Some((table.boot.base, table.boot.cluster, group.size)),
+            (None, lot) => lot,
+        };
         let mut checks = MAX_CHECKS;
-        if let Some(table) = home(clues, &group) {
-            // Nothing proves it, so nothing may speak against it.
-            if judge(src, &table.boot, &group, ENOUGH, &mut checks) >= 0 {
-                let key = (table.boot.base, table.boot.cluster, group.size);
-                lots.entry(key).or_default().append(&mut group.records);
+        if let Some((base, cluster, size)) = key {
+            if judge(src, &place(src, base, cluster, size), &group, ENOUGH, &mut checks) >= 0 {
+                lots.entry((base, cluster, size)).or_default().append(&mut group.records);
                 continue;
             }
         }
@@ -266,8 +271,17 @@ fn home<'a>(clues: &Clues<'a>, group: &Group) -> Option<&'a Mft> {
             && at - t.boot.base < t.boot.bytes()
             && t.boot.record == group.size
             && (group.cluster == 0 || group.cluster == t.boot.cluster)
-            && group.records.iter().all(|r| text::filetime(r.changed) > t.made)
+            && group.records.iter().all(|r| r.changed == 0 || text::filetime(r.changed) > t.made)
     })
+}
+
+/// The one volume that was found with clusters and records of a group's sizes.
+fn only_lot(lots: &Lots, group: &Group) -> Option<Key> {
+    let mut all = lots.keys().filter(|key| (key.1, key.2) == (group.cluster, group.size));
+    match (all.next(), all.next()) {
+        (Some(key), None) => Some(*key),
+        _ => None,
+    }
 }
 
 /// Gives each group to the volume that it fits best. Returns the groups that fit none.
@@ -275,7 +289,7 @@ fn assign(
     src: &dyn Source,
     starts: &[u64],
     all: Vec<Group>,
-    lots: &mut BTreeMap<(u64, u64, usize), Vec<Record>>,
+    lots: &mut Lots,
     sink: &mut dyn Sink,
 ) -> Vec<Group> {
     let mut left: Vec<Group> = Vec::new();
@@ -493,6 +507,22 @@ mod tests {
         let (mut v, photo) = homeless(16 * 1024 + 32 * 1024);
         v.put(2000, &[0u8; 4096]);
         assert!(v.sweep().content(&v.source(), "Photos/a.dat") == photo);
+    }
+
+    #[test]
+    fn a_piece_that_proves_nothing() {
+        let mut v = Disk::small();
+        used(&mut v);
+        // Another piece of the old table, with a file that no extension tells apart.
+        let data = crate::lznt1::tests::noise(3000, 9);
+        v.put(1200, &data);
+        let content = make::stored(DATA, "", 0, 0, 0, &[Run::new(1200, 3)], 3000, 3000, 1024);
+        let attrs = [make::standard(MADE, MADE), make::name(reference(64, 1), "c.dat", 1, false), content];
+        v.put(1700, &make::record(1024, 90, 1, 1, 0, &attrs));
+        v.format("New");
+        let bag = v.sweep();
+        assert_eq!(bag.paths(), ["Photos/a.dat", "Photos/b.txt", "Photos/c.dat"]);
+        assert!(bag.content(&v.source(), "Photos/c.dat") == data);
     }
 
     #[test]
