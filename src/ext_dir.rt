@@ -61,6 +61,39 @@ fn need(n: usize) -> usize {
     (8 + n).div_ceil(4) * 4
 }
 
+/// Whether the space of an empty entry or of `..` holds an index of hashes, and no old names.
+fn index(b: &[u8], at: usize) -> bool {
+    if at == 0 {
+        // A lower level of the index: the most entries that fit come first.
+        let limit = le16(b, 8) as usize;
+        return le32(b, 0) == 0 && (limit == (b.len() - 8) / 8 || limit == (b.len() - 16) / 8);
+    }
+    // The root: a zero, the kind of hash, the length 8 of this header, and the levels.
+    at == 12 && le32(b, 24) == 0 && u8_at(b, 28) <= 6 && u8_at(b, 29) == 8 && u8_at(b, 30) <= 3
+}
+
+/// Finds deleted entries between `from` and `to`. Deleting an entry only makes the one
+/// before it longer, so the old one stays until a new name needs the space.
+fn slack(fs: &Fs, b: &[u8], from: usize, to: usize, out: &mut Vec<Entry>) {
+    let mut at = from;
+    while at + 12 <= to {
+        let len = length(b, at);
+        let found = match entry(fs, b, at, to) {
+            Some(e) if len % 4 == 0 && len >= need(name_length(fs, b, at)) && at + len <= to => e,
+            _ => {
+                at += 4;
+                continue;
+            }
+        };
+        if !text::plausible(&found.name) || found.name == "." || found.name == ".." {
+            at += 4;
+            continue;
+        }
+        at += need(name_length(fs, b, at));
+        out.push(Entry { gone: true, ..found });
+    }
+}
+
 /// Reads a directory block, also one that has an index of hashes in place of entries.
 pub fn read(fs: &Fs, b: &[u8]) -> Names {
     let mut out = Names { own: 0, parent: 0, entries: Vec::new(), whole: false };
@@ -70,7 +103,9 @@ pub fn read(fs: &Fs, b: &[u8]) -> Names {
         if len < 8 || len % 4 != 0 || at + len > b.len() {
             return out;
         }
+        let mut used = 12usize;
         if let Some(e) = entry(fs, b, at, at + len) {
+            used = need(name_length(fs, b, at));
             if at == 0 && e.name == "." {
                 out.own = e.ino;
             } else if e.name == ".." {
@@ -78,6 +113,9 @@ pub fn read(fs: &Fs, b: &[u8]) -> Names {
             } else {
                 out.entries.push(e);
             }
+        }
+        if !index(b, at) {
+            slack(fs, b, at + used, at + len, &mut out.entries);
         }
         at += len;
     }
@@ -115,6 +153,31 @@ pub mod tests {
         let names: Vec<&str> = n.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["a.txt", "caf\u{E9}"]);
         assert_eq!((n.entries[0].ino, n.entries[0].kind), (13, KIND_FILE));
+    }
+
+    #[test]
+    fn finds_deleted_names() {
+        let src = Memory { data: Maker::new(128).data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        let mut b = dirents(&[(12, 2, "."), (2, 2, ".."), (13, 1, "a.txt"), (14, 1, "holiday.jpg"), (15, 1, "c")]);
+        // Delete the last two: first `c`, then the one before it.
+        b[24 + 16 + 4..24 + 16 + 6].copy_from_slice(&(1024u16 - 40).to_le_bytes());
+        b[24 + 4..24 + 6].copy_from_slice(&(1024u16 - 24).to_le_bytes());
+        let n = read(&fs, &b);
+        assert!(n.whole);
+        let names: Vec<(&str, bool)> = n.entries.iter().map(|e| (e.name.as_str(), e.gone)).collect();
+        assert_eq!(names, vec![("a.txt", false), ("holiday.jpg", true), ("c", true)]);
+    }
+
+    #[test]
+    fn takes_no_names_from_an_index() {
+        let src = Memory { data: Maker::new(128).data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        let mut b = dirents(&[(12, 2, "."), (2, 2, "..")]);
+        b[28..32].copy_from_slice(&[1, 8, 0, 0]);
+        // A hash and a block that look like the inode and the length of an entry.
+        b[40..52].copy_from_slice(&[13, 0, 0, 0, 12, 0, 1, 1, b'x', 0, 0, 0]);
+        assert!(read(&fs, &b).entries.is_empty());
     }
 
     #[test]
