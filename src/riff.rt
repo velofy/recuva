@@ -3,7 +3,7 @@
 use crate::bmff::{self, Codec, Sample};
 use crate::carve::Carved;
 use crate::disk::Source;
-use crate::join::{follow, made, title, Path, Rules, Step, Walk};
+use crate::join::{follow, made, settle, title, Path, Rules, Step, Walk};
 use crate::kernel::{be16, be32, le32, le64};
 use crate::ranges::Ranges;
 use crate::tape::{Tape, Window};
@@ -114,8 +114,9 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
     if walk.at <= 12 {
         return None;
     }
-    // Sound has no marks of its own, so what follows it has to look like a file's end.
-    path.whole &= video || w.ends_at(walk.at);
+    if !video {
+        settle(&mut w, &mut path, 4096, walk.at, &rules);
+    }
     let name = facts(&mut w, if video { 0 } else { whole });
     let ext = if video { "avi" } else { "wav" };
     if path.whole {
@@ -208,5 +209,24 @@ mod tests {
         let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
         assert_eq!((c.ext, c.size, c.health), ("wav", file.len() as u64, Health::Good));
         assert_eq!(c.name, "Morning rain");
+    }
+
+    #[test]
+    fn a_wav_file_in_two_pieces() {
+        // Nothing in the sound says where it goes on, but its last block ends as the size says.
+        let mut all = chunk(b"fmt ", &[1, 0, 1, 0, 68, 172, 0, 0, 136, 88, 1, 0, 2, 0, 16, 0]);
+        let wave: Vec<u8> = (0..60_000u32).map(|i| (i * 7 % 251) as u8 | 1).collect();
+        all.extend(chunk(b"data", &wave));
+        let file = list(b"RIFF", b"WAVE", &all);
+        let mut data = file[..28672].to_vec();
+        let mut other = b"%PDF-1.4 is what another file might start with. ".repeat(300);
+        other.resize(16384, 0);
+        data.extend(other);
+        data.extend_from_slice(&file[28672..]);
+        data.resize(131_072, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((c.size, c.health), (file.len() as u64, Health::Partial));
+        assert_eq!(c.runs, vec![Run::new(0, 28672), Run::new(45056, file.len() as u64 - 28672)]);
     }
 }
