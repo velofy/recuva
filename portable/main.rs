@@ -93,6 +93,8 @@ mod hfs;
 mod hfs_files;
 #[path = "../src/hfs_node.rt"]
 mod hfs_node;
+#[path = "../src/hfs_old.rt"]
+mod hfs_old;
 #[path = "../src/hfs_records.rt"]
 mod hfs_records;
 #[path = "../src/http.rt"]

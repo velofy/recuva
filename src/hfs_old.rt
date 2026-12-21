@@ -1,0 +1,261 @@
+//! Deleted files of HFS+, from old copies of the catalog's nodes.
+//!
+//! The journal holds whole nodes as they were after each change, so it goes back until it
+//! was last full. Systems before macOS 10.13 or so also left old records in the catalog
+//! itself, in nodes that were freed and behind the records of the others.
+
+use crate::claims::{health, Claims, Owner, Verdict};
+use crate::disk::{read_vec, Source};
+use crate::hfs_files::{build, link, Folders};
+use crate::hfs_node::{leaf_size, record, File, Header, Node, Record, Space, FIRST_USER, LEAF};
+use crate::hfs_records::{is_doomed, kind, Kind, Records};
+use crate::kernel::{be32, be64, le32, le64};
+use crate::model::{Found, Health, Origin, Run, Sink};
+use crate::ranges::Ranges;
+use std::collections::{HashMap, HashSet};
+
+/// How many versions of one file are worth reporting.
+const VERSIONS: usize = 8;
+/// The largest node, and how much of the journal is read at once.
+const NODE: usize = 32768;
+const STEP: usize = 1 << 20;
+/// The rank of records that are in the catalog itself: older than any in the journal.
+const IN_CATALOG: u64 = 1 << 60;
+
+/// Whether the start of a sector could be a leaf of any of the trees.
+pub fn may_be_leaf(b: &[u8]) -> bool {
+    b.len() >= 20 && b[8] == LEAF && b[9] == 1 && b[12] == 0 && b[13] == 0 && b[14] < 3 && (b[10] | b[11]) != 0
+}
+
+/// Old records: of this volume, and of one that was here before it was formatted.
+#[derive(Default)]
+pub struct Old {
+    pub own: Records,
+    pub before: Records,
+}
+
+/// When the newest change was made that a leaf of the catalog tells of, or 0.
+fn newest(n: &Node) -> u32 {
+    let mut out = 0u32;
+    for i in 0..n.count {
+        match record(n.record(i)) {
+            Some((Record::File(f), _)) => out = out.max(f.changed),
+            Some((Record::Folder { changed, .. }, _)) => out = out.max(changed),
+            _ => {}
+        }
+    }
+    out
+}
+
+impl Old {
+    /// Adds an old leaf. `born` is when the volume was formatted.
+    pub fn leaf(&mut self, b: &[u8], born: u32, rank: u64) -> bool {
+        let n = match leaf_size(b).and_then(|size| Node::open(&b[..size], LEAF)) {
+            Some(n) => n,
+            None => return false,
+        };
+        let kind = match kind(&n) {
+            Some(k) => k,
+            None => return false,
+        };
+        let last = if kind == Kind::Catalog { newest(&n) } else { 0 };
+        // Nothing on a volume can have changed before the volume was made.
+        if last != 0 && last < born {
+            self.before.add(&n, kind, rank);
+        } else {
+            self.own.add(&n, kind, rank);
+        }
+        true
+    }
+
+    /// Looks for records in the space behind the records of a node, or in a free node.
+    pub fn scraps(&mut self, b: &[u8], space: &Space) {
+        let mut at = 0usize;
+        while at + 8 < b.len() {
+            let found = match record(&b[at..]) {
+                Some((Record::File(f), len)) if f.id >= FIRST_USER && f.data.fits(space) && f.fork.fits(space) => {
+                    Some((Record::File(f), len))
+                }
+                Some((Record::Folder { id, parent, name, created, changed }, len)) if id >= FIRST_USER => {
+                    Some((Record::Folder { id, parent, name, created, changed }, len))
+                }
+                _ => None,
+            };
+            match found {
+                Some((r, len)) => {
+                    self.own.catalog(r, IN_CATALOG);
+                    at += len;
+                }
+                None => at += 2,
+            }
+        }
+    }
+}
+
+/// The journal of a volume: a ring of transactions.
+pub struct Journal {
+    /// The ring on the source, after the journal's header.
+    ring: u64,
+    size: u64,
+    /// Where in the ring the next transaction goes, which is also where the oldest one is.
+    end: u64,
+}
+
+impl Journal {
+    pub fn open(src: &dyn Source, h: &Header) -> Option<Journal> {
+        if h.journal == 0 {
+            return None;
+        }
+        let info = read_vec(src, h.space.run(h.journal, 1)?.off, 180);
+        // Bit 0 says that the journal is in the volume, and not on another disk.
+        if be32(&info, 0) & 1 == 0 {
+            return None;
+        }
+        let at = h.space.base.checked_add(be64(&info, 36))?;
+        let size = be64(&info, 44);
+        let b = read_vec(src, at, 64);
+        // It is written in the byte order of the Mac that made it.
+        let little = &b[..4] == b"xLNJ";
+        if (!little && &b[..4] != b"JNLx") || size > src.size() {
+            return None;
+        }
+        let n64 = |o: usize| if little { le64(&b, o) } else { be64(&b, o) };
+        let head = if little { le32(&b, 40) } else { be32(&b, 40) } as u64;
+        if !(512..=65536).contains(&head) || size <= head * 2 || n64(24) != size {
+            return None;
+        }
+        let end = n64(16).checked_sub(head).filter(|e| *e < size - head).unwrap_or(0);
+        Some(Journal { ring: at.checked_add(head)?, size: size - head, end })
+    }
+
+    /// Reads a part of the ring, counted from the oldest byte.
+    fn read(&self, src: &dyn Source, from: u64, buf: &mut [u8]) {
+        buf.fill(0);
+        let start = (self.end + from) % self.size;
+        let first = (self.size - start).min(buf.len() as u64) as usize;
+        src.read_at(self.ring + start, &mut buf[..first]);
+        let rest = (buf.len() - first).min(self.size as usize - first);
+        src.read_at(self.ring, &mut buf[first..first + rest]);
+    }
+
+    /// Passes each old leaf to `old`, the newest first.
+    pub fn leaves(&self, src: &dyn Source, old: &mut Old, born: u32, sink: &dyn Sink) {
+        let mut buf = vec![0u8; STEP + NODE];
+        let mut step = self.size.div_ceil(STEP as u64);
+        while step > 0 && !sink.stopped() {
+            step -= 1;
+            let from = step * STEP as u64;
+            let room = (self.size - from).min((STEP + NODE) as u64) as usize;
+            self.read(src, from, &mut buf[..room]);
+            let mut at = room.min(STEP).div_ceil(512) * 512;
+            while at > 0 {
+                at -= 512;
+                if at + 20 <= room && may_be_leaf(&buf[at..]) {
+                    old.leaf(&buf[at..room.min(at + NODE)], born, self.size - from - at as u64);
+                }
+            }
+        }
+    }
+}
+
+/// A deleted file, before it is graded.
+struct Candidate {
+    rank: u64,
+    id: u32,
+    file: Found,
+}
+
+/// What tells a content from another: where it starts, or a hash of it.
+fn mark(f: &Found) -> u64 {
+    if let Some(run) = f.runs.iter().find(|r| !r.is_hole()) {
+        return run.off;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for x in f.inline.iter() {
+        h = (h ^ (*x as u64)).wrapping_mul(0x100_0000_01b3);
+    }
+    h | (1 << 63)
+}
+
+/// Whether a name is one that only macOS uses for a file.
+fn is_private(id: u32, name: &str) -> bool {
+    is_doomed(id, name) || name.strip_prefix("iNode").is_some_and(|n| n == id.to_string())
+}
+
+/// Finds the versions of files that the live records don't have.
+fn versions(space: &Space, live: &Records, old: &Records, top: &str, origin: Origin) -> Vec<Candidate> {
+    let mut given: HashMap<u32, Vec<u64>> = HashMap::new();
+    let wanted: HashSet<u32> = old.files.iter().map(|f| f.1.id).collect();
+    for (_, f) in live.files.iter() {
+        if wanted.contains(&f.id) {
+            let file = build(space, live, f, f, String::new(), Origin::Live);
+            given.entry(f.id).or_default().push(mark(&file));
+        }
+    }
+    let mut folders = Folders::new(vec![live, old], top);
+    // A file that was deleted while it was open got another name first. The content of a
+    // hard link is in a private file. In both cases an older record has the real name.
+    let mut names: HashMap<u32, &File> = HashMap::new();
+    for (_, f) in old.files.iter() {
+        let id = link(f).unwrap_or(f.id);
+        if !is_private(id, &f.name) {
+            names.entry(id).or_insert(f);
+        }
+    }
+    let mut out: Vec<Candidate> = Vec::new();
+    for (rank, f) in old.files.iter() {
+        if link(f).is_some() || (f.data.size == 0 && f.fork.size == 0 && !old.attrs.contains_key(&f.id)) {
+            continue;
+        }
+        let named = if is_private(f.id, &f.name) { names.get(&f.id).copied().unwrap_or(f) } else { f };
+        let file = build(space, old, named, f, folders.path(named.parent), origin);
+        let all = given.entry(f.id).or_default();
+        // The same start means that it is the same file with fewer or more bytes.
+        if file.size == 0 || all.len() >= VERSIONS || all.contains(&mark(&file)) {
+            continue;
+        }
+        all.push(mark(&file));
+        out.push(Candidate { rank: *rank, id: f.id, file });
+    }
+    out
+}
+
+/// Reports the files that old records have and the live ones don't, newest first.
+pub fn report(h: &Header, live: &Records, old: &mut Old, origin: Origin, sink: &mut dyn Sink) {
+    old.own.files.sort_by(|a, b| a.0.cmp(&b.0));
+    old.before.files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut all = versions(&h.space, live, &old.own, "", origin);
+    let own = all.len();
+    let name = if old.before.name.is_empty() { "Older volume" } else { old.before.name.as_str() };
+    all.append(&mut versions(&h.space, &Records::new(), &old.before, name, origin));
+    let runs = all.iter().flat_map(|c| c.file.runs.iter()).filter(|r| !r.is_hole());
+    let asked = Ranges::build(runs.map(|r: &Run| (r.off, r.len)).collect());
+    let mut claims = Claims::new();
+    for (_, f) in live.files.iter() {
+        let file = build(&h.space, live, f, f, String::new(), Origin::Live);
+        if file.runs.iter().any(|r| !r.is_hole() && asked.covered(r.off, r.len) > 0) {
+            claims.claim_runs(&file.runs, Owner { volume: 0, stream: f.id as u64, cloned: false });
+        }
+    }
+    for (i, mut c) in all.into_iter().enumerate() {
+        if sink.stopped() {
+            return;
+        }
+        let owner = Owner { volume: (i >= own) as usize, stream: c.id as u64, cloned: false };
+        let mut verdict = Verdict::default();
+        let mut at = 0u64;
+        let mut stored = 0u64;
+        for run in c.file.runs.iter() {
+            if !run.is_hole() {
+                claims.check(run, at, owner, h.space.block, &mut verdict);
+                stored += run.len;
+            }
+            at = at.saturating_add(run.len);
+        }
+        claims.claim_runs(&c.file.runs, owner);
+        if verdict.lost > 0 && c.file.health != Health::Poor {
+            c.file.health = health(&verdict, stored, 0);
+        }
+        sink.emit(c.file);
+    }
+}

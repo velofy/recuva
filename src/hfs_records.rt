@@ -95,6 +95,12 @@ pub enum Kind {
     Attributes,
 }
 
+/// Whether a name is one that macOS gives to what it is about to delete, after it has
+/// moved it to a private folder.
+pub fn is_doomed(id: u32, name: &str) -> bool {
+    name.strip_prefix("temp").is_some_and(|n| n == id.to_string())
+}
+
 /// Tells what kind of leaf a node is, by its first record.
 pub fn kind(n: &Node) -> Option<Kind> {
     let r = n.record(0);
@@ -119,6 +125,9 @@ pub struct Records {
     /// Extents after the first eight, by file, fork and place in the fork.
     more: HashMap<(u32, u8), BTreeMap<u32, Vec<(u32, u32)>>>,
     pub attrs: HashMap<u32, Vec<Attr>>,
+    /// The volume's name, and when it was formatted.
+    pub name: String,
+    pub born: u32,
 }
 
 impl Records {
@@ -148,10 +157,26 @@ impl Records {
     pub fn catalog(&mut self, found: Record, rank: u64) {
         match found {
             Record::File(f) => self.files.push((rank, f)),
-            Record::Folder { id, parent, name, .. } | Record::Thread { id, parent, name, folder: true } => {
-                self.folders.entry(id).or_insert((parent, name));
+            Record::Folder { id, parent, name, created, .. } => {
+                if id == node::ROOT && self.born == 0 {
+                    self.name = name.clone();
+                    self.born = created;
+                }
+                self.folder(id, parent, name);
             }
+            Record::Thread { id, parent, name, folder: true } => self.folder(id, parent, name),
             Record::Thread { .. } => {}
+        }
+    }
+
+    /// Keeps the first name of a folder, unless it is the one it got to be deleted.
+    fn folder(&mut self, id: u32, parent: u32, name: String) {
+        let better = match self.folders.get(&id) {
+            Some((_, known)) => is_doomed(id, known) && !is_doomed(id, &name),
+            None => true,
+        };
+        if better {
+            self.folders.insert(id, (parent, name));
         }
     }
 
