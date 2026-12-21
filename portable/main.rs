@@ -115,6 +115,8 @@ mod hfs_old;
 mod hfs_records;
 #[path = "../src/http.rt"]
 mod http;
+#[path = "../src/iff.rt"]
+mod iff;
 #[path = "../src/image.rt"]
 mod image;
 #[path = "../src/inflate.rt"]
