@@ -280,8 +280,7 @@ impl State {
             if n % 1024 == 0 && sink.stopped() {
                 break;
             }
-            // The numbers below 11 are the volume's own, such as the journal.
-            if !i.is_file() || i.ino < 11 || i.flags & FLAG_EA_INODE != 0 {
+            if !i.is_file() || fs.sb.owns(i.ino) || i.flags & FLAG_EA_INODE != 0 {
                 continue;
             }
             let (name, parent) = match self.link(i.ino) {
