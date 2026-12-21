@@ -54,6 +54,8 @@ mod ntfs;
 #[cfg(test)]
 #[path = "../src/ntfs_make.rt"]
 mod ntfs_make;
+#[path = "../src/ntfs_mft.rt"]
+mod ntfs_mft;
 #[path = "../src/ntfs_record.rt"]
 mod ntfs_record;
 #[path = "../src/parts.rt"]
