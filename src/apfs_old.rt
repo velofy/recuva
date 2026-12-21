@@ -5,11 +5,13 @@
 //! still point to some of them, and the rest can be recognized by their checksums.
 
 use crate::apfs_container::{Container, Mapping, Omap};
-use crate::apfs_files::{self as files, Folders};
+use crate::apfs_files::{self as files, Folders, Layout};
+use crate::apfs_grade::{self as grade, Claims, Owner};
 use crate::apfs_node::{self as node, header, Node};
 use crate::apfs_records::{Inode, Records, PRIVATE};
 use crate::disk::Source;
-use crate::model::{Found, Health, Origin, Sink};
+use crate::model::{Found, Origin, Sink};
+use crate::ranges::Ranges;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How many versions of one file are worth reporting.
@@ -25,6 +27,8 @@ pub struct Known {
     pub uuid: [u8; 16],
     /// Whether the container still has it.
     pub current: bool,
+    /// Whether it was written before the container was formatted.
+    pub before: bool,
     /// What its current tree has. Empty if the volume is gone.
     pub live: Records,
     pub old: Records,
@@ -42,6 +46,7 @@ impl Known {
             name: name.to_string(),
             uuid,
             current: false,
+            before: false,
             live: Records::new(),
             old: Records::new(),
             leaves: Vec::new(),
@@ -200,7 +205,9 @@ pub fn adopt(src: &dyn Source, c: &Container, known: &mut Vec<Known>, addresses:
                 }
             };
             if i >= known.len() {
-                known.push(Known::new("Older volume", [0u8; 16]));
+                let mut k = Known::new("Older volume", [0u8; 16]);
+                k.before = true;
+                known.push(k);
             }
             if let Some(block) = c.place.object(src, s.address) {
                 known[i].add_old(&block);
@@ -251,8 +258,11 @@ pub fn near(src: &dyn Source, c: &Container, seen: &HashSet<u64>, sink: &dyn Sin
 /// A file that the current tree doesn't have, before it is graded.
 struct Candidate {
     xid: u64,
+    /// Whether it is from before the container was formatted.
+    before: bool,
     file: Found,
-    missing: u64,
+    at: Layout,
+    owner: Owner,
 }
 
 /// The name and the folder that a version of a file had. While a deleted file is still
@@ -286,33 +296,53 @@ fn versions(c: &Container, known: &Known, all: &[Inode], folders: &mut Folders, 
         given.push(start);
         let (parent, name) = place_of(all, n);
         let file = files::build(v, &at, &name, folders.path(parent), origin);
-        out.push(Candidate { xid: v.xid, file, missing: at.missing });
+        let owner = Owner { stream: v.stream, cloned: v.cloned() };
+        out.push(Candidate { xid: v.xid, before: known.before, file, at, owner });
         if given.len() > VERSIONS {
             return;
         }
     }
 }
 
-/// Reports the files that old versions of the tree have and the current one doesn't.
-pub fn report(c: &Container, known: &mut Known, top: &str, origin: Origin, sink: &mut dyn Sink) {
+/// Finds the files of a volume that old versions of its tree have and the current one doesn't.
+fn deleted(c: &Container, known: &mut Known, top: &str, origin: Origin, sink: &dyn Sink) -> Vec<Candidate> {
     known.old.sort();
     let known: &Known = known;
     let mut folders = Folders::new(vec![&known.live, &known.old], top);
-    let mut found: Vec<Candidate> = Vec::new();
+    let mut out: Vec<Candidate> = Vec::new();
     let mut at = 0usize;
-    while at < known.old.inodes.len() {
+    while at < known.old.inodes.len() && !sink.stopped() {
+        let all = known.old.inodes_of(known.old.inodes[at].id);
+        versions(c, known, all, &mut folders, origin, &mut out);
+        at += all.len().max(1);
+    }
+    out
+}
+
+/// Reports the deleted files of every volume, newest first.
+pub fn report(src: &dyn Source, c: &Container, known: &mut [Known], seen: &HashSet<u64>, origin: Origin, sink: &mut dyn Sink) {
+    let mut all: Vec<Candidate> = Vec::new();
+    let many = known.iter().filter(|k| k.current).count() > 1;
+    for k in known.iter_mut() {
+        let top = if many || !k.current { k.name.clone() } else { String::new() };
+        all.append(&mut deleted(c, k, &top, origin, sink));
+    }
+    all.sort_by(|a, b| (a.before, b.xid).cmp(&(b.before, a.xid)));
+    let mut asked: Vec<(u64, u64)> = Vec::new();
+    for f in all.iter() {
+        for run in f.at.runs.iter() {
+            if !run.is_hole() {
+                asked.push((run.off, run.len));
+            }
+        }
+    }
+    let mut claims = Claims::new(c, known, seen, &Ranges::build(asked));
+    for mut f in all {
         if sink.stopped() {
             return;
         }
-        let all = known.old.inodes_of(known.old.inodes[at].id);
-        versions(c, known, all, &mut folders, origin, &mut found);
-        at += all.len().max(1);
-    }
-    found.sort_by(|a, b| b.xid.cmp(&a.xid));
-    for mut f in found {
-        if f.missing > 0 {
-            f.file.health = if f.missing >= f.file.size { Health::Poor } else { Health::Partial };
-        }
+        let verdict = claims.check(src, c, &f.at, f.owner);
+        f.file.health = grade::health(&verdict, f.file.size, f.at.missing);
         sink.emit(f.file);
     }
 }

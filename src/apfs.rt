@@ -122,11 +122,11 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     let strays = old::near(src, &c, &seen, sink);
     old::adopt(src, &c, &mut known, &strays, &mut seen);
     let many = known.iter().filter(|k| k.current).count() > 1;
-    for k in known.iter_mut() {
-        let top = if many || !k.current { k.name.clone() } else { String::new() };
-        report_live(&c.place, &k.live, &top, sink);
-        old::report(&c, k, &top, Origin::Deleted, sink);
+    for k in known.iter() {
+        let top = if many { k.name.as_str() } else { "" };
+        report_live(&c.place, &k.live, top, sink);
     }
+    old::report(src, &c, &mut known, &seen, Origin::Deleted, sink);
 }
 
 /// Reads the volumes of a container: their current trees, and what older checkpoints and
@@ -539,5 +539,50 @@ mod tests {
         }
         let (_, bag) = scanned(&image);
         assert_eq!(bag.list(), vec!["live Trip/b.jpg", "deleted Older volume/Trip/a.jpg"]);
+    }
+
+    #[test]
+    fn grades_by_what_was_written_later() {
+        let mut image = Image::new(1024, 1);
+        let shared = image.content(1, 8192);
+        let reused = image.content(2, 3 * 4096);
+        let twice = image.content(3, 8192);
+        let free = image.content(4, 8192);
+        let state = |leaves: Vec<Vec<Entry>>| State { name: "Main", flags: 1, leaves };
+        // The volume's next nodes go over the first block of this file.
+        let under = image.next as u64 + 100;
+        image.checkpoint(3, &[state(tree(&[(30, "clone.jpg", shared), (31, "part.jpg", reused), (32, "first.jpg", twice)]))]);
+        let mut cloned = tree(&[(30, "clone.jpg", shared), (35, "kept.jpg", free), (36, "gone.jpg", under)]);
+        for (_, value) in cloned[1].iter_mut() {
+            if value.len() > 92 {
+                value[48] = 0x10;
+            }
+        }
+        image.checkpoint(4, &[state(cloned)]);
+        image.checkpoint(5, &[state(tree(&[(33, "second.jpg", twice)]))]);
+        image.next = under as usize;
+        let mut now = tree(&[(34, "new.jpg", reused + 1), (40, "copy.jpg", shared)]);
+        for (_, value) in now[1].iter_mut() {
+            if value.len() > 92 && value[16] == 40 {
+                value[49] = 4;
+            }
+        }
+        image.checkpoint(6, &[state(now)]);
+        let (_, bag) = scanned(&image);
+        let mut got: Vec<(String, &str)> = Vec::new();
+        for f in bag.files.iter().filter(|f| f.origin == Origin::Deleted) {
+            got.push((f.name.clone(), f.health.name()));
+        }
+        got.sort();
+        let want = [
+            ("clone.jpg", "good"),
+            ("first.jpg", "poor"),
+            ("gone.jpg", "poor"),
+            ("kept.jpg", "unknown"),
+            ("part.jpg", "partial"),
+            ("second.jpg", "unknown"),
+        ];
+        let got: Vec<(&str, &str)> = got.iter().map(|x| (x.0.as_str(), x.1)).collect();
+        assert_eq!(got, want);
     }
 }
