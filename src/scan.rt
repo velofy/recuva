@@ -217,6 +217,8 @@ struct Collector<'a> {
     /// Where deleted files are kept until the live ones are all known.
     held: Vec<Found>,
     used: Vec<(u64, u64)>,
+    /// The same, sorted, once a stage has ended.
+    ranges: Ranges,
 }
 
 impl<'a> Sink for Collector<'a> {
@@ -253,6 +255,9 @@ impl<'a> Sink for Collector<'a> {
     }
     fn note(&mut self, text: String) {
         self.session.note(text);
+    }
+    fn in_use(&self, off: u64) -> bool {
+        self.ranges.contains(off)
     }
 }
 
@@ -296,7 +301,14 @@ pub fn run(session: &Session) {
     let mut vols = volume::list(src);
     *session.volumes.lock().unwrap() = vols.clone();
 
-    let mut sink = Collector { session, volume: 0, seen: HashSet::new(), held: Vec::new(), used: Vec::new() };
+    let mut sink = Collector {
+        session,
+        volume: 0,
+        seen: HashSet::new(),
+        held: Vec::new(),
+        used: Vec::new(),
+        ranges: Ranges::new(),
+    };
     session.enter(Stage::Records, 0);
     for (i, vol) in vols.iter().enumerate() {
         if session.halted() {
@@ -349,6 +361,7 @@ fn release(session: &Session, src: &dyn Source, sink: &mut Collector) {
         }
         session.push(file);
     }
+    sink.ranges = used;
 }
 
 /// Reports a lost volume's live files as lost: nothing protects their blocks now.
@@ -372,6 +385,9 @@ impl<'a, 'b> Sink for Demote<'a, 'b> {
     }
     fn note(&mut self, text: String) {
         self.inner.note(text);
+    }
+    fn in_use(&self, off: u64) -> bool {
+        self.inner.in_use(off)
     }
 }
 
