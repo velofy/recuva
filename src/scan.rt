@@ -213,6 +213,9 @@ fn identity(file: &Found) -> (u64, u64) {
 struct Collector<'a> {
     session: &'a Session,
     volume: u16,
+    /// Set while files come from no volume in particular. Each then goes to the volume that
+    /// its first block is in.
+    places: Vec<Volume>,
     seen: HashSet<(u64, u64)>,
     /// Where deleted files are kept until the live ones are all known.
     held: Vec<Found>,
@@ -223,7 +226,7 @@ struct Collector<'a> {
 
 impl<'a> Sink for Collector<'a> {
     fn emit(&mut self, mut file: Found) {
-        file.volume = self.volume;
+        file.volume = if self.places.is_empty() { self.volume } else { volume_of(&self.places, &file) };
         if file.origin == Origin::Live {
             self.reserve(&file.runs);
             self.seen.insert(identity(&file));
@@ -258,6 +261,29 @@ impl<'a> Sink for Collector<'a> {
     }
     fn in_use(&self, off: u64) -> bool {
         self.ranges.contains(off)
+    }
+}
+
+/// The smallest volume that holds a file's first block, of its own file system if there is one.
+/// `u16::MAX` if none does.
+fn volume_of(vols: &[Volume], file: &Found) -> u16 {
+    let at = match file.runs.iter().find(|r| !r.is_hole()) {
+        Some(run) => run.off,
+        None => return if vols.len() == 1 { 0 } else { u16::MAX },
+    };
+    let mut best: Option<(bool, u64, usize)> = None;
+    for (i, v) in vols.iter().enumerate() {
+        if at < v.base || at - v.base >= v.len {
+            continue;
+        }
+        let rank = (v.fs != file.fs, v.len, i);
+        if best.is_none_or(|b| rank < b) {
+            best = Some(rank);
+        }
+    }
+    match best {
+        Some((_, _, i)) => i as u16,
+        None => u16::MAX,
     }
 }
 
@@ -302,6 +328,7 @@ pub fn run(session: &Session) {
     let mut sink = Collector {
         session,
         volume: 0,
+        places: Vec::new(),
         seen: HashSet::new(),
         held: Vec::new(),
         used: Vec::new(),
@@ -333,7 +360,7 @@ pub fn run(session: &Session) {
                 let mut old = Demote { inner: &mut sink };
                 volume::scan(src, &vol, &mut old);
             }
-            sink.volume = 0;
+            sink.places = vols.clone();
             volume::harvest(src, &hints, &vols, &mut sink);
             release(session, src, &mut sink);
         }

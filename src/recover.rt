@@ -91,7 +91,7 @@ fn folder(dest: &str, file: &Found, volumes: &[Volume]) -> PathBuf {
     let label = match volumes.get(file.volume as usize) {
         Some(v) if !v.label.is_empty() => v.label.clone(),
         Some(v) => v.fs.name().to_string(),
-        None => "Volume".to_string(),
+        None => "Lost files".to_string(),
     };
     out.push(safe_name(&label));
     for part in file.path.split('/') {
