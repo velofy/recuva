@@ -2,6 +2,7 @@
 
 use crate::disk::Source;
 use crate::model::{ext_of, push_run, Codec, Found, FsKind, Health, Origin, Run, Sink};
+use crate::ntfs_bin::Bin;
 use crate::ntfs_claims::overtaken;
 use crate::ntfs_mft::{place_runs, Boot};
 use crate::ntfs_parts::{gather, join};
@@ -30,6 +31,7 @@ pub fn known_as(r: &Record) -> u64 {
 struct Dir {
     parent: u64,
     name: String,
+    live: bool,
 }
 
 /// Where a directory was.
@@ -47,11 +49,13 @@ pub struct Folder {
 pub struct Tree {
     dirs: HashMap<u64, Dir>,
     known: HashMap<u64, Folder>,
+    /// What the Recycle Bin's files and folders were called.
+    bin: Bin,
 }
 
 impl Tree {
     pub fn new() -> Tree {
-        Tree { dirs: HashMap::new(), known: HashMap::new() }
+        Tree { dirs: HashMap::new(), known: HashMap::new(), bin: Bin::default() }
     }
 
     /// Adds a directory's record.
@@ -60,16 +64,20 @@ impl Tree {
             Some(n) if r.dir && r.base == 0 => n,
             _ => return,
         };
-        self.add_name(known_as(r), name);
+        self.put(known_as(r), name, r.live);
         if !r.live {
             // Some drivers don't count a deletion.
-            self.add_name(reference(r.number, r.seq), name);
+            self.put(reference(r.number, r.seq), name, false);
         }
     }
 
     /// Adds what is known of a directory, unless its record already said it.
     pub fn add_name(&mut self, reference: u64, name: &Name) {
-        self.dirs.entry(reference).or_insert_with(|| Dir { parent: name.parent, name: name.text.clone() });
+        self.put(reference, name, false);
+    }
+
+    fn put(&mut self, reference: u64, name: &Name, live: bool) {
+        self.dirs.entry(reference).or_insert_with(|| Dir { parent: name.parent, name: name.text.clone(), live });
     }
 
     /// Asks for the name of each directory that a record needs and that has no record itself.
@@ -123,7 +131,11 @@ impl Tree {
         };
         for step in chain.iter().rev() {
             if let Some(d) = self.dirs.get(step) {
-                if out.path.len() + d.name.len() < MAX_PATH {
+                let was = if d.live { None } else { self.bin.find(d.parent, &d.name) };
+                if let Some((path, name)) = was {
+                    let path = if path.is_empty() { name } else { format!("{}/{}", path, name) };
+                    out = Folder { path, lost: false, system: false };
+                } else if out.path.len() + d.name.len() < MAX_PATH {
                     if !out.path.is_empty() {
                         out.path.push('/');
                     }
@@ -152,6 +164,7 @@ pub fn report(
     for r in records.iter() {
         tree.add(r);
     }
+    tree.bin = Bin::read(src, boot, &records);
     let grades = overtaken(boot, &records, old);
     let mut sealed = 0u64;
     for (i, r) in records.into_iter().enumerate() {
@@ -194,9 +207,14 @@ fn claim(boot: &Boot, r: &Record, sink: &mut dyn Sink) {
 }
 
 /// Picks the name to report a file by. It can have several, each in its own directory.
-fn choose(r: &Record, tree: &mut Tree) -> (String, Folder) {
+fn choose(r: &Record, tree: &mut Tree, origin: Origin) -> (String, Folder) {
     let mut out: Option<(String, Folder)> = None;
     for n in r.names.iter() {
+        if origin != Origin::Live {
+            if let Some((path, name)) = tree.bin.find(n.parent, &n.text) {
+                return (name, Folder { path, lost: false, system: false });
+            }
+        }
         let folder = tree.folder(n.parent);
         let good = !folder.lost;
         if good || out.is_none() {
@@ -233,7 +251,7 @@ fn is_note(name: &str) -> bool {
 /// Reports a file's main content and its other streams. `grade` is for the main content, if a
 /// later file took clusters from it.
 fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, grade: Option<Health>, sink: &mut dyn Sink) {
-    let (name, folder) = choose(&r, tree);
+    let (name, folder) = choose(&r, tree, origin);
     for s in join(r.streams) {
         // Without its first part, a stream has no size and no start.
         if s.kind != DATA || folder.system || (r.dir && s.name.is_empty()) || s.vcn != 0 || is_note(&s.name) {

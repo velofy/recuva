@@ -1,0 +1,131 @@
+//! The names that files had before they went to the Recycle Bin.
+//!
+//! Windows renames a file there to `$R`, six random characters and its extension. A second
+//! file, with `$I` in place of `$R`, holds the old path. When the bin is emptied both are
+//! deleted, and the content comes back under a name that says nothing.
+
+use crate::disk::Source;
+use crate::kernel::{le32, le64};
+use crate::ntfs_mft::{main_stream, place_runs, Boot, Map};
+use crate::ntfs_record::Record;
+use crate::text;
+use std::collections::HashMap;
+
+/// The most bytes of a `$I` file: its header and a path of 32,767 characters.
+const MAX_FILE: u64 = 65_600;
+
+/// Old paths, by the bin's directory and what follows `$R` in the new name.
+#[derive(Default)]
+pub struct Bin {
+    paths: HashMap<(u64, String), String>,
+}
+
+impl Bin {
+    pub fn read(src: &dyn Source, boot: &Boot, records: &[Record]) -> Bin {
+        let mut paths = HashMap::new();
+        for r in records.iter() {
+            for name in r.names.iter().filter(|n| n.text.starts_with("$I")) {
+                let content = match main_stream(r) {
+                    Some(s) if s.resident => s.inline.clone(),
+                    Some(s) if s.size <= MAX_FILE => {
+                        let mut b = vec![0u8; s.size as usize];
+                        Map::new(place_runs(boot, &s.runs).0).read(src, 0, &mut b);
+                        b
+                    }
+                    _ => continue,
+                };
+                if let Some(path) = old_path(&content) {
+                    paths.insert((name.parent, name.text[2..].to_string()), path);
+                }
+            }
+        }
+        Bin { paths }
+    }
+
+    /// The folder and the name that a file or a folder of the bin had, with `/` between names.
+    pub fn find(&self, parent: u64, name: &str) -> Option<(String, String)> {
+        let path = self.paths.get(&(parent, name.strip_prefix("$R")?.to_string()))?;
+        match path.rfind('/') {
+            Some(at) => Some((path[..at].to_string(), path[at + 1..].to_string())),
+            None => Some((String::new(), path.clone())),
+        }
+    }
+}
+
+/// Reads a `$I` file: its version, the file's size, when it was deleted, and its path. The
+/// first version has room for 260 characters, and the second one says how many there are.
+fn old_path(b: &[u8]) -> Option<String> {
+    let from = match le64(b, 0) {
+        1 => 0x18,
+        2 if le32(b, 0x18) as usize <= b.len() => 0x1C,
+        _ => return None,
+    };
+    let path = text::utf16le(b.get(from..)?);
+    let path = path.split('\0').next()?;
+    // The first part is the drive, such as C:.
+    let parts: Vec<&str> = path.split('\\').filter(|p| !p.is_empty() && !p.ends_with(':')).collect();
+    if parts.is_empty() || !path.contains(":\\") || !parts.iter().all(|p| text::plausible(p)) {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_make::{self as make, Disk};
+    use crate::ntfs_record::{reference, DATA, ROOT};
+
+    fn note(version: u64, path: &str) -> Vec<Vec<u8>> {
+        let units: Vec<u8> = path.encode_utf16().chain([0]).flat_map(|x| x.to_le_bytes()).collect();
+        let mut b = [&version.to_le_bytes()[..], &[0u8; 16]].concat();
+        if version == 2 {
+            b.extend_from_slice(&(units.len() as u32 / 2).to_le_bytes());
+        }
+        b.extend_from_slice(&units);
+        b.resize(b.len().max(if version == 1 { 544 } else { 0 }), 0);
+        vec![make::resident(DATA, "", &b)]
+    }
+
+    #[test]
+    fn an_emptied_bin() {
+        let mut v = Disk::small();
+        v.system("");
+        let text = [make::resident(DATA, "", b"text")];
+        v.file(30, 1, 3, reference(ROOT, 5), "$Recycle.Bin", &[]);
+        v.file(31, 1, 3, reference(30, 1), "S-1-5-21-1", &[]);
+        let bin = reference(31, 1);
+        v.file(40, 2, 0, bin, "$R1A2B3C.jpg", &text);
+        v.file(41, 2, 0, bin, "$I1A2B3C.jpg", &note(2, "C:\\Users\\Zoë\\Pictures\\beach.jpg"));
+        // A folder, and a file in it.
+        v.file(42, 2, 2, bin, "$RXYZ123", &[]);
+        v.file(43, 2, 0, reference(42, 1), "inside.txt", &text);
+        v.file(44, 2, 0, bin, "$IXYZ123", &note(1, "D:\\Old work"));
+        // This one is still in the bin.
+        v.file(45, 1, 1, bin, "$RLIVE00.txt", &text);
+        v.file(46, 1, 1, bin, "$ILIVE00.txt", &note(2, "C:\\todo.txt"));
+        // And this one's note is gone.
+        v.file(47, 2, 0, bin, "$R777777.txt", &text);
+        let mut paths = v.scan().paths();
+        paths.retain(|p| !p.contains("$I"));
+        assert_eq!(
+            paths,
+            [
+                "Users/Zoë/Pictures/beach.jpg",
+                "Old work/inside.txt",
+                "$Recycle.Bin/S-1-5-21-1/$RLIVE00.txt",
+                "$Recycle.Bin/S-1-5-21-1/$R777777.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn notes_that_make_no_sense() {
+        let good = [&2u64.to_le_bytes()[..], &[0u8; 16], &4u32.to_le_bytes(), b"C\0:\0\\\0a\0"].concat();
+        assert_eq!(old_path(&good), Some("a".to_string()));
+        for n in 0..good.len() - 1 {
+            assert_eq!(old_path(&good[..n]), None);
+        }
+        assert_eq!(old_path(&crate::lznt1::tests::noise(600, 2)), None);
+    }
+}
