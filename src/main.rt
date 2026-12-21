@@ -55,6 +55,7 @@ mod hfs_records;
 mod http;
 mod image;
 mod inflate;
+mod join;
 mod json;
 mod kernel;
 mod lzfse;
