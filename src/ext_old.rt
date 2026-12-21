@@ -92,6 +92,7 @@ impl Old {
         };
         if let Some(log) = log {
             old.read_tables(fs, state, log, sink);
+            old.read_fast(fs, state, log);
         }
         for mut i in std::mem::take(&mut state.gone) {
             if i.ino < 11 {
@@ -112,6 +113,9 @@ impl Old {
         old.read_folders(fs, log, budget, sink);
         if let Some(log) = log {
             old.read_log_folders(fs, state, log, sink);
+            for (sequence, s) in log.fast.names.iter() {
+                old.add_name(Seen { when: log.when(*sequence), ..s.clone() });
+            }
         }
         for ino in std::mem::take(&mut old.nameless) {
             if let Some(i) = state.inode(ino) {
@@ -185,6 +189,21 @@ impl Old {
                     }
                 }
             }
+        }
+    }
+
+    /// Takes the inodes of the journal's fast commits. They come after the transaction whose
+    /// number they have, less one.
+    fn read_fast(&mut self, fs: &Fs, state: &State, log: &Log) {
+        for (sequence, inode) in log.fast.inodes.iter() {
+            let ino = inode.ino;
+            if !inode.is_file() || ino < 11 || ino > fs.sb.inodes || state.inode(ino).map(id) == Some(id(inode)) {
+                continue;
+            }
+            let when = log.when(*sequence);
+            let all = self.versions.entry(ino).or_default();
+            let at = all.partition_point(|v| v.since <= when);
+            all.insert(at, Version { inode: inode.clone(), since: when, when });
         }
     }
 

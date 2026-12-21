@@ -1,0 +1,132 @@
+//! Fast commits: the short records that ext4 can write in place of whole blocks when a
+//! program syncs a file. They are at the end of the journal, each with the raw inode of a
+//! file and its name.
+
+use crate::ext_crc::Crc;
+use crate::ext_inode::Inode;
+use crate::ext_scan::{Link, Seen};
+use crate::kernel::{le16, le32};
+use crate::text;
+
+const CREATE: u16 = 3;
+const LINK: u16 = 4;
+const UNLINK: u16 = 5;
+const INODE: u16 = 6;
+const TAIL: u16 = 8;
+const LAST: u16 = 9;
+
+/// What the fast commits say, in their order.
+pub struct Fast {
+    /// Inodes, with the number of the transaction that they follow.
+    pub inodes: Vec<(u32, Inode)>,
+    /// Names, with the same. `when` isn't set yet.
+    pub names: Vec<(u32, Seen)>,
+}
+
+/// Reads the blocks of the area for fast commits. A commit takes one or more of them, and
+/// counts only if its checksum is right: the area is used again from the start.
+pub fn read(crc: &Crc, blocks: &[Vec<u8>], inode_size: usize) -> Fast {
+    let mut out = Fast { inodes: Vec::new(), names: Vec::new() };
+    let mut start = 0usize;
+    while start < blocks.len() {
+        match commit(crc, &blocks[start..], inode_size) {
+            Some((count, fast)) => {
+                out.inodes.extend(fast.inodes);
+                out.names.extend(fast.names);
+                start += count;
+            }
+            None => start += 1,
+        }
+    }
+    out
+}
+
+/// Reads the commit that starts with the first block. Also gives how many blocks it takes.
+fn commit(crc: &Crc, blocks: &[Vec<u8>], inode_size: usize) -> Option<(usize, Fast)> {
+    let mut inodes: Vec<Inode> = Vec::new();
+    let mut names: Vec<Seen> = Vec::new();
+    let mut sum = 0u32;
+    for (n, b) in blocks.iter().enumerate() {
+        let mut at = 0usize;
+        while at + 4 <= b.len() {
+            let kind = le16(b, at);
+            let end = at + 4 + le16(b, at + 2) as usize;
+            if kind == 0 || kind > LAST || end > b.len() {
+                return None;
+            }
+            let data = &b[at + 4..end];
+            match kind {
+                TAIL => {
+                    let sequence = le32(data, 0);
+                    if data.len() < 8 || crc.update(sum, &b[..at + 8]) != le32(data, 4) {
+                        return None;
+                    }
+                    let fast = Fast {
+                        inodes: inodes.into_iter().map(|i| (sequence, i)).collect(),
+                        names: names.into_iter().map(|s| (sequence, s)).collect(),
+                    };
+                    return Some((n + 1, fast));
+                }
+                INODE if data.len() >= 132 => {
+                    // Only the part that is in use was written.
+                    let mut raw = data[4..].to_vec();
+                    raw.resize(inode_size.max(128), 0);
+                    inodes.push(Inode::parse(le32(data, 0), &raw));
+                }
+                CREATE | LINK | UNLINK if data.len() > 8 => {
+                    let name = text::utf8(&data[8..]);
+                    let link = Link { child: le32(data, 4), parent: le32(data, 0), kind: 0, name };
+                    names.push(Seen { link, when: 0, gone: kind == UNLINK });
+                }
+                _ => {}
+            }
+            at = end;
+        }
+        sum = crc.update(sum, b);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(out: &mut Vec<u8>, kind: u16, data: &[u8]) {
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+
+    /// The blocks of a commit with one new file.
+    fn made(crc: &Crc, sequence: u32) -> Vec<Vec<u8>> {
+        let mut raw = vec![0u8; 164];
+        raw[..4].copy_from_slice(&13u32.to_le_bytes());
+        raw[4..6].copy_from_slice(&0o100644u16.to_le_bytes());
+        raw[8..12].copy_from_slice(&77u32.to_le_bytes());
+        let mut b: Vec<u8> = Vec::new();
+        record(&mut b, INODE, &raw);
+        let pad = 1024 - b.len() - 4;
+        record(&mut b, 7, &vec![0u8; pad]);
+        record(&mut b, CREATE, b"\x02\0\0\0\x0D\0\0\0new.txt");
+        let end = b.len();
+        record(&mut b, TAIL, &vec![0u8; 2048 - end - 4]);
+        b[end + 4..end + 8].copy_from_slice(&sequence.to_le_bytes());
+        let sum = crc.update(0, &b[..end + 8]);
+        b[end + 8..end + 12].copy_from_slice(&sum.to_le_bytes());
+        b.chunks(1024).map(|c| c.to_vec()).collect()
+    }
+
+    #[test]
+    fn reads_a_commit_of_two_blocks() {
+        let crc = Crc::new();
+        let mut blocks = made(&crc, 4);
+        blocks.extend(made(&crc, 5));
+        let fast = read(&crc, &blocks, 256);
+        assert_eq!(fast.inodes.iter().map(|i| (i.0, i.1.ino, i.1.size)).collect::<Vec<_>>(), vec![(4, 13, 77), (5, 13, 77)]);
+        assert_eq!((fast.names[0].1.link.name.as_str(), fast.names[0].1.link.parent), ("new.txt", 2));
+        // The first is written over from its start: the second still counts.
+        blocks[0][20] ^= 1;
+        assert_eq!(read(&crc, &blocks, 256).inodes.len(), 1);
+        assert!(read(&crc, &[vec![0u8; 1024], vec![0xFFu8; 1024]], 256).inodes.is_empty());
+    }
+}

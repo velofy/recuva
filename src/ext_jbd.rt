@@ -3,6 +3,7 @@
 //! circle, so copies from long before the last one are still there.
 
 use crate::disk::{read_vec, Source};
+use crate::ext_fast::{self, Fast};
 use crate::ext_fs::{Fs, View};
 use crate::ext_inode::{Inode, FLAG_EXTENTS};
 use crate::ext_map::{self, Budget};
@@ -20,6 +21,7 @@ const REVOKE: u32 = 5;
 const INCOMPAT_64BIT: u32 = 0x2;
 const INCOMPAT_CSUM_V2: u32 = 0x8;
 const INCOMPAT_CSUM_V3: u32 = 0x10;
+const INCOMPAT_FAST: u32 = 0x20;
 const TAG_ESCAPED: u32 = 1;
 const TAG_SAME_UUID: u32 = 2;
 const TAG_LAST: u32 = 8;
@@ -33,6 +35,8 @@ pub struct Head {
     /// Blocks in the journal, and the first one of the log.
     pub max: u64,
     pub first: u64,
+    /// Blocks after the log that are kept for fast commits.
+    pub fast: u64,
     /// The first transaction that isn't in the file system yet, and its block. The block is
     /// 0 if the volume was unmounted cleanly.
     pub sequence: u32,
@@ -47,17 +51,22 @@ impl Head {
         if be32(b, 0) != MAGIC || (kind != SUPER_V1 && kind != SUPER_V2) || b.len() < 1024 {
             return None;
         }
+        // The first version has no features.
+        let incompat = if kind == SUPER_V2 { be32(b, 40) } else { 0 };
+        let fast = match be32(b, 84) as u64 {
+            _ if incompat & INCOMPAT_FAST == 0 => 0,
+            0 => 256,
+            n => n,
+        };
         let block = be32(b, 12) as u64;
-        let max = be32(b, 16) as u64;
+        let max = (be32(b, 16) as u64).saturating_sub(fast);
         let first = be32(b, 20) as u64;
         if !block.is_power_of_two() || !(1024..=65536).contains(&block) || first == 0 || first >= max {
             return None;
         }
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(&b[48..64]);
-        // The first version has no features.
-        let incompat = if kind == SUPER_V2 { be32(b, 40) } else { 0 };
-        Some(Head { block, max, first, sequence: be32(b, 24), start: be32(b, 28) as u64, incompat, uuid })
+        Some(Head { block, max, first, fast, sequence: be32(b, 24), start: be32(b, 28) as u64, incompat, uuid })
     }
 
     fn summed(&self) -> bool {
@@ -154,6 +163,8 @@ pub struct Log {
     pub kept: HashMap<u64, Vec<Kept>>,
     /// When each transaction was committed, in seconds since 1970.
     pub times: HashMap<u64, i64>,
+    /// What the fast commits say.
+    pub fast: Fast,
     /// The last transaction that took back what earlier ones say about a block.
     revoked: HashMap<u64, u32>,
     seed: u32,
@@ -195,7 +206,14 @@ impl Log {
     /// Reads the whole log, and not just the part that a mount would replay.
     fn read(fs: &Fs, head: Head, strip: &Strip, sink: &mut dyn Sink) -> Log {
         let seed = fs.crc.update(!0, &head.uuid);
-        let mut log = Log { head, kept: HashMap::new(), times: HashMap::new(), revoked: HashMap::new(), seed };
+        let mut area: Vec<Vec<u8>> = Vec::new();
+        for index in head.max..head.max + head.fast.min(1 << 16) {
+            if let Some(off) = strip.at(index) {
+                area.push(read_vec(fs.src, off, head.block as usize));
+            }
+        }
+        let fast = ext_fast::read(&fs.crc, &area, fs.sb.inode_size as usize);
+        let mut log = Log { head, kept: HashMap::new(), times: HashMap::new(), fast, revoked: HashMap::new(), seed };
         let mut found: Vec<Found> = Vec::new();
         // The blocks that start with the journal's magic number. They hold no data now.
         let mut used: HashMap<u64, u64> = HashMap::new();
@@ -315,7 +333,7 @@ impl Log {
     }
 
     /// Orders the transactions. Their numbers can wrap, so they count from the journal's own.
-    fn when(&self, sequence: u32) -> u64 {
+    pub fn when(&self, sequence: u32) -> u64 {
         let from = sequence.wrapping_sub(self.head.sequence) as i32 as i64;
         ((1i64 << 32) + from) as u64
     }
