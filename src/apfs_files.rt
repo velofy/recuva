@@ -2,7 +2,7 @@
 
 use crate::apfs_node::Place;
 use crate::apfs_records::{Extent, Inode, Records, ROOT};
-use crate::model::{push_run, Found, FsKind, Origin, Run};
+use crate::model::{push_run, Found, FsKind, Origin, Run, HOLE};
 use std::collections::{BTreeMap, HashMap};
 
 /// Finds the path of folders, and remembers it.
@@ -141,14 +141,18 @@ fn seconds(ns: u64) -> i64 {
     (ns / 1_000_000_000) as i64
 }
 
-/// Makes the file that an inode describes, under the given name.
-pub fn build(place: &Place, records: &Records, i: &Inode, name: &str, path: String, origin: Origin) -> (Found, Layout) {
+/// The offset of the first run that isn't a hole, or `HOLE`.
+pub fn start(runs: &[Run]) -> u64 {
+    runs.iter().find(|r| !r.is_hole()).map(|r| r.off).unwrap_or(HOLE)
+}
+
+/// Makes the file that an inode describes.
+pub fn build(i: &Inode, at: &Layout, name: &str, path: String, origin: Origin) -> Found {
     let mut file = Found::new(name.to_string(), path, i.size, FsKind::Apfs, origin);
     file.created = seconds(i.created);
     file.modified = seconds(i.modified);
-    let at = layout(place, records.extents_of(i.stream), i.size, i.xid);
     file.runs = at.runs.clone();
-    (file, at)
+    file
 }
 
 /// Every name that a file has: a hard link gives it more than one.

@@ -14,6 +14,8 @@ mod apfs_container;
 mod apfs_files;
 #[path = "../src/apfs_node.rt"]
 mod apfs_node;
+#[path = "../src/apfs_old.rt"]
+mod apfs_old;
 #[path = "../src/apfs_records.rt"]
 mod apfs_records;
 #[path = "../src/api.rt"]

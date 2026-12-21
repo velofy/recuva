@@ -1,0 +1,167 @@
+//! Deleted files of APFS, from old versions of the file system tree.
+//!
+//! APFS never writes over its metadata. Each change writes new nodes, and the old ones stay
+//! on the disk until something else needs their blocks. Older checkpoints and snapshots
+//! still point to some of them, and the rest can be recognized by their checksums.
+
+use crate::apfs_container::{Container, Mapping, Omap};
+use crate::apfs_files::{self as files, Folders};
+use crate::apfs_node::{self as node, header, Node};
+use crate::apfs_records::{Inode, Records, PRIVATE};
+use crate::disk::Source;
+use crate::model::{Found, Health, Origin, Sink};
+use std::collections::{HashMap, HashSet};
+
+/// How many versions of one file are worth reporting.
+const VERSIONS: usize = 8;
+const TRUNCATING: u64 = 0x80;
+
+/// A volume, and what is known of it from now and from before.
+pub struct Known {
+    pub name: String,
+    pub uuid: [u8; 16],
+    /// What its current tree has. Empty if the volume is gone.
+    pub live: Records,
+    pub old: Records,
+    /// The object ids that its nodes have had.
+    oids: HashSet<u64>,
+    /// When the inodes seen so far were created, which tells volumes apart.
+    births: HashMap<u64, u64>,
+}
+
+impl Known {
+    pub fn new(name: &str, uuid: [u8; 16]) -> Known {
+        Known {
+            name: name.to_string(),
+            uuid,
+            live: Records::new(),
+            old: Records::new(),
+            oids: HashSet::new(),
+            births: HashMap::new(),
+        }
+    }
+
+    pub fn set_live(&mut self, live: Records) {
+        for i in live.inodes.iter() {
+            self.births.insert(i.id, i.created);
+        }
+        self.live = live;
+    }
+
+    /// Adds the records of an old leaf.
+    pub fn add_old(&mut self, leaf: &[u8]) {
+        let from = self.old.inodes.len();
+        self.old.add(leaf);
+        for i in self.old.inodes[from..].iter() {
+            self.births.insert(i.id, i.created);
+        }
+    }
+
+    pub fn own(&mut self, oid: u64) {
+        self.oids.insert(oid);
+    }
+}
+
+/// Whether a block is an intact leaf of a file system tree that isn't encrypted.
+pub fn is_leaf(block: &[u8]) -> bool {
+    let head = header(block);
+    head.subtype == node::FS_TREE
+        && (head.kind == node::BTREE_NODE || head.kind == node::BTREE_ROOT)
+        && match Node::open(block) {
+            Some(n) => n.leaf && n.count > 0,
+            None => false,
+        }
+        && node::intact(block)
+}
+
+/// Adds the leaves that an object map leads to and that weren't read before.
+pub fn follow(src: &dyn Source, c: &Container, known: &mut Known, map: &Omap, seen: &mut HashSet<u64>, sink: &dyn Sink) {
+    let mut todo: Vec<Mapping> = map.all.clone();
+    todo.sort_by(|a, b| a.address.cmp(&b.address));
+    for m in todo.iter() {
+        known.own(m.oid);
+        if m.encrypted || seen.contains(&m.address) {
+            continue;
+        }
+        if sink.stopped() {
+            return;
+        }
+        if let Some(block) = c.place.object(src, m.address) {
+            // The block may have been reused since: then the object in it is another one.
+            let head = header(&block);
+            if head.oid == m.oid && head.xid == m.xid && is_leaf(&block) {
+                seen.insert(m.address);
+                known.add_old(&block);
+            }
+        }
+    }
+}
+
+/// A file that the current tree doesn't have, before it is graded.
+struct Candidate {
+    xid: u64,
+    file: Found,
+    missing: u64,
+}
+
+/// The name and the folder that a version of a file had. While a deleted file is still
+/// open, it is in a private folder under a made-up name, so an older version is better.
+fn place_of(versions: &[Inode], at: usize) -> (u64, String) {
+    for v in versions[at..].iter().chain(versions[..at].iter()) {
+        if v.parent != PRIVATE && !v.name.is_empty() {
+            return (v.parent, v.name.clone());
+        }
+    }
+    (versions[at].parent, format!("File {}", versions[at].id))
+}
+
+/// Builds the versions of a file that the current tree doesn't have.
+fn versions(c: &Container, known: &Known, all: &[Inode], folders: &mut Folders, origin: Origin, out: &mut Vec<Candidate>) {
+    let mut given: Vec<u64> = Vec::new();
+    for now in known.live.inodes_of(all[0].id).iter() {
+        let at = files::layout(&c.place, known.live.extents_of(now.stream), now.size, now.xid);
+        given.push(files::start(&at.runs));
+    }
+    for (n, v) in all.iter().enumerate() {
+        if !v.is_file() || v.size == 0 || v.flags & TRUNCATING != 0 {
+            continue;
+        }
+        let at = files::layout(&c.place, known.old.extents_of(v.stream), v.size, v.xid);
+        let start = files::start(&at.runs);
+        // The same start means that it is the same file with fewer or more bytes.
+        if given.contains(&start) {
+            continue;
+        }
+        given.push(start);
+        let (parent, name) = place_of(all, n);
+        let file = files::build(v, &at, &name, folders.path(parent), origin);
+        out.push(Candidate { xid: v.xid, file, missing: at.missing });
+        if given.len() > VERSIONS {
+            return;
+        }
+    }
+}
+
+/// Reports the files that old versions of the tree have and the current one doesn't.
+pub fn report(c: &Container, known: &mut Known, top: &str, origin: Origin, sink: &mut dyn Sink) {
+    known.old.sort();
+    let known: &Known = known;
+    let mut folders = Folders::new(vec![&known.live, &known.old], top);
+    let mut found: Vec<Candidate> = Vec::new();
+    let mut at = 0usize;
+    while at < known.old.inodes.len() {
+        if sink.stopped() {
+            return;
+        }
+        let all = known.old.inodes_of(known.old.inodes[at].id);
+        versions(c, known, all, &mut folders, origin, &mut found);
+        at += all.len().max(1);
+    }
+    found.sort_by(|a, b| b.xid.cmp(&a.xid));
+    for mut f in found {
+        if f.missing > 0 {
+            f.file.health = if f.missing >= f.file.size { Health::Poor } else { Health::Partial };
+        }
+        sink.emit(f.file);
+    }
+}
