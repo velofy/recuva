@@ -61,13 +61,88 @@ struct Walk<'a> {
     seen: HashSet<u64>,
 }
 
+/// The first part of the checksum of an inode's index blocks.
+fn node_seed(fs: &Fs, inode: &Inode) -> u32 {
+    fs.crc.update(fs.crc.update(fs.seed, &inode.ino.to_le_bytes()), &inode.generation.to_le_bytes())
+}
+
+/// Whether an extent tree node belongs to the inode with this seed. `None` if the volume has
+/// no checksums, so that nothing says it.
+fn node_sum(fs: &Fs, seed: u32, node: &[u8]) -> Option<bool> {
+    if fs.sb.ro_compat & RO_METADATA_CSUM == 0 {
+        return None;
+    }
+    let tail = 12 + le16(node, 4) as usize * 12;
+    Some(tail + 4 <= node.len() && fs.crc.update(seed, &node[..tail]) == le32(node, tail))
+}
+
+/// The pointer in an entry of an extent tree's inner node.
+fn child_of(node: &[u8], entry: usize) -> u64 {
+    le32(node, 12 + entry * 12 + 4) as u64 | ((le16(node, 12 + entry * 12 + 8) as u64) << 32)
+}
+
+/// Whether a wiped inode may still point at its extent tree. ext4 counts the entries of the
+/// root down to zero, but it clears only those that point at data.
+pub fn may_remain(inode: &Inode) -> bool {
+    inode.flags & FLAG_EXTENTS != 0 && le16(&inode.map, 0) == 0xF30A && le16(&inode.map, 2) == 0 && child_of(&inode.map, 0) != 0
+}
+
+/// Puts a wiped inode's map together again, if the nodes below its root survived. The size is
+/// gone, so the result ends with the last block.
+pub fn remains(fs: &Fs, inode: &Inode) -> Option<Inode> {
+    let seed = node_seed(fs, inode);
+    let mut count = 0u16;
+    let mut depth = 0u16;
+    let mut last: Vec<u8> = Vec::new();
+    for i in 0..4usize {
+        let child = child_of(&inode.map, i);
+        if !fs.holds(child, 1) {
+            break;
+        }
+        let node = fs.block(child);
+        let below = le16(&node, 6);
+        let fits = below < 5 && node_fits(&node, below) && le16(&node, 2) > 0;
+        if !fits || (i > 0 && below + 1 != depth) || le32(&node, 12) != le32(&inode.map, 12 + i * 12) {
+            break;
+        }
+        if node_sum(fs, seed, &node) == Some(false) {
+            break;
+        }
+        depth = below + 1;
+        count += 1;
+        last = node;
+    }
+    if count == 0 {
+        return None;
+    }
+    // The last extent says where the file ended.
+    for below in (0..depth - 1).rev() {
+        let child = child_of(&last, le16(&last, 2) as usize - 1);
+        if !fs.holds(child, 1) {
+            return None;
+        }
+        last = fs.block(child);
+        if !node_fits(&last, below) || le16(&last, 2) == 0 {
+            return None;
+        }
+    }
+    let end = 12 + (le16(&last, 2) as usize - 1) * 12;
+    let len = le16(&last, end + 4) as u64;
+    let blocks = le32(&last, end) as u64 + if len > 32768 { len - 32768 } else { len };
+    let mut out = inode.clone();
+    out.map[2..4].copy_from_slice(&count.to_le_bytes());
+    out.map[6..8].copy_from_slice(&depth.to_le_bytes());
+    out.size = blocks * fs.sb.block;
+    Some(out)
+}
+
 /// Maps a file. The size has to fit what its kind of map can reach.
 pub fn layout(fs: &Fs, from: &dyn Index, inode: &Inode, strict: bool, budget: &mut Budget) -> Layout {
     let total = inode.size.div_ceil(fs.sb.block);
     if inode.flags & FLAG_INLINE != 0 || total == 0 {
         return Layout { runs: Vec::new(), whole: true };
     }
-    let seed = fs.crc.update(fs.crc.update(fs.seed, &inode.ino.to_le_bytes()), &inode.generation.to_le_bytes());
+    let seed = node_seed(fs, inode);
     let mut w =
         Walk { fs, from, seed, strict, total, next: 0, runs: Vec::new(), whole: true, seen: HashSet::new() };
     if inode.flags & FLAG_EXTENTS != 0 {
@@ -141,8 +216,7 @@ impl<'a> Walk<'a> {
                 }
                 continue;
             }
-            let child = le32(node, e + 4) as u64 | ((le16(node, e + 8) as u64) << 32);
-            match self.child(child, depth - 1, logical) {
+            match self.child(child_of(node, i), depth - 1, logical) {
                 Some(data) => self.extents(&data, depth - 1, budget),
                 None => self.whole = false,
             }
@@ -155,15 +229,13 @@ impl<'a> Walk<'a> {
         if !self.fs.holds(block, 1) || !self.seen.insert(block) {
             return None;
         }
-        let summed = self.fs.sb.ro_compat & RO_METADATA_CSUM != 0;
         let mut second: Option<Vec<u8>> = None;
         for data in self.from.copies(block) {
             let fits = node_fits(&data, depth) && le16(&data, 2) > 0 && le32(&data, 12) as u64 >= logical;
             if !fits {
                 continue;
             }
-            let tail = 12 + le16(&data, 4) as usize * 12;
-            if !summed || (tail + 4 <= data.len() && self.fs.crc.update(self.seed, &data[..tail]) == le32(&data, tail)) {
+            if node_sum(self.fs, self.seed, &data) != Some(false) {
                 return Some(data);
             }
             if second.is_none() {
@@ -350,6 +422,25 @@ mod tests {
         let l = run(Maker::new(128), &f);
         assert!(!l.whole);
         assert_eq!(blocks(&l), vec![(0, 12)]);
+    }
+
+    #[test]
+    fn mends_a_wiped_root() {
+        let mut m = Maker::new(128);
+        // Two leaves, and a root that was counted down to nothing. A stale entry follows.
+        for (block, words) in [(500, [header(1), 84, 0, 0, 3, 100]), (501, [header(1), 84, 0, 3, 2, 300])] {
+            for (i, x) in words.iter().enumerate() {
+                m.word(block, i, *x);
+            }
+        }
+        let mut f = file(0, &[header(0), 4, 0, 0, 500, 0, 3, 501, 0, 9, 2, 600]);
+        f.flags = FLAG_EXTENTS;
+        assert!(may_remain(&f));
+        let src = Memory { data: m.data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        let f = remains(&fs, &f).unwrap();
+        assert_eq!(f.size, 5 * 1024);
+        assert_eq!(blocks(&layout(&fs, &fs, &f, true, &mut Budget::new())), vec![(100, 3), (300, 2)]);
     }
 
     #[test]
