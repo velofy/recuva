@@ -3,9 +3,10 @@
 use crate::decmpfs;
 use crate::disk::{read_vec, Source};
 use crate::hfs_files as files;
+use crate::hfs_journal::Journal;
 use crate::hfs_lost as lost;
 use crate::hfs_node::{layout, record, Fork, Header, Node, Record, HEADER_AT, LEAF, ROOT};
-use crate::hfs_old::{self as old, Journal, Old};
+use crate::hfs_old::{self as old, Old};
 use crate::hfs_records::{Kind, Records, Tree, DATA};
 use crate::kernel::{be16, be32};
 use crate::model::{Found, FsKind, Hint, Hints, Origin, Sink, Volume};
@@ -130,19 +131,29 @@ fn read(src: &dyn Source, h: &Header, old: &mut Old, sink: &mut dyn Sink) -> Rec
 
 /// Reports every live and deleted file that the volume's own records describe.
 pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
-    if let Some(h) = open(src, vol.base, vol.len) {
-        let mut found = Old::default();
-        let live = read(src, &h, &mut found, sink);
-        files::report_live(&h, &live, sink);
-        match Journal::open(src, &h) {
-            Some(j) => j.leaves(src, &mut found, live.born, sink),
-            None => sink.note(format!(
-                "The HFS+ volume \"{}\" has no journal, and macOS clears the record of a file that it deletes. Only a deep scan can find deleted files there, by their content.",
-                live.name
-            )),
-        }
-        old::report(&h.space, &live, &mut found, Origin::Deleted, sink);
+    let first = match open(src, vol.base, vol.len) {
+        Some(h) => h,
+        None => return,
+    };
+    let journal = Journal::open(src, &first);
+    let mut found = Old::default();
+    // After a replay, the volume's header can be another one too.
+    let replayed = journal.as_ref().and_then(|j| j.replay(src, &first));
+    let now: &dyn Source = match replayed.as_ref() {
+        Some(r) => r,
+        None => src,
+    };
+    let h = open(now, vol.base, vol.len).unwrap_or(first);
+    let live = read(now, &h, &mut found, sink);
+    files::report_live(&h, &live, sink);
+    match journal {
+        Some(j) => j.leaves(src, &mut found, live.born, sink),
+        None => sink.note(format!(
+            "The HFS+ volume \"{}\" has no journal, and macOS clears the record of a file that it deletes. Only a deep scan can find deleted files there, by their content.",
+            live.name
+        )),
     }
+    old::report(&h.space, &live, &mut found, Origin::Deleted, sink);
 }
 
 /// Recognizes a structure of this file system at the start of a sector.

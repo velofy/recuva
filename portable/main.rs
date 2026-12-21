@@ -99,6 +99,8 @@ mod fat_tree;
 mod hfs;
 #[path = "../src/hfs_files.rt"]
 mod hfs_files;
+#[path = "../src/hfs_journal.rt"]
+mod hfs_journal;
 #[path = "../src/hfs_lost.rt"]
 mod hfs_lost;
 #[path = "../src/hfs_node.rt"]

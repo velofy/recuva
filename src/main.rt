@@ -52,6 +52,7 @@ mod fat_table;
 mod fat_tree;
 mod hfs;
 mod hfs_files;
+mod hfs_journal;
 mod hfs_lost;
 mod hfs_node;
 mod hfs_old;
