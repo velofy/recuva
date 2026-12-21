@@ -132,6 +132,9 @@ pub fn report(
         if sink.stopped() {
             return;
         }
+        if r.live && !old {
+            claim(boot, &r, sink);
+        }
         let content = r.streams.iter().any(|s| s.kind == DATA && !(r.dir && s.name.is_empty()));
         if r.number < FIRST_USER || !content {
             continue;
@@ -142,6 +145,16 @@ pub fn report(
             (false, false) => Origin::Deleted,
         };
         file(boot, r, tree, origin, sink);
+    }
+}
+
+/// Reserves the clusters of a record that `file` doesn't report: indexes, security
+/// descriptors, and everything of the volume's own files.
+fn claim(boot: &Boot, r: &Record, sink: &mut dyn Sink) {
+    for s in r.streams.iter() {
+        if !s.resident && (s.kind != DATA || r.number < FIRST_USER) {
+            sink.reserve(&place_runs(boot, &s.runs).0);
+        }
     }
 }
 
@@ -170,6 +183,9 @@ fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, sink: &mut dyn 
     for s in join(r.streams) {
         // Without its first part, a stream has no size and no start.
         if s.kind != DATA || folder.system || (r.dir && s.name.is_empty()) || s.vcn != 0 {
+            if s.kind == DATA && origin == Origin::Live {
+                sink.reserve(&place_runs(boot, &s.runs).0);
+            }
             continue;
         }
         let title = if s.name.is_empty() { name.clone() } else { format!("{}:{}", name, s.name) };
@@ -205,6 +221,7 @@ mod tests {
     use super::*;
     use crate::model::Run;
     use crate::ntfs_make::{self as make, Bag, Disk};
+    use crate::ntfs_record::INDEX;
 
     #[test]
     fn paths() {
@@ -254,6 +271,23 @@ mod tests {
         }
         let folder = tree.folder(reference(100, 1));
         assert!(folder.lost && folder.path.len() < MAX_PATH);
+    }
+
+    #[test]
+    fn own_files_are_reserved() {
+        let mut v = Disk::small();
+        v.system("");
+        let index = make::stored(INDEX, "$I30", 0, 0, 0, &[Run::new(700, 4)], 4096, 4096, 1024);
+        v.file(30, 1, 3, reference(ROOT, 5), "dir", &[index]);
+        let journal = make::stored(DATA, "$J", 0, 0, 0, &[Run::new(800, 2)], 2048, 2048, 1024);
+        v.file(31, 1, 1, reference(11, 11), "$UsnJrnl", &[journal]);
+        // A deleted directory's index is free.
+        let index = make::stored(INDEX, "$I30", 0, 0, 0, &[Run::new(600, 4)], 4096, 4096, 1024);
+        v.file(32, 2, 2, reference(ROOT, 5), "gone", &[index]);
+        let bag = v.scan();
+        assert!(bag.files.is_empty());
+        let at = |lcn: u64, len: u64| Run::new(v.boot.place(lcn), len * 1024);
+        assert_eq!(bag.reserved, vec![at(16, 64), at(2000, 4), at(700, 4), at(800, 2)]);
     }
 
     #[test]
