@@ -56,6 +56,8 @@ mod exfat;
 mod exfat_boot;
 #[path = "../src/exfat_dir.rt"]
 mod exfat_dir;
+#[path = "../src/exfat_lost.rt"]
+mod exfat_lost;
 #[path = "../src/exfat_tree.rt"]
 mod exfat_tree;
 #[path = "../src/ext.rt"]

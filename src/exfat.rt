@@ -1,12 +1,14 @@
 //! exFAT.
 //!
 //! - `exfat_boot` reads the boot region, and `exfat_dir` directory entries.
-//! - `exfat_tree` walks the folders.
+//! - `exfat_tree` walks the folders, and `exfat_lost` finds those that nothing lists.
 //! - What the volume has in common with FAT32 is in the modules of that: the table in
 //!   `fat_table`, and the clusters of deleted files in `fat_space` and `fat_guess`.
 
 use crate::disk::Source;
 use crate::exfat_boot;
+use crate::exfat_dir;
+use crate::exfat_lost;
 use crate::exfat_tree::Tree;
 use crate::model::{FsKind, Hint, Hints, Sink, Volume};
 
@@ -28,12 +30,18 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
-pub fn sniff(_sector: &[u8]) -> Option<Hint> {
-    None
+pub fn sniff(sector: &[u8]) -> Option<Hint> {
+    match sector.first() {
+        Some(0xEB) if exfat_boot::looks_like(sector) => Some(Hint::Boot),
+        Some(0x05 | 0x85 | 0x40 | 0xC0 | 0x41 | 0xC1) if exfat_dir::in_folder(sector) => Some(Hint::ExFatDir),
+        _ => None,
+    }
 }
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
-pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    exfat_lost::harvest(src, hints, vols, sink);
+}
 
 #[cfg(test)]
 pub mod tests {

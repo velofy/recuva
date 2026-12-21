@@ -3,8 +3,10 @@
 use crate::disk::{read_vec, Source};
 use crate::exfat_boot::Boot;
 use crate::exfat_dir::{self, Entry};
+use crate::fat_boot::Geometry;
 use crate::fat_guess::{settle, tick, Lost};
-use crate::fat_space::{Bits, Claim};
+use crate::fat_lost::camera_folder;
+use crate::fat_space::{Bits, Claim, Grid};
 use crate::fat_table::{add_piece, Pieces, Table};
 use crate::fat_tree::join;
 use crate::model::{push_run, Found, FsKind, Origin, Run, Sink};
@@ -19,6 +21,8 @@ const DEEP: usize = 4096;
 struct Item {
     entry: Entry,
     path: String,
+    /// Whether it was live before a format.
+    firm: bool,
 }
 
 pub struct Tree<'a> {
@@ -28,8 +32,9 @@ pub struct Tree<'a> {
     /// The clusters that the volume's bitmap says are in use.
     used: Bits,
     claims: Vec<Claim>,
-    /// The first clusters of the folders that were read.
+    /// The first clusters of the folders that were read, and all of their clusters.
     seen: HashSet<u32>,
+    parts: Bits,
     gone: Vec<Item>,
     files: Vec<Item>,
 }
@@ -43,11 +48,52 @@ impl<'a> Tree<'a> {
             used: Bits::new(boot.grid.count),
             claims: Vec::new(),
             seen: HashSet::new(),
+            parts: Bits::new(boot.grid.count),
             gone: Vec::new(),
             files: Vec::new(),
         };
         tree.read_bitmap();
         tree
+    }
+
+    /// The folders of a volume whose boot region is gone. `used` has the clusters that were
+    /// written since.
+    pub fn old(src: &'a dyn Source, grid: Grid, used: Bits) -> Tree<'a> {
+        let table = Geometry::of_grid(grid);
+        let boot = Boot { base: grid.data, len: 0, sector: 512, grid, root: 0, table };
+        let mut tree = Tree::new(src, &boot);
+        tree.used = used;
+        tree
+    }
+
+    pub fn used(&self) -> &Bits {
+        &self.used
+    }
+
+    /// Whether a cluster was read as a part of a folder.
+    pub fn read(&self, cluster: u32) -> bool {
+        self.parts.get(cluster)
+    }
+
+    /// Adds a folder that nothing lists, for `lost` to read.
+    pub fn add(&mut self, cluster: u32) {
+        let raw = read_vec(self.src, self.boot.grid.offset(cluster), self.boot.grid.cluster.min(FOLDER) as usize);
+        let camera = exfat_dir::parse(&raw).iter().any(|e| e.dir && camera_folder(&e.name));
+        let name = if camera { "DCIM".to_string() } else { format!("Lost folder {}", cluster) };
+        let entry = Entry {
+            name,
+            deleted: true,
+            dir: true,
+            cluster,
+            size: FOLDER,
+            valid: FOLDER,
+            straight: false,
+            created: 0,
+            modified: 0,
+            born: 0,
+            written: 0,
+        };
+        self.gone.push(Item { entry, path: String::new(), firm: true });
     }
 
     /// Reads the bytes of a chain or of clusters that follow each other.
@@ -63,6 +109,7 @@ impl<'a> Tree<'a> {
     fn root(&mut self) -> Vec<u8> {
         let (pieces, _) = self.table.chain(self.boot.root, self.boot.grid.clusters(FOLDER));
         self.claim(&pieces, 0);
+        self.mark(&pieces);
         self.bytes(&pieces, FOLDER)
     }
 
@@ -104,6 +151,12 @@ impl<'a> Tree<'a> {
         }
     }
 
+    fn mark(&mut self, folder: &Pieces) {
+        for (start, len) in folder.iter() {
+            self.parts.set_all(*start, *len);
+        }
+    }
+
     /// The clusters of a live entry.
     fn pieces(&mut self, e: &Entry, size: u64) -> Pieces {
         let want = self.boot.grid.clusters(size);
@@ -128,7 +181,7 @@ impl<'a> Tree<'a> {
             done += 1;
             for e in exfat_dir::parse(&raw) {
                 if e.deleted {
-                    self.gone.push(Item { entry: e, path: path.clone() });
+                    self.gone.push(Item { entry: e, path: path.clone(), firm: false });
                 } else if !e.dir {
                     let pieces = self.pieces(&e, e.size);
                     self.claim(&pieces, e.born);
@@ -136,6 +189,7 @@ impl<'a> Tree<'a> {
                 } else if self.boot.grid.has(e.cluster) && path.len() < DEEP && self.seen.insert(e.cluster) {
                     let pieces = self.pieces(&e, e.size.min(FOLDER));
                     self.claim(&pieces, e.born);
+                    self.mark(&pieces);
                     todo.push((self.bytes(&pieces, FOLDER), join(&path, &e.name)));
                 }
             }
@@ -179,6 +233,7 @@ impl<'a> Tree<'a> {
             raw.extend(read_vec(self.src, self.boot.grid.offset(next), size as usize));
         }
         self.claim(&pieces, e.born);
+        self.mark(&pieces);
         for (start, len) in pieces {
             self.used.set_all(start, len);
         }
@@ -213,7 +268,8 @@ impl<'a> Tree<'a> {
             let raw = self.deleted_folder(e);
             let path = join(&old.path, &e.name);
             for entry in exfat_dir::parse(&raw) {
-                todo.push_back(Item { entry, path: path.clone() });
+                let firm = old.firm && !entry.deleted;
+                todo.push_back(Item { entry, path: path.clone(), firm });
             }
         }
     }
@@ -222,6 +278,12 @@ impl<'a> Tree<'a> {
     pub fn deleted(&mut self, sink: &mut dyn Sink) {
         self.collect(sink);
         self.settle(Origin::Deleted, sink);
+    }
+
+    /// Reports the files of the folders that were added.
+    pub fn lost(&mut self, sink: &mut dyn Sink) {
+        self.collect(sink);
+        self.settle(Origin::Lost, sink);
     }
 
     fn settle(&mut self, origin: Origin, sink: &mut dyn Sink) {
@@ -233,7 +295,7 @@ impl<'a> Tree<'a> {
                 file: Tree::found(&e, &old.path, origin),
                 start: e.cluster,
                 sure: true,
-                firm: false,
+                firm: old.firm,
                 by_size: true,
                 stored: e.valid,
                 known,

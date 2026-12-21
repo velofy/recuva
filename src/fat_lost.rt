@@ -6,6 +6,8 @@
 
 use crate::carve;
 use crate::disk::{read_vec, Source};
+use crate::exfat_boot;
+use crate::exfat_tree;
 use crate::fat_boot::{self, Geometry};
 use crate::fat_dir;
 use crate::fat_space::{Bits, Grid};
@@ -29,8 +31,8 @@ struct Start {
 }
 
 /// Passes on the questions and the progress, but not the files.
-struct Silent<'a> {
-    inner: &'a mut dyn Sink,
+pub struct Silent<'a> {
+    pub inner: &'a mut dyn Sink,
 }
 
 impl<'a> Sink for Silent<'a> {
@@ -73,8 +75,7 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
     if starts.is_empty() && more.is_empty() {
         return;
     }
-    // The clusters that files have now, as ranges of the source.
-    let mut used: Vec<(u64, u64)> = Vec::new();
+    let used = in_use(src, vols, sink);
     let mut left = starts.clone();
     let mut groups: Vec<Group> = Vec::new();
     for vol in vols.iter() {
@@ -82,14 +83,8 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
             continue;
         }
         let Some(g) = fat_boot::open(src, vol.base, u64::MAX) else { continue };
-        if !vol.lost {
-            // What is before the clusters was written by the format.
-            used.push((g.base, g.grid.data.saturating_sub(g.base)));
-            Table::new(src, &g).used(sink).ranges(&g.grid, &mut used);
-        }
         groups.push(group(&mut left, g, true));
     }
-    let used = Ranges::build(used);
     while let Some(grid) = infer_grid(&left, src.size()) {
         if sink.stopped() {
             return;
@@ -123,6 +118,26 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
             rebuild(&mut tree, &lost, sink);
         }
     }
+}
+
+/// What the FAT and exFAT volumes use now, as ranges of the source.
+pub fn in_use(src: &dyn Source, vols: &[Volume], sink: &mut dyn Sink) -> Ranges {
+    let mut used: Vec<(u64, u64)> = Vec::new();
+    for vol in vols.iter().filter(|v| !v.lost) {
+        // What is before the clusters was written by the format.
+        if vol.fs == FsKind::ExFat {
+            if let Some(boot) = exfat_boot::open(src, vol.base, u64::MAX) {
+                used.push((boot.base, boot.grid.data.saturating_sub(boot.base)));
+                exfat_tree::Tree::new(src, &boot).used().ranges(&boot.grid, &mut used);
+            }
+        } else if matches!(vol.fs, FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32) {
+            if let Some(g) = fat_boot::open(src, vol.base, u64::MAX) {
+                used.push((g.base, g.grid.data.saturating_sub(g.base)));
+                Table::new(src, &g).used(sink).ranges(&g.grid, &mut used);
+            }
+        }
+    }
+    Ranges::build(used)
 }
 
 /// Takes the folders that fit a geometry out of `left`.
@@ -236,7 +251,7 @@ fn infer_grid(starts: &[Start], size: u64) -> Option<Grid> {
 }
 
 /// The clusters from `data` to the end of the source.
-fn grid_from(data: u64, cluster: u64, size: u64) -> Grid {
+pub fn grid_from(data: u64, cluster: u64, size: u64) -> Grid {
     Grid { data, cluster, count: (size.saturating_sub(data) / cluster).min(0x0FFF_FFF5) as u32 }
 }
 
