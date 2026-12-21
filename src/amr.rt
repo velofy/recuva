@@ -1,0 +1,89 @@
+//! AMR: speech as phones record it (RFC 4867). Each frame's first byte gives its size.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, over, Rules, Step, Walk};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+
+const NARROW: [u8; 16] = [13, 14, 16, 18, 20, 21, 27, 32, 6, 0, 0, 0, 0, 0, 0, 1];
+const WIDE: [u8; 16] = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 0, 0, 0, 0, 1, 1];
+
+pub fn starts(b: &[u8]) -> bool {
+    let wide = b.starts_with(b"#!AMR-WB\n");
+    let mut at = if wide { 9usize } else { 6 };
+    // The mark is short, so a few frames have to follow it.
+    (wide || b.starts_with(b"#!AMR\n")) && (0..10).all(|_| {
+        let n = size(wide, b[at]);
+        at += n;
+        n > 0
+    })
+}
+
+/// A frame's size from its first byte, or 0 if it can't be one.
+fn size(wide: bool, first: u8) -> usize {
+    if first & 0x83 != 0 {
+        return 0;
+    }
+    (if wide { WIDE } else { NARROW })[(first >> 3 & 15) as usize] as usize
+}
+
+#[derive(Clone)]
+struct Frames {
+    at: u64,
+    wide: bool,
+}
+
+impl Walk for Frames {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        let first = w.u8(self.at);
+        let n = size(self.wide, first) as u64;
+        // A zero is the header of a frame at the lowest rate, and it is also what fills a sector.
+        if n == 0 || self.at + n > w.len() || first == 0 && w.ends_at(self.at) {
+            return over(w, self.at);
+        }
+        self.at += n;
+        Step::More
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let wide = w.at(0, 9) == b"#!AMR-WB\n";
+    let mut walk = Frames { at: if wide { 9 } else { 6 }, wide };
+    // One byte says little, so many frames have to follow a gap.
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 16 << 20, steps: 40, weak: true });
+    made(&w, walk.at, path, used, "amr", String::new(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    #[test]
+    fn speech_in_two_pieces() {
+        let mut file = b"#!AMR\n".to_vec();
+        for i in 0..1500u32 {
+            // The best rate, and a frame of silence now and then.
+            let quiet = i % 23 == 7;
+            file.push(if quiet { 0x44 } else { 0x3C });
+            file.resize(file.len() + if quiet { 5 } else { 31 }, (i % 251) as u8 | 1);
+        }
+        assert!(starts(&file));
+        let mut data = file[..20480].to_vec();
+        // The other data passes for frames at first, so the break shows late.
+        data.resize(20480 + 200, 0x20);
+        data.resize(24576, 0xEE);
+        data.extend_from_slice(&file[20480..]);
+        data.resize(98304, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 20480), Run::new(24576, file.len() as u64 - 20480)]);
+        assert_eq!((c.ext, c.size, c.health), ("amr", file.len() as u64, Health::Good));
+    }
+}

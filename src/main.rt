@@ -5,6 +5,7 @@
 //! proves the program memory safe and builds the Linux executable. Cargo builds
 //! the same files for macOS and Windows through `portable/main.rs`.
 
+mod amr;
 mod apfs;
 mod apfs_container;
 mod apfs_files;

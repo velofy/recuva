@@ -6,6 +6,8 @@
 //! has proved them.
 #![allow(dead_code)]
 
+#[path = "../src/amr.rt"]
+mod amr;
 #[path = "../src/apfs.rt"]
 mod apfs;
 #[path = "../src/apfs_container.rt"]
