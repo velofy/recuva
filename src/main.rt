@@ -30,6 +30,7 @@ mod ebml;
 mod exfat;
 mod exfat_boot;
 mod exfat_dir;
+mod exfat_tree;
 mod ext;
 mod ext_crc;
 mod ext_dir;

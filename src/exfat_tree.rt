@@ -1,0 +1,162 @@
+//! The folders of an exFAT volume, and the files in them.
+
+use crate::disk::{read_vec, Source};
+use crate::exfat_boot::Boot;
+use crate::exfat_dir::{self, Entry};
+use crate::fat_guess::{settle, tick, Lost};
+use crate::fat_space::{Bits, Claim};
+use crate::fat_table::{Pieces, Table};
+use crate::fat_tree::join;
+use crate::model::{push_run, Found, FsKind, Origin, Run, Sink};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// The most of a folder to read. The format allows 256 MB.
+const FOLDER: u64 = 32 * 1024 * 1024;
+/// Paths longer than this are a circle.
+const DEEP: usize = 4096;
+
+/// A folder or a file, and the path of the folder that it is in.
+struct Item {
+    entry: Entry,
+    path: String,
+}
+
+pub struct Tree<'a> {
+    src: &'a dyn Source,
+    boot: Boot,
+    table: Table<'a>,
+    /// The clusters that the volume's bitmap says are in use.
+    used: Bits,
+    claims: Vec<Claim>,
+    /// The first clusters of the folders that were read.
+    seen: HashSet<u32>,
+    gone: Vec<Item>,
+    files: Vec<Item>,
+}
+
+impl<'a> Tree<'a> {
+    pub fn new(src: &'a dyn Source, boot: &Boot) -> Tree<'a> {
+        let mut tree = Tree {
+            src,
+            boot: boot.clone(),
+            table: Table::new(src, &boot.table),
+            used: Bits::new(boot.grid.count),
+            claims: Vec::new(),
+            seen: HashSet::new(),
+            gone: Vec::new(),
+            files: Vec::new(),
+        };
+        tree.read_bitmap();
+        tree
+    }
+
+    /// Reads the bytes of a chain or of clusters that follow each other.
+    fn bytes(&self, pieces: &Pieces, most: u64) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for run in self.boot.grid.runs(pieces, most) {
+            out.extend(read_vec(self.src, run.off, run.len as usize));
+        }
+        out
+    }
+
+    /// The root directory. It has no entry that says how large it is.
+    fn root(&mut self) -> Vec<u8> {
+        let (pieces, _) = self.table.chain(self.boot.root, self.boot.grid.clusters(FOLDER));
+        self.claim(&pieces, 0);
+        self.bytes(&pieces, FOLDER)
+    }
+
+    pub fn label(&mut self) -> Option<String> {
+        exfat_dir::label(&self.root())
+    }
+
+    fn read_bitmap(&mut self) {
+        let root = self.root();
+        let second = self.boot.table.active == Some(1);
+        let Some((start, len)) = exfat_dir::bitmap(&root, second) else { return };
+        let len = len.min((self.boot.grid.count as u64).div_ceil(8));
+        let (mut pieces, whole) = self.table.chain(start, self.boot.grid.clusters(len));
+        if !whole && self.boot.grid.has(start) {
+            // The format puts it at the start, in clusters that follow each other.
+            pieces = vec![(start, self.boot.grid.clusters(len))];
+        }
+        let mut at = 2u32;
+        for run in self.boot.grid.runs(&pieces, len) {
+            let mut done = 0u64;
+            while done < run.len {
+                let part = read_vec(self.src, run.off.saturating_add(done), (run.len - done).min(1 << 20) as usize);
+                for x in part.iter() {
+                    for bit in 0..8u32 {
+                        if x >> bit & 1 == 1 {
+                            self.used.set(at.saturating_add(bit));
+                        }
+                    }
+                    at = at.saturating_add(8);
+                }
+                done += part.len() as u64;
+            }
+        }
+    }
+
+    fn claim(&mut self, pieces: &Pieces, born: i64) {
+        for (start, len) in pieces.iter() {
+            self.claims.push(Claim { start: *start, len: *len, born, firm: true });
+        }
+    }
+
+    /// The clusters of a live entry.
+    fn pieces(&mut self, e: &Entry, size: u64) -> Pieces {
+        let want = self.boot.grid.clusters(size);
+        if e.straight {
+            if self.boot.grid.has(e.cluster) { vec![(e.cluster, want.min(self.used.room(e.cluster)))] } else { Vec::new() }
+        } else {
+            self.table.chain(e.cluster, want).0
+        }
+    }
+
+    /// Reports the files that the folders list, and keeps the deleted ones for `deleted`.
+    pub fn live(&mut self, sink: &mut dyn Sink) {
+        self.seen.insert(self.boot.root);
+        let root = self.root();
+        let mut todo: Vec<(Vec<u8>, String)> = vec![(root, String::new())];
+        let mut done = 0usize;
+        while let Some((raw, path)) = todo.pop() {
+            if sink.stopped() {
+                return;
+            }
+            tick(sink, done, done + todo.len());
+            done += 1;
+            for e in exfat_dir::parse(&raw) {
+                if e.deleted {
+                    self.gone.push(Item { entry: e, path: path.clone() });
+                } else if !e.dir {
+                    let pieces = self.pieces(&e, e.size);
+                    self.claim(&pieces, e.born);
+                    sink.emit(self.live_file(e, &path, &pieces));
+                } else if self.boot.grid.has(e.cluster) && path.len() < DEEP && self.seen.insert(e.cluster) {
+                    let pieces = self.pieces(&e, e.size.min(FOLDER));
+                    self.claim(&pieces, e.born);
+                    todo.push((self.bytes(&pieces, FOLDER), join(&path, &e.name)));
+                }
+            }
+        }
+    }
+
+    fn found(e: &Entry, path: &str, origin: Origin) -> Found {
+        let mut file = Found::new(e.name.clone(), path.to_string(), e.size, FsKind::ExFat, origin);
+        file.created = e.created;
+        file.modified = e.modified;
+        file
+    }
+
+    fn live_file(&self, e: Entry, path: &str, pieces: &Pieces) -> Found {
+        let mut file = Tree::found(&e, path, Origin::Live);
+        if e.valid == e.size {
+            file.runs = self.boot.grid.runs(pieces, u64::MAX);
+        } else {
+            file.runs = self.boot.grid.runs(pieces, e.valid);
+            push_run(&mut file.runs, Run::hole(e.size - e.valid));
+        }
+        file
+    }
+}
