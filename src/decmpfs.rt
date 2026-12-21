@@ -9,6 +9,7 @@ use crate::content::stored;
 use crate::disk::Source;
 use crate::inflate;
 use crate::kernel::{be32, le32, le64};
+use crate::lzbitmap;
 use crate::lzfse;
 use crate::lzvn;
 use crate::model::{Codec, Found, Health, Run};
@@ -28,6 +29,7 @@ enum Method {
     Zlib,
     Lzvn,
     Lzfse,
+    Lzbitmap,
 }
 
 /// The method of a type, and whether the content is in the resource fork.
@@ -41,6 +43,8 @@ fn method(kind: u32) -> Option<(Method, bool)> {
         8 => Some((Method::Lzvn, true)),
         11 => Some((Method::Lzfse, false)),
         12 => Some((Method::Lzfse, true)),
+        13 => Some((Method::Lzbitmap, false)),
+        14 => Some((Method::Lzbitmap, true)),
         _ => None,
     }
 }
@@ -82,6 +86,7 @@ fn chunk(method: Method, input: &[u8], size: usize) -> Vec<u8> {
         (Method::Zlib, Some(x)) => *x & 15 == 15,
         (Method::Lzvn, Some(x)) => *x == 0x06,
         (Method::Lzfse, Some(x)) => *x == 0xFF,
+        (Method::Lzbitmap, Some(_)) => !input.starts_with(lzbitmap::MAGIC),
     };
     if plain {
         return input[1..input.len().min(size.saturating_add(1))].to_vec();
@@ -96,6 +101,7 @@ fn chunk(method: Method, input: &[u8], size: usize) -> Vec<u8> {
             lzvn::decode(input, &mut out, size);
             out
         }
+        Method::Lzbitmap => lzbitmap::decode(input, size),
         _ => lzfse::decode(input, size),
     }
 }
@@ -212,7 +218,9 @@ mod tests {
         assert_eq!(whole(&src, &file(&value(7, 5, b"\xE5hello\x06\0\0\0\0\0\0\0"), Vec::new())), b"hello");
         assert_eq!(whole(&src, &file(&value(11, 3, b"bvx-\x03\0\0\0abcbvx$"), Vec::new())), b"abc");
         assert_eq!(whole(&src, &file(&value(3, 5, b"\xFFhello"), Vec::new())), b"hello");
-        assert_eq!(file(&value(14, 5, b""), Vec::new()).health, Health::Poor);
+        assert_eq!(whole(&src, &file(&value(13, 3, b"ZBM\x09\x09\0\0\x03\0\0abc"), Vec::new())), b"abc");
+        assert_eq!(whole(&src, &file(&value(13, 3, b"\xFFabc"), Vec::new())), b"abc");
+        assert_eq!(file(&value(5, 5, b"hello"), Vec::new()).health, Health::Poor);
         let mut f = Found::new("a".to_string(), String::new(), 0, FsKind::Apfs, Origin::Deleted);
         assert!(!apply(&mut f, b"fpmcshort", Vec::new()));
     }
