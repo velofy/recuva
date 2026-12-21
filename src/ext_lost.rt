@@ -8,6 +8,7 @@ use crate::ext_old::Reuse;
 use crate::ext_orphan;
 use crate::ext_sb::Super;
 use crate::model::{Found, FsKind, Health, Hint, Hints, Origin, Sink, Volume};
+use std::collections::HashSet;
 
 /// Old volumes to read at most. Each costs a pass over its inode tables.
 const MOST: usize = 32;
@@ -18,12 +19,21 @@ struct Lost<'a> {
     /// The volume that is there now, if it is ext, to see what it has taken.
     now: Option<&'a Fs<'a>>,
     reuse: Reuse,
+    /// Where the files start that inodes gave. What an index block alone says about the same
+    /// file is less, so `maps` leaves those out.
+    starts: HashSet<u64>,
+    maps: bool,
 }
 
 impl<'a> Sink for Lost<'a> {
     fn emit(&mut self, mut f: Found) {
         if f.size == 0 {
             return;
+        }
+        if let Some(first) = f.runs.iter().find(|r| !r.is_hole()) {
+            if !self.starts.insert(first.off) && self.maps {
+                return;
+            }
         }
         f.origin = Origin::Lost;
         if let Some(now) = self.now {
@@ -52,23 +62,32 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
     for v in vols.iter().filter(|v| v.fs == FsKind::Ext) {
         known.extend(Fs::open(src, v.base, v.len));
     }
+    let mut covered: Vec<u64> = Vec::new();
     for old in older(src, hints, &known, sink) {
         if sink.stopped() {
             return;
         }
         let now = known.iter().find(|k| k.base <= old.base && old.base - k.base < k.sb.len());
-        let mut lost = Lost { inner: &mut *sink, now, reuse: Reuse::new() };
-        ext_orphan::harvest(&old, now, hints, &mut lost);
+        covered.extend(now.map(|k| k.base));
+        let again = Fs::with(src, old.base, old.sb.clone(), View::Old);
+        let mut lost = Lost { inner: &mut *sink, now, reuse: Reuse::new(), starts: HashSet::new(), maps: false };
         ext::survey(old, &mut lost);
+        lost.maps = true;
+        ext_orphan::harvest(&again, now, hints, &mut lost);
     }
     for now in known.iter() {
         if sink.stopped() {
             return;
         }
         let rest = Fs::with(src, now.base, now.sb.clone(), View::Rest);
-        let mut lost = Lost { inner: &mut *sink, now: Some(now), reuse: Reuse::new() };
+        let mut lost =
+            Lost { inner: &mut *sink, now: Some(now), reuse: Reuse::new(), starts: HashSet::new(), maps: false };
         ext::survey(rest, &mut lost);
-        ext_orphan::harvest(now, None, hints, &mut lost);
+        // The index blocks of an older volume with other blocks mean nothing in this one.
+        if !covered.contains(&now.base) {
+            lost.maps = true;
+            ext_orphan::harvest(now, None, hints, &mut lost);
+        }
     }
 }
 
