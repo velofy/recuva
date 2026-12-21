@@ -94,6 +94,12 @@ pub fn thumbnail(ext: &str, read: &dyn Fn(u64, &mut [u8]) -> usize, size: u64) -
     if matches!(ext, "jpg" | "jpeg" | "jpe") { photo::thumbnail(read, size) } else { None }
 }
 
+/// The offset and length of the largest JPEG inside a file that a browser can't show: the
+/// preview that cameras put into raw files, and some HEIF and TIFF files.
+pub fn preview(_ext: &str, read: &dyn Fn(u64, &mut [u8]) -> usize, size: u64) -> Option<(u64, u64)> {
+    raw::preview(read, size)
+}
+
 /// Whether a head fits an extension. A picture with another picture's extension still
 /// opens, so any known picture fits all of them.
 pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
