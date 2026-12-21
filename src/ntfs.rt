@@ -2,6 +2,7 @@
 
 use crate::disk::Source;
 use crate::model::{Hint, Hints, Sink, Volume};
+use crate::ntfs_mft as mft;
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
 pub fn probe(_src: &dyn Source, _base: u64, _len: u64) -> Option<Volume> {
@@ -13,8 +14,14 @@ pub fn scan(_src: &dyn Source, _vol: &Volume, _sink: &mut dyn Sink) {}
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
-pub fn sniff(_sector: &[u8]) -> Option<Hint> {
-    None
+pub fn sniff(b: &[u8]) -> Option<Hint> {
+    if b.len() < 512 {
+        return None;
+    }
+    match (b[0], b[3]) {
+        (0xEB, b'N') if mft::boot(b, 0).is_some() => Some(Hint::Boot),
+        _ => None,
+    }
 }
 
 /// Reports files from what the sweep saw, that `scan` can't reach.

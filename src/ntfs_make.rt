@@ -1,6 +1,7 @@
 //! Builds NTFS structures for tests.
 
 use crate::model::Run;
+use crate::ntfs_mft::Boot;
 
 /// Unix seconds to 100 ns steps since 1601.
 fn stamp(t: i64) -> u64 {
@@ -158,5 +159,24 @@ pub fn record(size: usize, number: u64, seq: u16, flags: u16, base: u64, attrs: 
     put(&mut b, at, &[0xFF; 4]);
     put(&mut b, 0x18, &(at as u32 + 8).to_le_bytes());
     protect(&mut b, 0x30);
+    b
+}
+
+/// The boot sector of a volume.
+pub fn boot(at: &Boot) -> Vec<u8> {
+    let mut b = vec![0u8; 512];
+    let per = at.cluster / at.sector;
+    let small = |bytes: u64| -> u8 { if bytes >= at.cluster { (bytes / at.cluster) as u8 } else { 0u8.wrapping_sub(bytes.trailing_zeros() as u8) } };
+    put(&mut b, 0, &[0xEB, 0x52, 0x90]);
+    put(&mut b, 3, b"NTFS    ");
+    put(&mut b, 0x0B, &(at.sector as u16).to_le_bytes());
+    b[0x0D] = if per <= 128 { per as u8 } else { 0u8.wrapping_sub(per.trailing_zeros() as u8) };
+    b[0x15] = 0xF8;
+    put(&mut b, 0x28, &at.sectors.to_le_bytes());
+    put(&mut b, 0x30, &at.mft.to_le_bytes());
+    put(&mut b, 0x38, &at.mirror.to_le_bytes());
+    b[0x40] = small(at.record as u64);
+    b[0x44] = small(4096);
+    put(&mut b, 510, &[0x55, 0xAA]);
     b
 }

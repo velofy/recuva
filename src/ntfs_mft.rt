@@ -1,0 +1,123 @@
+//! Where an NTFS volume keeps its records: the boot sector and the master file table.
+
+use crate::kernel::{le16, le32, le64, u8_at};
+
+/// What a boot sector says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Boot {
+    /// The volume's first byte on the source.
+    pub base: u64,
+    /// The sizes of a sector, a cluster and a file record in bytes.
+    pub sector: u64,
+    pub cluster: u64,
+    pub record: usize,
+    /// How many sectors the volume has. The boot sector's copy is in the one after them.
+    pub sectors: u64,
+    /// The clusters where the file table and the copy of its start begin.
+    pub mft: u64,
+    pub mirror: u64,
+}
+
+impl Boot {
+    /// Where a cluster is on the source.
+    pub fn place(&self, lcn: u64) -> u64 {
+        self.base.saturating_add(lcn.saturating_mul(self.cluster))
+    }
+    /// The bytes that the volume takes, without the boot sector's copy.
+    pub fn bytes(&self) -> u64 {
+        self.sectors.saturating_mul(self.sector)
+    }
+}
+
+/// Reads a boot sector for the volume that starts at `base`. Checks every field that has
+/// only a few right values, so that noise can't pass.
+pub fn boot(b: &[u8], base: u64) -> Option<Boot> {
+    if b.len() < 512 || &b[3..11] != b"NTFS    " || b[510] != 0x55 || b[511] != 0xAA {
+        return None;
+    }
+    let sector = le16(b, 0x0B) as u64;
+    if !matches!(sector, 512 | 1024 | 2048 | 4096) {
+        return None;
+    }
+    // FAT uses these fields, and NTFS keeps them at 0.
+    if le16(b, 0x0E) != 0 || u8_at(b, 0x10) != 0 || le32(b, 0x11) != 0 || le16(b, 0x16) != 0 || le32(b, 0x20) != 0 {
+        return None;
+    }
+    // Above 128 sectors, the size of a cluster is a negative power of two.
+    let per = u8_at(b, 0x0D) as u64;
+    let shift = 256 - per;
+    let per = if per <= 128 {
+        per
+    } else if shift <= 12 {
+        1 << shift
+    } else {
+        0
+    };
+    let cluster = sector * per;
+    if !per.is_power_of_two() || cluster > 2 * 1024 * 1024 {
+        return None;
+    }
+    let size = u8_at(b, 0x40);
+    let record = if size < 128 {
+        size as u64 * cluster
+    } else if size >= 0xF0 {
+        1 << (256 - size as u64)
+    } else {
+        0
+    };
+    if !record.is_power_of_two() || !(512..=65536).contains(&record) {
+        return None;
+    }
+    let sectors = le64(b, 0x28);
+    let clusters = sectors / per;
+    let mft = le64(b, 0x30);
+    let mirror = le64(b, 0x38);
+    if clusters < 8 || sectors >= 1 << 50 || mft == 0 || mft >= clusters || mirror >= clusters {
+        return None;
+    }
+    Some(Boot { base, sector, cluster, record: record as usize, sectors, mft, mirror })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_make as make;
+
+    #[test]
+    fn boot_sectors() {
+        let plain = Boot { base: 1 << 20, sector: 512, cluster: 4096, record: 1024, sectors: 80_000, mft: 4, mirror: 5000 };
+        let b = make::boot(&plain);
+        assert_eq!(boot(&b, 1 << 20), Some(plain));
+        // A cluster below, at and above what fits a byte, and other sectors and records.
+        for (sector, cluster, record) in
+            [(512, 512, 1024), (512, 65536, 1024), (512, 131072, 1024), (512, 2 << 20, 4096), (4096, 4096, 4096), (4096, 2 << 20, 1024), (2048, 2048, 1024)]
+        {
+            let one = Boot { base: 0, sector, cluster, record, sectors: 1 << 34, mft: 786432, mirror: 2 };
+            assert_eq!(boot(&make::boot(&one), 0), Some(one));
+        }
+    }
+
+    #[test]
+    fn not_boot_sectors() {
+        let one = Boot { base: 0, sector: 512, cluster: 4096, record: 1024, sectors: 80_000, mft: 4, mirror: 5000 };
+        let good = make::boot(&one);
+        assert!(boot(&good[..511], 0).is_none());
+        for (at, x) in [(3, b'X'), (510, 0), (0x0B, 1), (0x0D, 3), (0x0D, 0), (0x0D, 0x81), (0x10, 2), (0x40, 0x80), (0x40, 200)] {
+            let mut b = good.clone();
+            b[at] = x;
+            assert!(boot(&b, 0).is_none(), "{:#x}", at);
+        }
+        // The file table past the end.
+        let mut b = good.clone();
+        b[0x35] = 1;
+        assert!(boot(&b, 0).is_none());
+        // Every other value of every byte must be safe to read.
+        for at in 0..0x50 {
+            for x in 0..=255u8 {
+                let mut b = good.clone();
+                b[at] = x;
+                boot(&b, u64::MAX);
+            }
+        }
+    }
+}
