@@ -22,6 +22,19 @@ pub struct Link {
     pub name: String,
 }
 
+/// A name that was in a folder once.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub link: Link,
+    /// When it was seen: `NOW` for what the disk has, or the place in the journal.
+    pub when: u64,
+    /// It was already deleted then.
+    pub gone: bool,
+}
+
+/// After everything in the journal.
+pub const NOW: u64 = u64::MAX;
+
 /// Where a folder is. Its name is empty if no entry gives one.
 #[derive(Clone, Debug)]
 pub struct Folder {
@@ -37,6 +50,10 @@ pub struct State {
     /// The names in live folders, by the number of what they name.
     pub links: Vec<Link>,
     pub folders: HashMap<u32, Folder>,
+    /// The inodes of deleted files and folders, as they are now.
+    pub gone: Vec<Inode>,
+    /// The names that were deleted from the live folders.
+    pub seen: Vec<Seen>,
     paths: HashMap<u32, String>,
 }
 
@@ -96,6 +113,8 @@ impl State {
             inline: HashMap::new(),
             links: Vec::new(),
             folders: HashMap::new(),
+            gone: Vec::new(),
+            seen: Vec::new(),
             paths: HashMap::new(),
         };
         let groups = fs.groups.len() as u64;
@@ -115,7 +134,12 @@ impl State {
                 let i = Inode::parse(ino, raw);
                 let index = (ino as u64 - 1) % fs.sb.inodes_per_group as u64;
                 let taken = bits.as_ref().map_or(true, |b| bit(b, index));
-                if i.is_live() && taken && (i.is_file() || i.is_dir()) {
+                if !i.is_file() && !i.is_dir() {
+                    return;
+                }
+                if !i.is_live() {
+                    s.gone.push(i);
+                } else if taken {
                     if i.flags & FLAG_INLINE != 0 {
                         s.inline.insert(ino, ext_inode::inline_data(raw));
                     }
@@ -174,7 +198,12 @@ impl State {
             }
         }
         for e in names.entries {
-            self.links.push(Link { child: e.ino, parent: ino, kind: e.kind, name: e.name });
+            let link = Link { child: e.ino, parent: ino, kind: e.kind, name: e.name };
+            if e.gone {
+                self.seen.push(Seen { link, when: NOW, gone: true });
+            } else {
+                self.links.push(link);
+            }
         }
     }
 
