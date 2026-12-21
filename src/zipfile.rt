@@ -1,0 +1,389 @@
+//! ZIP files and what is made of them: Office and OpenDocument files, EPUB, JAR, APK.
+//!
+//! Each entry has a header, its data and a CRC-32 of the content. A directory of all entries
+//! follows, and then the end record (PKWARE APPNOTE 6.3).
+
+use crate::carve::Carved;
+use crate::crc32;
+use crate::disk::Source;
+use crate::flate::{self, State, Stream};
+use crate::join::{follow, made, title, Next, Rules, Step, Walk};
+use crate::kernel::{le16, le32, le64};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::{days, dos_time, utf8};
+
+const LOCAL: u32 = 0x0403_4B50;
+const CENTRAL: u32 = 0x0201_4B50;
+const DESCRIPTOR: u32 = 0x0807_4B50;
+const END: u32 = 0x0605_4B50;
+const END_64: u32 = 0x0606_4B50;
+const LOCATOR: u32 = 0x0706_4B50;
+/// How much of a file's content is checked against its CRCs.
+const CHECKED: u64 = 2 << 30;
+
+pub fn starts(b: &[u8]) -> bool {
+    let (version, method, name) = (le16(b, 4) & 0xFF, le16(b, 8), le16(b, 26) as usize);
+    le32(b, 0) == LOCAL && version <= 63 && known(method) && (1..=1024).contains(&name) && b[30..30 + name].iter().all(|x| *x >= 0x20)
+}
+
+fn known(method: u16) -> bool {
+    matches!(method, 0..=9 | 12 | 14 | 93 | 95 | 98 | 99)
+}
+
+/// What the entries' names say about the file. Each bit is a kind that is still possible.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    ext: &'static str,
+    office: bool,
+}
+
+#[derive(Clone)]
+struct Entries {
+    at: u64,
+    count: u64,
+    checked: u64,
+    /// Where the directory starts, once the walk is there, and how many entries it had so far.
+    directory: u64,
+    listed: u64,
+    seen: Seen,
+}
+
+/// A local header: where the data starts, its sizes and CRC, and whether they come after the data.
+struct Local {
+    data: u64,
+    packed: u64,
+    crc: u32,
+    method: u16,
+    secret: bool,
+    later: bool,
+}
+
+fn local(w: &mut Window, at: u64) -> Option<Local> {
+    let head = w.at(at, 30).to_vec();
+    if !starts(w.at(at, 30 + 1024)) {
+        return None;
+    }
+    let (name, extra) = (le16(&head, 26) as u64, le16(&head, 28) as usize);
+    let mut packed = le32(&head, 18) as u64;
+    if packed == 0xFFFF_FFFF {
+        // The real sizes are in the extra field with the id 1: the content's, then the data's.
+        let b = w.at(at + 30 + name, extra);
+        let mut i = 0usize;
+        while i + 4 <= extra {
+            if le16(b, i) == 1 {
+                packed = le64(b, i + 12);
+            }
+            i += 4 + le16(b, i + 2) as usize;
+        }
+    }
+    let flags = le16(&head, 6);
+    Some(Local {
+        data: at + 30 + name + extra as u64,
+        packed,
+        crc: le32(&head, 14),
+        method: le16(&head, 8),
+        secret: flags & 1 != 0,
+        later: flags & 8 != 0 && packed == 0,
+    })
+}
+
+impl Entries {
+    fn entry(&mut self, w: &mut Window) -> Step {
+        let e = match local(w, self.at) {
+            Some(e) => e,
+            None => return Step::Bad,
+        };
+        let name = {
+            let n = w.le16(self.at + 26) as usize;
+            utf8(w.at(self.at + 30, n))
+        };
+        self.look(w, &name, &e);
+        self.count += 1;
+        if e.later {
+            return self.sizes_after(w, &e);
+        }
+        let end = e.data.saturating_add(e.packed);
+        if end > w.len() {
+            return Step::Bad;
+        }
+        let whole = self.checked > CHECKED || proved(w, &e);
+        self.checked += e.packed;
+        self.at = end + descriptor(w, end, e.crc);
+        if whole { Step::More } else { Step::Torn }
+    }
+
+    /// For an entry whose sizes come after its data. Only the data itself can say where it ends.
+    fn sizes_after(&mut self, w: &mut Window, e: &Local) -> Step {
+        if e.method != 8 {
+            // An empty entry, such as a folder.
+            self.at = e.data + descriptor(w, e.data, 0);
+            return Step::More;
+        }
+        let mut stream = Stream::new(e.data);
+        while stream.run(w, stream.end() + (1 << 20), &mut None) == State::Open {}
+        let more = descriptor(w, stream.end(), stream.crc());
+        if stream.state != State::Done || more == 0 {
+            return Step::Bad;
+        }
+        self.at = stream.end() + more;
+        Step::More
+    }
+
+    fn look(&mut self, w: &mut Window, name: &str, e: &Local) {
+        let ext = match name {
+            "[Content_Types].xml" => {
+                self.seen.office = true;
+                ""
+            }
+            "mimetype" if e.method == 0 => of_mime(w.at(e.data, 80)),
+            "AndroidManifest.xml" => "apk",
+            "META-INF/MANIFEST.MF" => "jar",
+            "Index/Document.iwa" | "Index.zip" => "pages",
+            "document.json" => "sketch",
+            _ if name.starts_with("word/") => "docx",
+            _ if name.starts_with("xl/") => "xlsx",
+            _ if name.starts_with("ppt/") => "pptx",
+            _ if name.starts_with("Payload/") && name.contains(".app/") => "ipa",
+            _ if name.starts_with("Index/Slide") => "key",
+            _ if name.starts_with("Index/Tables/") && self.seen.ext == "pages" => "numbers",
+            _ => "",
+        };
+        let office = matches!(ext, "docx" | "xlsx" | "pptx");
+        // An Android package is also a Java archive, so the manifest may come first.
+        let better = self.seen.ext.is_empty() || self.seen.ext == "jar" && ext == "apk" || self.seen.ext == "pages";
+        if !ext.is_empty() && better && (!office || self.seen.office) {
+            self.seen.ext = ext;
+        }
+    }
+
+    fn list(&mut self, w: &mut Window) -> Step {
+        let head = w.at(self.at, 64).to_vec();
+        let size = match le32(&head, 0) {
+            CENTRAL if self.listed < self.count => {
+                self.listed += 1;
+                46 + le16(&head, 28) as u64 + le16(&head, 30) as u64 + le16(&head, 32) as u64
+            }
+            END_64 => 12u64.saturating_add(le64(&head, 4)),
+            LOCATOR => 20,
+            END => {
+                let fits = le16(&head, 10) as u64 == self.listed & 0xFFFF || le16(&head, 10) == 0xFFFF;
+                let place = le32(&head, 16) as u64 == self.directory || le32(&head, 16) == u32::MAX;
+                if !fits || !place {
+                    return Step::Bad;
+                }
+                self.at += 22 + le16(&head, 20) as u64;
+                return Step::End;
+            }
+            _ => return Step::Bad,
+        };
+        if size > w.len() - self.at.min(w.len()) {
+            return Step::Bad;
+        }
+        self.at += size;
+        Step::More
+    }
+}
+
+/// The size of the record after an entry's data that repeats its CRC, or 0.
+fn descriptor(w: &mut Window, at: u64, crc: u32) -> u64 {
+    let b = w.at(at, 28);
+    let mark = if le32(b, 0) == DESCRIPTOR { 4 } else { 0 };
+    if le32(b, mark) != crc || mark == 0 && crc == 0 {
+        return 0;
+    }
+    // The sizes have 32 bits, or 64 in large files.
+    for size in [12usize, 20] {
+        if matches!(le32(b, mark + size), LOCAL | CENTRAL) {
+            return (mark + size) as u64;
+        }
+    }
+    0
+}
+
+/// Whether an entry's content has its CRC. Content that can't be read counts as proved.
+fn proved(w: &mut Window, e: &Local) -> bool {
+    let end = e.data + e.packed;
+    if e.secret || !matches!(e.method, 0 | 8) {
+        return true;
+    }
+    if e.method == 8 {
+        let mut stream = Stream::new(e.data);
+        while stream.run(w, end, &mut None) == State::Open && stream.end() < end {}
+        return stream.state == State::Done && stream.end() == end && stream.crc() == e.crc;
+    }
+    let (mut at, mut crc) = (e.data, 0u32);
+    while at < end {
+        let part = w.tape.vec(at, (end - at).min(1 << 20) as usize);
+        crc = crc32::update(crc, &part);
+        at += part.len().max(1) as u64;
+    }
+    crc == e.crc
+}
+
+/// The extension for the type that OpenDocument and EPUB files store first.
+fn of_mime(b: &[u8]) -> &'static str {
+    let kinds: [(&[u8], &'static str); 6] = [
+        (b"application/epub+zip", "epub"),
+        (b"application/vnd.oasis.opendocument.text", "odt"),
+        (b"application/vnd.oasis.opendocument.spreadsheet", "ods"),
+        (b"application/vnd.oasis.opendocument.presentation", "odp"),
+        (b"application/vnd.oasis.opendocument.graphics", "odg"),
+        (b"application/vnd.sun.xml.writer", "sxw"),
+    ];
+    kinds.iter().find(|k| b.starts_with(k.0)).map(|k| k.1).unwrap_or("")
+}
+
+impl Walk for Entries {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        if self.directory == 0 && w.le32(self.at) == LOCAL {
+            return self.entry(w);
+        }
+        if self.directory == 0 && self.count > 0 {
+            // Android puts its signature between the entries and the directory.
+            let block = w.le64(self.at).saturating_add(8);
+            if block < 1 << 26 && w.at(self.at + block.max(16) - 16, 16) == b"APK Sig Block 42" {
+                self.at += block;
+            }
+            if w.le32(self.at) != CENTRAL {
+                return Step::Bad;
+            }
+            self.directory = self.at;
+        }
+        self.list(w)
+    }
+
+    /// If an entry's size comes after its data, only the data can say where it goes on.
+    fn search(&self, w: &Window, rules: &Rules) -> Option<Option<Next>> {
+        let mut here = Window::new(w.tape.clone());
+        let e = local(&mut here, self.at).filter(|e| e.later && e.method == 8 && self.directory == 0)?;
+        let check = |s: &Stream, w: &mut Window| descriptor(w, s.end(), s.crc()) > 0;
+        let found = flate::mend(w, e.data, None, rules, &check);
+        Some(found.map(|(at, gap)| Next { gap, places: vec![at], unit: 4096 }))
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let mut walk = Entries { at: 0, count: 0, checked: 0, directory: 0, listed: 0, seen: Seen::default() };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 128 << 20, steps: 1, weak: false });
+    if walk.count == 0 || !path.whole && walk.at == 0 {
+        return None;
+    }
+    let time = dos_time(w.le16(12), w.le16(10));
+    let (name, created) = about(&mut w, walk.at);
+    // Programs that don't care write the first day of 1980.
+    let created = if created != 0 { created } else if time > 347_155_200 { time } else { 0 };
+    let ext = if walk.seen.ext.is_empty() { "zip" } else { walk.seen.ext };
+    made(&w, walk.at, path, used, ext, name, created)
+}
+
+/// The title and the date in a document's own description.
+fn about(w: &mut Window, end: u64) -> (String, i64) {
+    let mut at = 0u64;
+    for _ in 0..200 {
+        let e = match local(w, at) {
+            Some(e) if at < end => e,
+            _ => break,
+        };
+        let n = w.le16(at + 26) as usize;
+        let name = w.at(at + 30, n).to_vec();
+        if matches!(&name[..], b"docProps/core.xml" | b"meta.xml") {
+            let text = match e.method {
+                8 => flate::read(w, e.data, 1 << 20).unwrap_or_default(),
+                _ => w.tape.vec(e.data, e.packed.min(1 << 20) as usize),
+            };
+            let text = utf8(&text);
+            let created = between(&text, "created").or_else(|| between(&text, "creation-date")).unwrap_or_default();
+            return (title(&between(&text, "title").unwrap_or_default()), iso_time(&created));
+        }
+        if e.later {
+            break;
+        }
+        at = e.data.saturating_add(e.packed);
+        at += descriptor(w, at, e.crc);
+    }
+    (String::new(), 0)
+}
+
+/// The text of the first XML element with this name, whatever its prefix.
+fn between(text: &str, name: &str) -> Option<String> {
+    let at = text.find(&format!(":{}", name))? + name.len() + 1;
+    let from = at + text[at..].find('>')? + 1;
+    let to = from + text[from..].find('<')?;
+    Some(text[from..to].replace("&amp;", "&"))
+}
+
+/// `2024-05-01T12:30:15Z` to Unix seconds, or 0.
+pub fn iso_time(text: &str) -> i64 {
+    let n: Vec<i64> = text.split(|c: char| !c.is_ascii_digit()).take(6).filter_map(|x| x.parse::<i64>().ok()).collect();
+    if n.len() < 6 || !(1970..2200).contains(&n[0]) || !(1..=12).contains(&n[1]) || !(1..=31).contains(&n[2]) || n[3] > 24 || n[4] > 60 || n[5] > 60 {
+        return 0;
+    }
+    days(n[0], n[1], n[2]) * 86400 + n[3] * 3600 + n[4] * 60 + n[5]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut list: Vec<u8> = Vec::new();
+        for (name, data) in files {
+            let mut head = vec![20u8, 0, 0, 0, 0, 0, 0, 0, 0x21, 0x58];
+            head.extend_from_slice(&crc32::update(0, data).to_le_bytes());
+            head.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            head.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            head.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            list.extend_from_slice(b"PK\x01\x02\x14\0");
+            list.extend_from_slice(&head);
+            list.extend_from_slice(&[0; 10]);
+            list.extend_from_slice(&(out.len() as u32).to_le_bytes());
+            list.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&head);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+        }
+        let (at, n) = (out.len() as u32, files.len() as u16);
+        out.extend_from_slice(&list);
+        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        out.extend_from_slice(&at.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn a_document_in_two_pieces() {
+        let core = b"<cp:p><dc:title>Q3 &amp; plans</dc:title><dcterms:created x=\"y\">2024-05-01T12:30:15Z</dcterms:created></cp:p>";
+        let body: Vec<u8> = (0..30_000u32).map(|i| (i * i % 251) as u8).collect();
+        let file = zip(&[("[Content_Types].xml", b"<Types/>"), ("docProps/core.xml", core), ("word/document.xml", &body)]);
+        assert!(starts(&file));
+        let mut data = file[..12288].to_vec();
+        data.resize(20480, 0x20);
+        data.extend_from_slice(&file[12288..]);
+        data.resize(65536, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 12288), Run::new(20480, file.len() as u64 - 12288)]);
+        assert_eq!((c.ext, c.name.as_str(), c.created), ("docx", "Q3 & plans", 1_714_566_615));
+        assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+    }
+
+    #[test]
+    fn damage_is_not_called_good() {
+        let mut file = zip(&[("a.txt", &[7u8; 9000]), ("b.txt", b"short")]);
+        file[5000] ^= 1;
+        let src = Memory { data: file };
+        assert!(carve(&src, 0, src.size(), &Ranges::new()).is_none_or(|c| c.health != Health::Good));
+    }
+}

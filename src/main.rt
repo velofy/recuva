@@ -96,6 +96,7 @@ mod space;
 mod text;
 mod view;
 mod volume;
+mod zipfile;
 
 fn main() {
     cli::run();

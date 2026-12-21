@@ -4,11 +4,14 @@ use crate::carve::Carved;
 use crate::disk::Source;
 use crate::gzip;
 use crate::ranges::Ranges;
+use crate::zipfile;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     /// GZ and TGZ.
     Gzip,
+    /// ZIP, and the documents and packages that are ZIP files.
+    Zip,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -18,6 +21,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
     // One look at the first byte or two ends most calls.
     match sector[0] {
         0x1F if gzip::starts(sector) => Some(Kind::Gzip),
+        b'P' if zipfile::starts(sector) => Some(Kind::Zip),
         _ => None,
     }
 }
@@ -25,12 +29,17 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
 pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     match kind {
         Kind::Gzip => gzip::carve(src, off, end, used),
+        Kind::Zip => zipfile::carve(src, off, end, used),
     }
 }
 
 pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
     match ext {
         "gz" | "tgz" => Some(head.starts_with(&[0x1F, 0x8B])),
+        "zip" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" | "jar" | "apk" | "ipa" | "sketch" => {
+            Some(head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06"))
+        }
+        "pages" | "numbers" => Some(head.starts_with(b"PK")),
         _ => None,
     }
 }

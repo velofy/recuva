@@ -194,6 +194,8 @@ mod text;
 mod view;
 #[path = "../src/volume.rt"]
 mod volume;
+#[path = "../src/zipfile.rt"]
+mod zipfile;
 
 fn main() {
     cli::run();
