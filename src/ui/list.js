@@ -119,7 +119,7 @@ export class List {
     // The titles above the rows leave room for the scroll bar, if it takes any.
     this.el.parentElement?.parentElement?.style.setProperty('--bar', `${this.el.offsetWidth - w}px`);
     if (settings.view === 'grid') {
-      this.columns = Math.max(1, Math.floor((w - 2 * PAD + GAP) / (settings.thumb + GAP)));
+      this.columns = Math.max(1, Math.round((w - 2 * PAD + GAP) / (settings.thumb + GAP)));
       this.wide = (w - 2 * PAD - GAP * (this.columns - 1)) / this.columns;
       this.tall = Math.round(this.wide * 0.75) + 46;
       this.line = this.tall + GAP;

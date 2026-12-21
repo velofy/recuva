@@ -117,7 +117,7 @@ button.primary:hover { background: var(--accent-hover); border-color: var(--acce
 button.primary:disabled { background: var(--sunken); border-color: var(--line); color: var(--faint); }
 
 button.tool, button.plain { border-color: transparent; background: transparent; }
-button.tool { width: 28px; padding: 0; color: var(--muted); }
+button.tool { flex: none; width: 28px; padding: 0; color: var(--muted); }
 button.plain { padding: 0 8px; color: var(--muted); }
 button.tool:hover, button.plain:hover { background: var(--hover); color: var(--text); }
 button.tool[aria-pressed="true"] { background: var(--tint); color: var(--accent); }
@@ -334,6 +334,7 @@ button.fold { width: 100%; height: 32px; justify-content: flex-start; border: 0;
 .switch { display: flex; padding: 2px; gap: 2px; border-radius: 7px; background: var(--sunken); }
 .switch button { height: 24px; padding: 0 10px; border: 0; border-radius: 5px; background: none; color: var(--muted); }
 .switch button.tool { width: 28px; padding: 0; }
+.switch + .tool { margin-left: 4px; }
 .switch button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--line); }
 :root[data-theme="dark"] .switch button[aria-pressed="true"] { background: var(--hover); }
 
@@ -501,7 +502,8 @@ dialog.lightbox { --surface: #17191c; --window: #131517; --sunken: #0f1113; --ho
   .c-origin, .c-path { display: none; }
 }
 @container (max-width: 440px) {
-  .tools input[type="range"] { width: 56px; }
+  .tools input[type="range"] { display: none; }
+  .tools { padding: 0 8px 0 12px; gap: 0; }
   .columns, .line { grid-template-columns: 16px 16px minmax(80px, 1fr) 84px 72px; }
   .c-modified { display: none; }
 }

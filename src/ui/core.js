@@ -116,7 +116,7 @@ export function when(t, fs) {
 
 // Settings. They are in a cookie: storage belongs to a port, and the port changes each time.
 
-export const settings = { theme: 'auto', view: 'grid', thumb: 176, side: 232, inspector: 0, sort: 'name', down: false };
+export const settings = { theme: 'auto', view: 'grid', thumb: 176, side: 0, inspector: 0, pane: true, sort: 'name', down: false };
 try {
   const c = document.cookie.split('; ').find(c => c.startsWith('recuva_settings='));
   if (c) Object.assign(settings, JSON.parse(decodeURIComponent(c.slice(16))));
