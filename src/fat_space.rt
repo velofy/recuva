@@ -75,6 +75,13 @@ impl Bits {
         }
     }
 
+    pub fn clear(&mut self, start: u32, len: u32) {
+        for c in start.max(2)..start.saturating_add(len).min(self.count.saturating_add(2)) {
+            let i = c - 2;
+            self.words[(i / 64) as usize] &= !(1u64 << (i % 64));
+        }
+    }
+
     /// Adds the clusters in use to a list of byte ranges.
     pub fn ranges(&self, grid: &Grid, out: &mut Vec<(u64, u64)>) {
         let mut at = 2u32;

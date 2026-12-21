@@ -354,4 +354,48 @@ pub mod tests {
         }
         assert_eq!(found, 4);
     }
+
+    #[test]
+    fn a_chain_that_outlived_its_file() {
+        let mut card = Card::new(16, 1, 9000);
+        let mut old = short(b"STOPPED BIN", 0x20, 60, 1500);
+        old.extend(short(b"PLAIN   BIN", 0x20, 62, 600));
+        delete(&mut old);
+        card.root(&old);
+        card.link(&[60, 61, 90]);
+        card.fill(&[60, 61, 90], &noise(1, 1500));
+        let (_, files, src) = card.scan();
+        assert!(read(&src, &files[0]) == noise(1, 1500));
+        assert!(files.iter().all(|f| f.health == Health::Unknown));
+    }
+
+    #[test]
+    fn live_files_of_a_volume_without_tables() {
+        let mut card = Card::new(32, 1, 70000);
+        let mut root = short(b"FOLDER     ", 0x10, 10, 0);
+        root.extend(short(b"ONE     BIN", 0x20, 20, 3000));
+        root.extend(short(b"TWO     BIN", 0x20, 23, 1500));
+        card.root(&root);
+        let mut sub = dots(10, 0);
+        for i in 0..20u32 {
+            sub.extend(short(format!("IMG_{:04}BIN", i).as_bytes(), 0x20, 100 + i, 400));
+            card.fill(&[100 + i], &noise(i, 400));
+        }
+        card.fill(&[10, 11], &sub);
+        card.fill(&[20, 21, 22, 26, 27, 28], &noise(50, 3000));
+        card.fill(&[23, 24, 25], &noise(51, 1500));
+        let from = card.g.table as usize;
+        let to = from + 2 * card.g.table_len as usize;
+        for x in card.disk[from..to].iter_mut() {
+            *x = 0;
+        }
+        let (_, files, src) = card.scan();
+        assert_eq!(files.len(), 22);
+        assert!(files.iter().all(|f| f.origin == Origin::Lost));
+        let get = |name: &str| files.iter().find(|f| f.name == name).unwrap();
+        assert!(read(&src, get("ONE.BIN")) == noise(50, 3000));
+        assert!(read(&src, get("TWO.BIN")) == noise(51, 1500));
+        assert!(read(&src, get("IMG_0019.BIN")) == noise(19, 400));
+        assert_eq!(get("IMG_0019.BIN").path, "FOLDER");
+    }
 }
