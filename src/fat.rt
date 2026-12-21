@@ -21,17 +21,17 @@ pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
         Some(label) => label,
         None => g.label.clone(),
     };
-    Some(Volume { fs: g.kind, base: g.base, len: g.len, label, block: g.cluster as u32, lost: false })
+    Some(Volume { fs: g.kind, base: g.base, len: g.len, label, block: g.grid.cluster as u32, lost: false })
 }
 
 /// The label that the root directory has. It is newer than the boot sector's.
 fn root_label(src: &dyn Source, g: &Geometry) -> Option<String> {
     let mut raw: Vec<u8> = Vec::new();
     if g.wide() {
-        let (pieces, _) = Table::new(src, g).chain(g.root_cluster, g.clusters(256 * 1024));
+        let (pieces, _) = Table::new(src, g).chain(g.root_cluster, g.grid.clusters(256 * 1024));
         for (start, len) in pieces {
             for i in 0..len {
-                raw.extend(crate::disk::read_vec(src, g.offset(start.saturating_add(i)), g.cluster as usize));
+                raw.extend(crate::disk::read_vec(src, g.grid.offset(start.saturating_add(i)), g.grid.cluster as usize));
             }
         }
     } else {
@@ -97,11 +97,11 @@ pub mod tests {
             Card { disk, g }
         }
         pub fn at(&self, cluster: u32) -> usize {
-            self.g.offset(cluster) as usize
+            self.g.grid.offset(cluster) as usize
         }
         /// Writes content over the clusters of a chain.
         pub fn fill(&mut self, chain: &[u32], content: &[u8]) {
-            for (c, part) in chain.iter().zip(content.chunks(self.g.cluster as usize)) {
+            for (c, part) in chain.iter().zip(content.chunks(self.g.grid.cluster as usize)) {
                 let at = self.at(*c);
                 self.disk[at..at + part.len()].copy_from_slice(part);
             }
@@ -160,7 +160,7 @@ pub mod tests {
             assert_eq!((vol.fs, vol.base, vol.block), (fs, 512, 512));
             assert_eq!(vol.label, if kind == 32 { "BOOTLABEL" } else { "" });
             let g = fat_boot::open(&src, 512, u64::MAX).unwrap();
-            let root = if kind == 32 { g.offset(2) } else { g.root } as usize;
+            let root = if kind == 32 { g.grid.offset(2) } else { g.root } as usize;
             disk[root..root + 32].copy_from_slice(&short(b"MY CARD    ", 0x08, 0, 0));
             assert_eq!(probe(&Memory { data: disk }, 512, u64::MAX).unwrap().label, "MY CARD");
         }
@@ -297,6 +297,6 @@ pub mod tests {
         assert_eq!(health("_NDER.BIN"), Health::Partial);
         // What is left of it is at its old place in the file.
         let under = files.iter().find(|f| f.name == "_NDER.BIN").unwrap();
-        assert_eq!(under.runs, vec![crate::model::Run::new(card.g.offset(90), 2000)]);
+        assert_eq!(under.runs, vec![crate::model::Run::new(card.g.grid.offset(90), 2000)]);
     }
 }

@@ -1,14 +1,14 @@
 //! The folders of a FAT volume, and the files in them.
 
-use crate::carve;
 use crate::disk::{read_vec, Source};
 use crate::fat_boot::Geometry;
 use crate::fat_dir::{self, Entry};
-use crate::fat_space::{infer, Bits, Claim, Claims};
+use crate::fat_guess::{settle, tick, Lost};
+use crate::fat_space::{Bits, Claim};
 use crate::fat_table::{Pieces, Table};
 use crate::kernel::fit;
-use crate::model::{push_run, Found, Health, Origin, Run, Sink};
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::model::{Found, Origin, Sink};
+use std::collections::{HashSet, VecDeque};
 
 /// The most that a folder can take: 65536 entries.
 const FOLDER: u64 = 2 * 1024 * 1024;
@@ -46,30 +46,6 @@ pub fn join(path: &str, name: &str) -> String {
     if path.is_empty() { name.to_string() } else { format!("{}/{}", path, name) }
 }
 
-/// Says how far a loop is, but not at every step.
-pub fn tick(sink: &mut dyn Sink, done: usize, total: usize) {
-    if done % 1024 == 0 || (done < 1024 && done.is_power_of_two()) {
-        sink.progress(done as u64, total as u64);
-    }
-}
-
-/// Marks a file's clusters. Returns whether a younger file already had one of them.
-fn take(taken: &mut Bits, pieces: &Pieces, budget: &mut u64) -> bool {
-    let mut again = false;
-    for (start, len) in pieces.iter() {
-        for i in 0..*len {
-            if *budget == 0 {
-                return again;
-            }
-            *budget -= 1;
-            let c = start.saturating_add(i);
-            again |= taken.get(c);
-            taken.set(c);
-        }
-    }
-    again
-}
-
 impl<'a> Tree<'a> {
     pub fn new(src: &'a dyn Source, g: &Geometry, sink: &mut dyn Sink) -> Tree<'a> {
         let mut table = Table::new(src, g);
@@ -77,22 +53,10 @@ impl<'a> Tree<'a> {
         Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new() }
     }
 
-    /// The runs of a file's clusters. `most` cuts them at the end of the file.
-    fn runs(&self, pieces: &Pieces, most: u64) -> Vec<Run> {
-        let mut runs: Vec<Run> = Vec::new();
-        let mut left = most;
-        for (start, len) in pieces.iter() {
-            let bytes = (*len as u64).saturating_mul(self.g.cluster).min(left);
-            push_run(&mut runs, Run::new(self.g.offset(*start), bytes));
-            left -= bytes;
-        }
-        runs
-    }
-
     /// Reads up to `FOLDER` bytes of a folder.
     fn bytes(&self, pieces: &Pieces) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
-        for run in self.runs(pieces, FOLDER) {
+        for run in self.g.grid.runs(pieces, FOLDER) {
             out.extend(read_vec(self.src, run.off, run.len as usize));
         }
         out
@@ -111,7 +75,7 @@ impl<'a> Tree<'a> {
             return read_vec(self.src, self.g.root, len as usize);
         }
         let start = if cluster == 0 { self.g.root_cluster } else { cluster };
-        let (pieces, _) = self.table.chain(start, self.g.clusters(FOLDER));
+        let (pieces, _) = self.table.chain(start, self.g.grid.clusters(FOLDER));
         self.claim(&pieces, born);
         self.bytes(&pieces)
     }
@@ -140,7 +104,7 @@ impl<'a> Tree<'a> {
                     continue;
                 }
                 if e.dir {
-                    if self.g.has(e.cluster) && folder.path.len() < DEEP * 4 && self.seen.insert(e.cluster) {
+                    if self.g.grid.has(e.cluster) && folder.path.len() < DEEP * 4 && self.seen.insert(e.cluster) {
                         todo.push(Folder { cluster: e.cluster, path: join(&folder.path, &e.name), born: e.born });
                     }
                     continue;
@@ -155,15 +119,15 @@ impl<'a> Tree<'a> {
         let mut file = Found::new(e.name, path.to_string(), e.size as u64, self.g.kind, Origin::Live);
         file.created = e.created;
         file.modified = e.modified;
-        let (pieces, _) = self.table.chain(e.cluster, self.g.clusters(file.size));
+        let (pieces, _) = self.table.chain(e.cluster, self.g.grid.clusters(file.size));
         self.claim(&pieces, e.born);
         // All of the last cluster is in use, not just the file's part of it.
-        file.runs = self.runs(&pieces, u64::MAX);
+        file.runs = self.g.grid.runs(&pieces, u64::MAX);
         file
     }
     /// Reads a cluster, if a folder starts there.
     fn start(&self, cluster: u32) -> Option<Vec<u8>> {
-        let raw = read_vec(self.src, self.g.offset(cluster), self.g.cluster as usize);
+        let raw = read_vec(self.src, self.g.grid.offset(cluster), self.g.grid.cluster as usize);
         match fat_dir::folder_start(&raw, self.g.wide()) {
             Some((own, _)) if own == cluster => Some(raw),
             _ => None,
@@ -178,18 +142,18 @@ impl<'a> Tree<'a> {
         let born = fat_dir::born(raw);
         self.used.set(start);
         self.claim(&vec![(start, 1)], born);
-        let size = self.g.cluster as usize;
+        let size = self.g.grid.cluster as usize;
         let mut last = start;
         while raw.len() < FOLDER as usize && raw[raw.len() - fat_dir::ENTRY] != 0 {
             let mut places = vec![last.saturating_add(1)];
             let recent = fat_dir::parse(&raw[raw.len() - size..], self.g.wide());
             for e in recent.iter().rev().filter(|e| !e.dir && e.size > 0).take(8) {
-                places.push(e.cluster.saturating_add(self.g.clusters(e.size as u64)));
+                places.push(e.cluster.saturating_add(self.g.grid.clusters(e.size as u64)));
             }
             let mut found = false;
             for place in places {
                 let Some(next) = self.used.next_free(place) else { continue };
-                let more = read_vec(self.src, self.g.offset(next), size);
+                let more = read_vec(self.src, self.g.grid.offset(next), size);
                 if next != last && fat_dir::continues(&more) {
                     raw.extend(more);
                     last = next;
@@ -226,7 +190,7 @@ impl<'a> Tree<'a> {
                 continue;
             }
             let cluster = old.entry.cluster;
-            if !self.g.has(cluster) || self.seen.contains(&cluster) || old.path.len() >= DEEP * 4 {
+            if !self.g.grid.has(cluster) || self.seen.contains(&cluster) || old.path.len() >= DEEP * 4 {
                 continue;
             }
             let Some(mut raw) = self.start(cluster) else { continue };
@@ -247,96 +211,17 @@ impl<'a> Tree<'a> {
     }
 
     /// Reports the deleted files.
-    ///
-    /// Where two of them had the same clusters, the younger one's content is there. So the
-    /// youngest gets its clusters first, and the older ones have lost what it has.
     pub fn deleted(&mut self, sink: &mut dyn Sink) {
-        let gone = self.deleted_folders(sink);
-        let live = Claims::build(std::mem::take(&mut self.claims));
-        let old = Claims::build(self.starts(&gone));
-        let mut order: Vec<usize> = (0..gone.len()).collect();
-        order.sort_by(|a, b| gone[*b].entry.written().cmp(&gone[*a].entry.written()));
-        let mut taken = Bits::new(self.g.count);
-        let mut budget = (self.g.count as u64).saturating_mul(8).saturating_add(1 << 20);
-        // The size and the time of the file that starts at a cluster. A file that was
-        // renamed or moved has an entry in both places, and they say the same.
-        let mut firsts: HashMap<u32, (u32, i64)> = HashMap::new();
-        let mut files: Vec<Option<Found>> = vec![None; gone.len()];
-        for (n, i) in order.into_iter().enumerate() {
-            if sink.stopped() {
-                return;
-            }
-            tick(sink, n, gone.len());
-            let e = &gone[i].entry;
-            if e.size == 0 || !self.g.has(e.cluster) {
-                continue;
-            }
-            let (mut file, pieces) = self.deleted_file(&gone[i], &live, &old);
-            let me = (e.size, e.written());
-            match firsts.get(&e.cluster) {
-                Some(other) if *other == me => {}
-                Some(_) => file.health = Health::Poor,
-                None => {
-                    firsts.insert(e.cluster, me);
-                    if taken.get(e.cluster) {
-                        file.health = Health::Poor;
-                    }
-                    if take(&mut taken, &pieces, &mut budget) && file.health == Health::Unknown {
-                        file.health = Health::Partial;
-                    }
-                }
-            }
-            files[i] = Some(file);
+        let mut lost: Vec<Lost> = Vec::new();
+        for old in self.deleted_folders(sink) {
+            let e = old.entry;
+            let (born, written) = (e.born, e.written());
+            let mut file = Found::new(e.name, old.path, e.size as u64, self.g.kind, Origin::Deleted);
+            file.created = e.created;
+            file.modified = e.modified;
+            lost.push(Lost { file, start: e.cluster, stored: e.size as u64, known: None, born, written });
         }
-        for file in files.into_iter().flatten() {
-            sink.emit(file);
-        }
-    }
-
-    /// Where the deleted files start.
-    fn starts(&self, gone: &[Gone]) -> Vec<Claim> {
-        let mut out = Vec::new();
-        for old in gone.iter() {
-            let e = &old.entry;
-            if e.size > 0 && self.g.has(e.cluster) {
-                out.push(Claim { start: e.cluster, len: self.g.clusters(e.size as u64), born: e.born });
-            }
-        }
-        out
-    }
-
-    /// Whether a known kind of file starts at a cluster.
-    fn begins(&self, cluster: u32) -> bool {
-        let head = read_vec(self.src, self.g.offset(cluster), 4096);
-        carve::detect(&head).is_some()
-    }
-
-    fn deleted_file(&self, old: &Gone, live: &Claims, others: &Claims) -> (Found, Pieces) {
-        let e = &old.entry;
-        let mut file = Found::new(e.name.clone(), old.path.clone(), e.size as u64, self.g.kind, Origin::Deleted);
-        file.created = e.created;
-        file.modified = e.modified;
-        // An older file was in the way if its content is still there.
-        let mut looks = 0u32;
-        let mut there = |from: u32, to: u32| {
-            for c in others.starts(from, to) {
-                looks += 1;
-                if looks > 256 {
-                    return None;
-                }
-                if c.born < e.born && self.begins(c.start) {
-                    return Some(*c);
-                }
-            }
-            None
-        };
-        let layout = infer(e.cluster, self.g.clusters(file.size), e.written(), &self.used, live, &mut there);
-        file.runs = self.runs(&layout.pieces, file.size);
-        if self.used.get(e.cluster) {
-            file.health = Health::Poor;
-        } else if layout.lost || layout.jumped {
-            file.health = Health::Partial;
-        }
-        (file, layout.pieces)
+        let claims = std::mem::take(&mut self.claims);
+        settle(self.src, self.g.grid, &self.used, claims, lost, sink);
     }
 }

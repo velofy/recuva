@@ -1,0 +1,272 @@
+//! Giving the deleted files of a FAT or exFAT volume their clusters.
+//!
+//! Deletion clears a file's chain, and clusters are used again and again. So the clusters
+//! are worked out for all deleted files together, from what was free and from the times,
+//! and the content decides where that leaves more than one way.
+
+use crate::carve;
+use crate::content;
+use crate::disk::{read_vec, Source};
+use crate::fat_space::{infer, Bits, Claim, Claims, Grid, Layout};
+use crate::fat_table::Pieces;
+use crate::kernel::fit;
+use crate::model::{push_run, Found, Health, Run, Sink};
+use crate::ranges::Ranges;
+use std::collections::HashMap;
+
+/// A deleted file that waits for its clusters.
+pub struct Lost {
+    /// The file, without its runs.
+    pub file: Found,
+    pub start: u32,
+    /// How many of its bytes were written. The rest reads as zeros.
+    pub stored: u64,
+    /// Its clusters, if the volume still says which they were.
+    pub known: Option<Pieces>,
+    /// When it was made and when it was written last, in hundredths of a second.
+    pub born: i64,
+    pub written: i64,
+}
+
+/// Says how far a loop is, but not at every step.
+pub fn tick(sink: &mut dyn Sink, done: usize, total: usize) {
+    if done % 1024 == 0 || (done < 1024 && done.is_power_of_two()) {
+        sink.progress(done as u64, total as u64);
+    }
+}
+
+/// Gives each file its clusters and reports it, in the order of the list.
+///
+/// Where two of them had the same clusters, the younger one's content is there. So the
+/// youngest gets its clusters first, and the older ones have lost what it has.
+pub fn settle(src: &dyn Source, grid: Grid, used: &Bits, live: Vec<Claim>, lost: Vec<Lost>, sink: &mut dyn Sink) {
+    let mut old: Vec<Claim> = Vec::with_capacity(lost.len());
+    for x in lost.iter().filter(|x| grid.has(x.start)) {
+        old.push(Claim { start: x.start, len: grid.clusters(x.stored), born: x.born });
+    }
+    let guess = Guess { src, grid, used, live: Claims::build(live), old: Claims::build(old) };
+    let mut order: Vec<usize> = (0..lost.len()).collect();
+    order.sort_by(|a, b| lost[*b].written.cmp(&lost[*a].written));
+    // The clusters of the files that were looked at, and those that are only guessed.
+    let mut budget = (grid.count as u64).saturating_mul(64).saturating_add(1 << 20);
+    let mut taken = Bits::new(grid.count);
+    let mut maybe = Bits::new(grid.count);
+    // The size and the time of the file that starts at a cluster. A file that was renamed
+    // or moved has an entry in both places, and they say the same.
+    let mut firsts: HashMap<u32, (u64, i64)> = HashMap::new();
+    let mut files: Vec<Option<Found>> = vec![None; lost.len()];
+    for (n, i) in order.into_iter().enumerate() {
+        if sink.stopped() {
+            return;
+        }
+        tick(sink, n, lost.len());
+        let x = &lost[i];
+        if x.file.size == 0 || !grid.has(x.start) {
+            continue;
+        }
+        let mut placed = guess.place(x);
+        let me = (x.file.size, x.written);
+        let first = firsts.get(&x.start).copied();
+        if first != Some(me) {
+            let ends = first.is_some() || taken.get(x.start);
+            if placed.file.health == Health::Good {
+                // Its content was checked, so nothing else can have it.
+            } else if ends {
+                placed.file.health = Health::Poor;
+            } else if placed.file.health == Health::Unknown && (any(&taken, &placed.pieces) || any(&maybe, &placed.pieces)) {
+                placed.file.health = Health::Partial;
+            }
+            firsts.entry(x.start).or_insert(me);
+            let marks = if placed.guessed { &mut maybe } else { &mut taken };
+            for (start, len) in placed.pieces.iter() {
+                if budget >= *len as u64 {
+                    budget -= *len as u64;
+                    marks.set_all(*start, *len);
+                }
+            }
+        }
+        files[i] = Some(placed.file);
+    }
+    for file in files.into_iter().flatten() {
+        sink.emit(file);
+    }
+}
+
+/// Whether any of a file's clusters is marked.
+fn any(marks: &Bits, pieces: &Pieces) -> bool {
+    pieces.iter().any(|(start, len)| marks.free_run(*start, *len) < *len)
+}
+
+/// A file with its clusters.
+struct Placed {
+    file: Found,
+    pieces: Pieces,
+    /// Whether nothing checks that they are the right ones.
+    guessed: bool,
+}
+
+struct Guess<'a> {
+    src: &'a dyn Source,
+    grid: Grid,
+    used: &'a Bits,
+    /// The clusters of live files and of folders, and where the deleted files start.
+    live: Claims,
+    old: Claims,
+}
+
+impl<'a> Guess<'a> {
+    /// Fills in a file's runs.
+    fn with(&self, x: &Lost, pieces: &Pieces) -> Found {
+        let mut file = x.file.clone();
+        file.runs = self.grid.runs(pieces, x.stored);
+        let there = file.runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
+        if there == x.stored {
+            push_run(&mut file.runs, Run::hole(file.size.saturating_sub(x.stored)));
+        }
+        file
+    }
+
+    /// Gives a file its clusters. If there is more than one way to do that, its content
+    /// decides. If that can't, the likeliest one stays, as a guess.
+    fn place(&self, x: &Lost) -> Placed {
+        let want = self.grid.clusters(x.stored);
+        let straight = vec![(x.start, want.min(self.used.room(x.start)))];
+        if let Some(pieces) = &x.known {
+            let mut file = self.with(x, pieces);
+            if self.used.get(x.start) {
+                file.health = Health::Poor;
+            } else if any(self.used, pieces) {
+                file.health = Health::Partial;
+            }
+            return Placed { file, pieces: pieces.clone(), guessed: false };
+        }
+        if self.used.get(x.start) {
+            let mut file = self.with(x, &straight);
+            file.health = Health::Poor;
+            return Placed { file, pieces: straight, guessed: true };
+        }
+        let mut ways = self.ways(x, want, straight);
+        let mut first = ways.swap_remove(0);
+        let mut file = self.with(x, &first.pieces);
+        if first.lost {
+            file.health = Health::Partial;
+        }
+        if ways.is_empty() {
+            return Placed { file, pieces: first.pieces, guessed: false };
+        }
+        // Where the last of them parts from the others.
+        let mut doubt = self.last_part(&first.pieces);
+        for way in ways.iter() {
+            doubt = doubt.max(self.last_part(&way.pieces));
+        }
+        let shown = proof(self.src, &file, doubt);
+        if shown == Some(true) {
+            file.health = Health::Good;
+            return Placed { file, pieces: first.pieces, guessed: false };
+        }
+        for way in ways.iter() {
+            let mut other = self.with(x, &way.pieces);
+            if proof(self.src, &other, doubt) == Some(true) {
+                other.health = Health::Good;
+                return Placed { file: other, pieces: way.pieces.clone(), guessed: false };
+            }
+        }
+        first.jumped |= shown == Some(false);
+        if first.jumped {
+            file.health = Health::Partial;
+        }
+        Placed { file, pieces: first.pieces, guessed: first.jumped }
+    }
+
+    /// The offset in a file of its last piece.
+    fn last_part(&self, pieces: &Pieces) -> u64 {
+        let last = pieces.last().map_or(0, |p| p.1);
+        let all = pieces.iter().fold(0u32, |sum, p| sum.saturating_add(p.1));
+        (all.saturating_sub(last) as u64).saturating_mul(self.grid.cluster)
+    }
+
+    /// The ways in which a deleted file can have had its clusters, the likeliest first.
+    fn ways(&self, x: &Lost, want: u32, straight: Pieces) -> Vec<Layout> {
+        let mut looks = 0u32;
+        // An older file was in the way if its content is still there.
+        let mut whole = |from: u32, to: u32| {
+            for c in self.old.starts(from, to) {
+                looks += 1;
+                if looks > 256 {
+                    return None;
+                }
+                if c.born < x.born && self.begins(c.start) {
+                    return Some(*c);
+                }
+            }
+            None
+        };
+        let first = infer(x.start, want, x.written, self.used, &self.live, &mut whole);
+        let mut any = |from: u32, to: u32| self.old.starts(from, to).iter().find(|c| c.born < x.born).copied();
+        let none = Claims::default();
+        let more = [
+            infer(x.start, want, x.written, self.used, &none, &mut |_, _| None),
+            infer(x.start, want, x.written, self.used, &self.live, &mut any),
+            Layout { pieces: straight, jumped: false, lost: false },
+        ];
+        let mut out = vec![first];
+        for way in more {
+            if !out.iter().any(|known| known.pieces == way.pieces) {
+                out.push(way);
+            }
+        }
+        out
+    }
+
+    /// Whether a known kind of file starts at a cluster.
+    fn begins(&self, cluster: u32) -> bool {
+        let head = read_vec(self.src, self.grid.offset(cluster), 4096);
+        carve::detect(&head).is_some()
+    }
+}
+
+/// A file as if it were a disk of its own.
+struct Laid<'a> {
+    src: &'a dyn Source,
+    file: &'a Found,
+}
+
+impl<'a> Source for Laid<'a> {
+    fn size(&self) -> u64 {
+        self.file.size
+    }
+    fn sector(&self) -> u32 {
+        512
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
+        let len = fit(off, buf.len() as u64, self.file.size) as usize;
+        content::read(self.src, self.file, off, buf);
+        for x in buf[len..].iter_mut() {
+            *x = 0;
+        }
+        len
+    }
+}
+
+/// How far the content of a file fits its format, and whether the format ends there.
+/// `None` if the format isn't known.
+fn reach(src: &dyn Source, file: &Found) -> Option<(u64, bool)> {
+    let laid = Laid { src, file };
+    let mut head = vec![0u8; 4096];
+    laid.read_at(0, &mut head);
+    let format = carve::detect(&head)?;
+    let Some(made) = carve::carve(&laid, format, 0, file.size, &Ranges::new()) else { return Some((0, false)) };
+    let whole = made.health == Health::Good && made.runs == vec![Run::new(0, made.size)];
+    Some((made.size, whole))
+}
+
+/// Whether the content shows that a file's runs are the right ones: the structure of its
+/// format is whole, and it goes on past `from`, where the last doubt about them is.
+/// `None` if the format isn't known, or ends before that.
+fn proof(src: &dyn Source, file: &Found, from: u64) -> Option<bool> {
+    match reach(src, file) {
+        None => None,
+        Some((_, false)) => Some(false),
+        Some((size, true)) => if size > from { Some(true) } else { None },
+    }
+}

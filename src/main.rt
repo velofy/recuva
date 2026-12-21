@@ -20,6 +20,7 @@ mod ext;
 mod fat;
 mod fat_boot;
 mod fat_dir;
+mod fat_guess;
 mod fat_space;
 mod fat_table;
 mod fat_tree;

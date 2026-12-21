@@ -1,6 +1,48 @@
 //! Which clusters of a FAT or exFAT volume are in use, and which ones a deleted file had.
 
 use crate::fat_table::{add_piece, Pieces};
+use crate::model::{push_run, Run};
+
+/// Where the clusters of a volume are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grid {
+    /// The first byte of cluster 2, which is the first one.
+    pub data: u64,
+    /// The size of a cluster in bytes.
+    pub cluster: u64,
+    /// How many clusters there are. The last is number `count + 1`.
+    pub count: u32,
+}
+
+impl Grid {
+    /// Whether a number names a cluster of this volume.
+    pub fn has(&self, cluster: u32) -> bool {
+        cluster >= 2 && cluster - 2 < self.count
+    }
+
+    /// The first byte of a cluster.
+    pub fn offset(&self, cluster: u32) -> u64 {
+        let index = cluster.saturating_sub(2) as u64;
+        self.data.saturating_add(index.saturating_mul(self.cluster))
+    }
+
+    /// How many clusters `size` bytes take.
+    pub fn clusters(&self, size: u64) -> u32 {
+        size.div_ceil(self.cluster).min(u32::MAX as u64) as u32
+    }
+
+    /// The runs of a file's clusters. `most` cuts them at the end of the file.
+    pub fn runs(&self, pieces: &Pieces, most: u64) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        let mut left = most;
+        for (start, len) in pieces.iter() {
+            let bytes = (*len as u64).saturating_mul(self.cluster).min(left);
+            push_run(&mut runs, Run::new(self.offset(*start), bytes));
+            left -= bytes;
+        }
+        runs
+    }
+}
 
 /// One bit for each cluster. The numbers start at 2, as on the disk.
 #[derive(Clone, Debug)]
@@ -23,8 +65,12 @@ impl Bits {
 
     pub fn set_all(&mut self, start: u32, len: u32) {
         let end = start.saturating_add(len).min(self.count.saturating_add(2));
-        for c in start..end {
-            self.set(c);
+        let mut c = start.max(2);
+        while c < end {
+            let i = c - 2;
+            let n = (64 - i % 64).min(end - c);
+            self.words[(i / 64) as usize] |= (u64::MAX >> (64 - n)) << (i % 64);
+            c += n;
         }
     }
 
