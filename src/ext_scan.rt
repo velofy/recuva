@@ -26,7 +26,7 @@ pub struct Link {
 #[derive(Clone, Debug)]
 pub struct Seen {
     pub link: Link,
-    /// When it was seen: `NOW` for what the disk has, or the place in the journal.
+    /// When it was last seen: `NOW` for what the disk has, or a transaction's place in time.
     pub when: u64,
     /// It was already deleted then.
     pub gone: bool,
@@ -52,6 +52,8 @@ pub struct State {
     pub gone: Vec<Inode>,
     /// The names that were deleted from the live folders.
     pub seen: Vec<Seen>,
+    /// The blocks of the live folders: the first block, how many, and the folder. Sorted.
+    pub parts: Vec<(u64, u64, u32)>,
     paths: HashMap<u32, String>,
 }
 
@@ -112,6 +114,7 @@ impl State {
             folders: HashMap::new(),
             gone: Vec::new(),
             seen: Vec::new(),
+            parts: Vec::new(),
             paths: HashMap::new(),
         };
         let groups = fs.groups.len() as u64;
@@ -176,6 +179,7 @@ impl State {
                 self.add_names(*ino, names);
             }
         }
+        self.parts = parts;
         self.links.sort_by(|a, b| a.child.cmp(&b.child));
         for l in self.links.iter() {
             if let Some(f) = self.folders.get_mut(&l.child) {
@@ -235,6 +239,21 @@ impl State {
             self.paths.insert(step, path.clone());
         }
         path
+    }
+
+    /// The inode of a live file or folder.
+    pub fn inode(&self, ino: u32) -> Option<&Inode> {
+        let at = self.live.partition_point(|i| i.ino < ino);
+        self.live.get(at).filter(|i| i.ino == ino)
+    }
+
+    /// The live folder that has a block, or 0.
+    pub fn owner(&self, block: u64) -> u32 {
+        let at = self.parts.partition_point(|p| p.0 <= block);
+        match self.parts.get(at.wrapping_sub(1)) {
+            Some((first, count, ino)) if block - first < *count => *ino,
+            _ => 0,
+        }
     }
 
     /// The first name of an inode, with the number of the folder that has it.

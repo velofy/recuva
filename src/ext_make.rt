@@ -74,6 +74,27 @@ impl Maker {
         self.data[at..at + data.len()].copy_from_slice(data);
     }
 
+    /// A block as it is now, for a journal.
+    pub fn copy(&self, block: u32) -> (u32, Vec<u8>) {
+        let at = block as usize * BLOCK;
+        (block, self.data[at..at + BLOCK].to_vec())
+    }
+
+    /// The block of the inode table that holds an inode.
+    pub fn table(&self, ino: u32) -> u32 {
+        (self.place(ino) / BLOCK) as u32
+    }
+
+    /// Deletes a file as ext3 and ext4 do: no block map, and no size.
+    pub fn wipe(&mut self, ino: u32) {
+        let at = self.place(ino);
+        let raw = &mut self.data[at..at + 128];
+        put16(raw, 26, 0);
+        put32(raw, 4, 0);
+        put32(raw, 20, 1_700_000_100);
+        raw[40..100].fill(0);
+    }
+
     /// Writes a file of up to 12 blocks in a row.
     pub fn file(&mut self, ino: u32, block: u32, data: &[u8]) {
         let count = data.len().div_ceil(BLOCK) as u32;
