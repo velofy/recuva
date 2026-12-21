@@ -11,10 +11,12 @@ use crate::model::{ext_of, Sink};
 use crate::ntfs_folders::Library;
 use crate::ntfs_mft::{main_stream, Boot, Mft};
 use crate::ntfs_names as names;
-use crate::ntfs_record::{self as record, Record, COMPRESSED, ENCRYPTED, INDEX};
+use crate::ntfs_record::{self as record, number_of, Record, COMPRESSED, ENCRYPTED, INDEX};
 use crate::ntfs_start;
+use crate::ntfs_guests;
 use crate::ntfs_tree::{known_as, report, Tree};
 use crate::ranges::Ranges;
+use crate::text;
 use std::collections::{BTreeMap, HashSet};
 
 /// How much is read at a time.
@@ -50,28 +52,58 @@ pub struct Group {
 /// Reports the files of the records that are in no table in use.
 pub fn recover(src: &dyn Source, clues: &Clues, sink: &mut dyn Sink) {
     let taken = tables_in_use(clues);
-    let offs: Vec<u64> = clues.records.iter().copied().filter(|at| !taken.contains(*at)).collect();
+    let mut offs: Vec<u64> = clues.records.iter().copied().filter(|at| !taken.contains(*at)).collect();
+    for table in clues.tables.iter().filter(|t| !t.old) {
+        if !offs.is_empty() {
+            let guests = ntfs_guests::inside_files(src, table, &offs, sink);
+            offs.retain(|at| !guests.contains(at));
+        }
+    }
     if offs.is_empty() {
         return;
     }
     let strays = read_records(src, &offs, sink);
     let mut library = Library::default();
-    let mut read = false;
-    for (boot, records) in settle(src, clues, groups(strays), sink) {
-        let mut tree = Tree::new();
-        for r in records.iter() {
-            tree.add(r);
+    for (boot, mut records) in settle(src, clues, groups(strays), sink) {
+        // Records that changed after the volume was formatted are older copies of its own.
+        let same = |t: &&Mft| !t.old && t.boot.base == boot.base && t.boot.cluster == boot.cluster;
+        if let Some(table) = clues.tables.iter().find(same) {
+            let (own, old): (Vec<Record>, Vec<Record>) =
+                records.into_iter().partition(|r| text::filetime(r.changed) > table.made);
+            records = old;
+            one_volume(src, clues, &boot, own, Some(table), &mut library, sink);
         }
-        if tree.mend(&records, &mut |_| None) > 0 {
-            if !read {
-                library.read(src, &clues.indexes);
-                read = true;
-            }
-            library.read_dirs(src, &boot, &records);
-            tree.mend(&records, &mut |reference| library.find(src, clues.tables, reference));
-        }
-        report(src, &boot, records, &mut tree, true, sink);
+        one_volume(src, clues, &boot, records, None, &mut library, sink);
     }
+}
+
+/// Reports the files of one volume's records. `own` is its file table, if it is in use.
+fn one_volume(
+    src: &dyn Source,
+    clues: &Clues,
+    boot: &Boot,
+    records: Vec<Record>,
+    own: Option<&Mft>,
+    library: &mut Library,
+    sink: &mut dyn Sink,
+) {
+    let mut tree = Tree::new();
+    for r in records.iter() {
+        tree.add(r);
+    }
+    let mut gaps = tree.mend(&records, &mut |at| {
+        let r = own?.record(src, number_of(at))?;
+        if r.dir && known_as(&r) == at { r.names.into_iter().next() } else { None }
+    });
+    if gaps > 0 {
+        library.read_once(src, &clues.indexes);
+        library.read_dirs(src, boot, &records);
+        gaps = tree.mend(&records, &mut |at| library.find(src, clues.tables, at));
+    }
+    if gaps > 0 {
+        sink.note(format!("The names of {} folders of an old NTFS volume are gone. Their files are under 'Lost folder'.", gaps));
+    }
+    report(src, boot, records, &mut tree, true, sink);
 }
 
 /// The bytes that the file tables in use take, with the copies of their first records.
@@ -203,7 +235,16 @@ fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink)
         let starts = ntfs_start::from_indexes(src, &left, &clues.indexes);
         left = assign(src, &starts, left, &mut lots, sink);
     }
-    for group in left {
+    for mut group in left {
+        let mut checks = MAX_CHECKS;
+        if let Some(table) = home(clues, &group) {
+            // Nothing proves it, so nothing may speak against it.
+            if judge(src, &table.boot, &group, ENOUGH, &mut checks) >= 0 {
+                let key = (table.boot.base, table.boot.cluster, group.size);
+                lots.entry(key).or_default().append(&mut group.records);
+                continue;
+            }
+        }
         let mut records = group.records;
         for r in records.iter_mut() {
             r.streams.retain(|s| s.resident);
@@ -213,6 +254,20 @@ fn settle(src: &dyn Source, clues: &Clues, all: Vec<Group>, sink: &mut dyn Sink)
         lots.entry(near).or_default().append(&mut records);
     }
     lots.into_iter().map(|((base, cluster, size), records)| (place(src, base, cluster, size), records)).collect()
+}
+
+/// The volume in use that a group is an older copy from: the group is inside it, and its
+/// records changed after the volume was formatted.
+fn home<'a>(clues: &Clues<'a>, group: &Group) -> Option<&'a Mft> {
+    let at = group.records.first()?.at;
+    clues.tables.iter().find(|t| {
+        !t.old
+            && t.boot.base <= at
+            && at - t.boot.base < t.boot.bytes()
+            && t.boot.record == group.size
+            && (group.cluster == 0 || group.cluster == t.boot.cluster)
+            && group.records.iter().all(|r| text::filetime(r.changed) > t.made)
+    })
 }
 
 /// Gives each group to the volume that it fits best. Returns the groups that fit none.
@@ -338,7 +393,7 @@ mod tests {
     fn after_a_quick_format() {
         let mut v = Disk::small();
         let photo = used(&mut v);
-        v.system("New");
+        v.format("New");
         let bag = v.scan();
         assert_eq!(bag.paths(), ["Photos/a.dat", "Photos/b.txt"]);
         assert!(bag.files.iter().all(|f| f.origin == Origin::Lost));
@@ -354,7 +409,7 @@ mod tests {
         v.boot = Boot { cluster: 4096, mft: 4, mirror: 500, ..v.boot };
         let b = make::boot(&v.boot);
         v.data[1 << 20..][..512].copy_from_slice(&b);
-        v.system("New");
+        v.format("New");
         assert!(v.scan().content(&v.source(), "Photos/a.dat") == photo);
     }
 
@@ -362,10 +417,33 @@ mod tests {
     fn records_that_fit_nowhere() {
         let mut v = Disk::small();
         used(&mut v);
-        v.system("New");
+        v.format("New");
         v.put(700, &[0u8; 4096]);
         // Where the large file was can't be checked any more. The small one is in its record.
         assert_eq!(v.scan().paths(), ["Photos/b.txt"]);
+    }
+
+    #[test]
+    fn an_older_copy_of_a_record() {
+        let mut v = Disk::small();
+        let photo = used(&mut v);
+        // The table covers the records now, and one of them was in a shadow copy before that.
+        v.count = 80;
+        v.system("Used");
+        let size = photo.len() as u64;
+        let content = make::stored(DATA, "", 0, 0, 0, &[Run::new(800, 5)], size, size, 1024);
+        let name = make::name(reference(64, 1), "was here.dat", 1, false);
+        let old = make::record(1024, 70, 3, 1, 0, &[make::standard(MADE, MADE + 9), name, content]);
+        v.put(1500, &old);
+        assert_eq!(v.sweep().paths(), ["Photos/was here.dat"]);
+        // Inside a live file it isn't this volume's.
+        let image = make::stored(DATA, "", 0, 0, 0, &[Run::new(1490, 20)], 20_000, 20_000, 1024);
+        v.file(71, 1, 1, reference(ROOT, 5), "disk.img", &[image.clone()]);
+        assert!(v.sweep().files.is_empty());
+        // Unless that is where Windows keeps its shadow copies.
+        v.file(72, 1, 3, reference(ROOT, 5), "System Volume Information", &[]);
+        v.file(71, 1, 1, reference(72, 1), "{3808876b}", &[image]);
+        assert_eq!(v.sweep().paths(), ["Photos/was here.dat"]);
     }
 
     /// The same volume in an odd place, with neither of its boot sectors.
@@ -405,7 +483,7 @@ mod tests {
     #[test]
     fn nothing_after_the_table() {
         let mut v = Disk::small();
-        v.system("New");
+        v.format("New");
         let src = v.source();
         assert!(after_table(&src, &Mft::open(&src, &v.boot).unwrap()).is_empty());
         let mut bag = Bag::default();

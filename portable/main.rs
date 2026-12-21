@@ -136,6 +136,8 @@ mod ntfs;
 mod ntfs_claims;
 #[path = "../src/ntfs_folders.rt"]
 mod ntfs_folders;
+#[path = "../src/ntfs_guests.rt"]
+mod ntfs_guests;
 #[path = "../src/ntfs_lost.rt"]
 mod ntfs_lost;
 #[cfg(test)]

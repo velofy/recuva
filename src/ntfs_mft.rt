@@ -283,15 +283,21 @@ impl Mft {
         own(record::parse(&mut b, at)?, number)
     }
 
-    /// Reads every record, in order. Several threads read and parse a batch each, so a fast
-    /// disk has a queue of large reads.
+    /// Reads every record, in order.
     pub fn load(&self, src: &dyn Source, sink: &mut dyn Sink) -> Vec<Record> {
+        let mut out: Vec<Record> = Vec::new();
+        self.each(src, sink, &mut |mut part| out.append(&mut part));
+        out
+    }
+
+    /// Passes every record to `take`, in order and many at a time. Several threads read and
+    /// parse a batch each, so a fast disk has a queue of large reads.
+    pub fn each(&self, src: &dyn Source, sink: &mut dyn Sink, take: &mut dyn FnMut(Vec<Record>)) {
         let threads = match std::thread::available_parallelism() {
             Ok(n) => n.get().clamp(1, 8) as u64,
             Err(_) => 2,
         };
         let batch = (BATCH / self.boot.record) as u64;
-        let mut out: Vec<Record> = Vec::new();
         let mut from = 0u64;
         while from < self.count && !sink.stopped() {
             let parts: Vec<Vec<Record>> = std::thread::scope(|scope| {
@@ -305,13 +311,12 @@ impl Mft {
                 }
                 jobs.into_iter().map(|job| job.join().unwrap_or_default()).collect()
             });
-            for mut part in parts {
-                out.append(&mut part);
+            for part in parts {
+                take(part);
             }
             from += threads * batch;
             sink.progress(from.min(self.count), self.count);
         }
-        out
     }
 
     /// Reads `n` records that follow each other.

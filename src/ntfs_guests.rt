@@ -1,0 +1,62 @@
+//! Tells which NTFS records are inside a live file.
+//!
+//! A disk image or a virtual machine's disk has a whole volume in it, with its own records.
+//! Those files aren't lost, and their clusters are counted from another start.
+
+use crate::disk::Source;
+use crate::model::Sink;
+use crate::ntfs_mft::{place_runs, Mft};
+use crate::ntfs_record::{number_of, DATA};
+use std::collections::{BTreeMap, HashSet};
+
+/// The system's own files, such as the log. A format can put them over old records without
+/// writing to them.
+const FIRST_USER: u64 = 24;
+
+/// The offsets, out of `offs` in ascending order, that are in the content of live files.
+/// Shadow copies don't count: they hold older records of the volume itself.
+pub fn inside_files(src: &dyn Source, table: &Mft, offs: &[u64], sink: &mut dyn Sink) -> HashSet<u64> {
+    let mut hosts: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
+    table.each(src, sink, &mut |records| {
+        for r in records.iter().filter(|r| r.live) {
+            let host = if r.base == 0 { r.number } else { number_of(r.base) };
+            for s in r.streams.iter().filter(|s| !s.resident && s.kind == DATA && host >= FIRST_USER) {
+                // Old bytes can still be in clusters that the file has but never wrote.
+                let mut left = if s.vcn == 0 { s.init } else { u64::MAX };
+                for run in place_runs(&table.boot, &s.runs).0 {
+                    let len = run.len.min(left);
+                    left -= len;
+                    let first = offs.partition_point(|at| *at < run.off);
+                    let last = offs.partition_point(|at| *at < run.off.saturating_add(len));
+                    if first < last && !run.is_hole() {
+                        hosts.entry(host).or_default().push((first, last));
+                    }
+                }
+            }
+        }
+    });
+    let mut out: HashSet<u64> = HashSet::new();
+    for (host, parts) in hosts {
+        let title = match title(src, table, host) {
+            Some(title) => title,
+            None => continue,
+        };
+        let mut count = 0usize;
+        for (first, last) in parts {
+            out.extend(&offs[first..last]);
+            count += last - first;
+        }
+        if count >= 16 {
+            sink.note(format!("{} has another NTFS volume in it. To look for files there, scan that file by itself.", title));
+        }
+    }
+    out
+}
+
+/// A file's name, unless it is a shadow copy.
+fn title(src: &dyn Source, table: &Mft, number: u64) -> Option<String> {
+    let name = table.record(src, number)?.names.into_iter().next()?;
+    let parent = table.record(src, number_of(name.parent));
+    let shadow = parent.is_some_and(|p| p.names.iter().any(|n| n.text == "System Volume Information"));
+    if shadow { None } else { Some(name.text) }
+}
