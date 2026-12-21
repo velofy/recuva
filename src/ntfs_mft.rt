@@ -2,7 +2,7 @@
 
 use crate::disk::{read_vec, Source};
 use crate::kernel::{fit, le16, le32, le64, u8_at};
-use crate::model::{push_run, Run};
+use crate::model::{push_run, Run, Sink};
 use crate::ntfs_record::{self as record, Record, Stream, DATA};
 
 /// What a boot sector says.
@@ -217,7 +217,62 @@ impl Mft {
         self.map.read(src, off, &mut b);
         own(record::parse(&mut b, at)?, number)
     }
+
+    /// Reads every record, in order. Several threads read and parse a batch each, so a fast
+    /// disk has a queue of large reads.
+    pub fn load(&self, src: &dyn Source, sink: &mut dyn Sink) -> Vec<Record> {
+        let threads = match std::thread::available_parallelism() {
+            Ok(n) => n.get().clamp(1, 8) as u64,
+            Err(_) => 2,
+        };
+        let batch = (BATCH / self.boot.record) as u64;
+        let mut out: Vec<Record> = Vec::new();
+        let mut from = 0u64;
+        while from < self.count && !sink.stopped() {
+            let parts: Vec<Vec<Record>> = std::thread::scope(|scope| {
+                let mut jobs = Vec::new();
+                for i in 0..threads {
+                    let first = from + i * batch;
+                    if first < self.count {
+                        let n = batch.min(self.count - first);
+                        jobs.push(scope.spawn(move || self.batch(src, first, n)));
+                    }
+                }
+                jobs.into_iter().map(|job| job.join().unwrap_or_default()).collect()
+            });
+            for mut part in parts {
+                out.append(&mut part);
+            }
+            from += threads * batch;
+            sink.progress(from.min(self.count), self.count);
+        }
+        out
+    }
+
+    /// Reads `n` records that follow each other.
+    fn batch(&self, src: &dyn Source, first: u64, n: u64) -> Vec<Record> {
+        let size = self.boot.record as u64;
+        let mut b = vec![0u8; (n * size) as usize];
+        self.map.read(src, first * size, &mut b);
+        let mut out = Vec::with_capacity(n as usize);
+        for (i, one) in b.chunks_exact_mut(self.boot.record).enumerate() {
+            let number = first + i as u64;
+            let at = match self.map.place(number * size) {
+                Some(at) => at,
+                None => continue,
+            };
+            if let Some(r) = record::parse(one, at) {
+                if let Some(r) = own(r, number) {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
 }
+
+/// How much of the file table one thread reads at a time.
+const BATCH: usize = 4 * 1024 * 1024;
 
 /// Checks that a record is the one that belongs in its place.
 fn own(mut r: Record, number: u64) -> Option<Record> {
