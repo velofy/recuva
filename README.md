@@ -22,7 +22,12 @@
   <a href="docs/TESTING.md">Test it yourself</a>
 </p>
 
-<!-- screenshot -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/ui-dark.webp">
+    <img alt="Recuva after a scan: recovered photos in a grid, filters on the left, and a large preview with its camera data on the right" src="docs/images/ui-light.webp" width="920">
+  </picture>
+</p>
 
 Recuva finds deleted, formatted and lost files on hard disks, SSDs, memory cards and disk images, shows
 you what is in them before you copy anything, and writes them to another disk. It is one small
@@ -30,8 +35,8 @@ executable for macOS, Windows and Linux, with an interface and a command line.
 
 - **Deep.** It reads each file system's own records first, for names, folders and dates. Then it reads
   every sector, for records that outlived a format and for files that no record describes any more.
-- **Clear.** Large previews of photos (camera RAW and HEIC too), video, audio, PDF and text, while the
-  scan is still running. Each file says how healthy it is, and why.
+- **Clear.** Large previews of photos, video, audio, PDF and text, while the scan is still running.
+  Camera RAW files show the JPEG inside them. Each file says how healthy it is, and why.
 - **Safe.** The disk is opened read-only, and Recuva refuses to write recovered files onto the disk that
   they come from.
 - **Proved.** The engine is written in [Rattle](https://github.com/anthropics/rattle), Anthropic's language
@@ -47,7 +52,7 @@ Take the file for your system from the [latest release](https://github.com/velof
 
 | System | File | First run |
 | --- | --- | --- |
-| macOS 11 or later | `recuva-macos-universal.tar.gz` | The build isn't notarized. Open **System Settings > Privacy & Security** and choose **Open Anyway**. To read disks, give your terminal Full Disk Access. |
+| macOS 11 or later | `recuva-macos-app.zip`, or `recuva-macos-universal.tar.gz` for the command line | The build isn't notarized. Open **System Settings > Privacy & Security** and choose **Open Anyway**. To read disks, give Recuva or your terminal Full Disk Access. |
 | Windows 10 or later | `recuva-windows-x64.zip` | SmartScreen says that the publisher is unknown: **More info > Run anyway**. Run it as administrator to read disks. |
 | Linux x86-64 (AVX2) | `recuva-linux-x86_64.tar.gz` | The proved build, static, with nothing to install |
 | Linux arm64 | `recuva-linux-arm64.tar.gz` | Static |
@@ -83,10 +88,33 @@ with each file's SHA-256, where it came from and how healthy it was. `--json` pr
 | HFS+, HFSX | From the catalog's free space and the journal | Stray catalog nodes |
 
 With no file system left, it rebuilds files from their content: photos and camera RAW, video, audio,
-documents, archives and databases. It walks each format to its end and checks what can be checked, so
+documents, archives, databases and plain text. It walks each format to its end and checks what can be checked, so
 `good` means more than "the first bytes looked right".
 
-<!-- results -->
+## How much comes back
+
+Measured on 63 disk images with known contents: NTFS, FAT16, FAT32, exFAT, APFS, HFS+, ext2, ext3 and ext4, written by
+Linux and macOS. A file counts only if its SHA-256 is that of the original, and only files whose bytes are all
+still on the disk are counted, since nothing can bring back the others.
+
+| What happened | Back, byte for byte | |
+| --- | ---: | ---: |
+| Files deleted | 1,298 of 1,331 | **97.5%** |
+| Files deleted on a full, fragmented disk | 1,230 of 1,330 | **92.5%** |
+| Files deleted, then new files written | 697 of 732 | **95.2%** |
+| Volume formatted again | 2,853 of 2,995 | **95.3%** |
+| Partition table wiped | 2,966 of 2,999 | **98.9%** |
+| No file system left, files in one piece | 230 of 236 | **97.5%** |
+| No file system left, files in two pieces | 168 of 236 | **71.2%** |
+| No file system left, files in three pieces | 176 of 236 | **74.6%** |
+| **All** | **9,618 of 10,095** | **95.3%** |
+
+On the same images and by the same rule, PhotoRec 7.2 returned 64.9%. [The paper](https://velofy.github.io/recuva/paper/)
+has every volume, seven more tools and what these numbers don't show: the images are synthetic, and none was written by
+Windows or by a camera. [Testing](docs/TESTING.md) says how to repeat it.
+
+A scan is as fast as the disk. The engine itself reads 14 GB/s from memory on an Apple M6, and found nothing
+in 8 GB of random data, where there is nothing to find.
 
 ## What nobody can recover
 
@@ -94,7 +122,7 @@ No tool recovers everything, and one that promises 100% isn't telling you about 
 
 - **Overwritten blocks.** Once new data is written there, the old data is gone. Stop using the disk.
 - **SSDs after TRIM.** Most systems tell an SSD which blocks a deleted file used, and most SSDs then give
-  zeros for them, often within seconds. Recuva marks disks that do this. Memory cards, USB sticks and
+  zeros for them, often within minutes. Recuva marks disks that do this. Memory cards, USB sticks and
   hard disks mostly don't.
 - **Encrypted disks without their key.** That includes the internal disk of every Mac with Apple silicon
   when it is read raw, and BitLocker or LUKS volumes that aren't unlocked.
