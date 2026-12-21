@@ -89,10 +89,8 @@ mod ext_sb;
 mod ext_scan;
 #[path = "../src/fat.rt"]
 mod fat;
-#[path = "../src/gif.rt"]
-mod gif;
-#[path = "../src/heif.rt"]
-mod heif;
+#[path = "../src/flv.rt"]
+mod flv;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/hfs_files.rt"]

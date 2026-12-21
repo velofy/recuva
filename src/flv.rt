@@ -1,0 +1,83 @@
+//! Flash video: tags, each with its size before and after it.
+
+use crate::bmff::{self, Codec, Sample};
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, over, Rules, Step, Walk};
+use crate::kernel::{be32, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+
+const HEADER: u64 = 13;
+
+/// Whether a Flash video starts here: the header, a size of 0, and a first tag that fits.
+pub fn starts(b: &[u8]) -> bool {
+    b.starts_with(b"FLV\x01") && u8_at(b, 4) & 0xFA == 0 && be32(b, 5) == 9 && be32(b, 9) == 0 && tag(&b[13..24]).is_some()
+}
+
+/// The size of a tag's content.
+fn tag(b: &[u8]) -> Option<u32> {
+    let size = be32(b, 0) & 0xFF_FFFF;
+    if matches!(b[0], 8 | 9 | 18) && b[8..11] == [0, 0, 0] && size > 0 { Some(size) } else { None }
+}
+
+#[derive(Clone)]
+struct Tags {
+    at: u64,
+}
+
+impl Walk for Tags {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        let b = w.at(self.at, 16).to_vec();
+        let size = match tag(&b) {
+            Some(n) if self.at + 15 + n as u64 <= w.len() => n as u64,
+            _ => return if self.at > HEADER { over(w, self.at) } else { Step::Bad },
+        };
+        let body = self.at + 11;
+        self.at = body + size + 4;
+        let mut whole = w.be32(body + size) as u64 == size + 11;
+        // Frames of H.264 and HEVC follow five bytes about them.
+        if whole && b[0] == 9 && matches!(b[11] & 15, 7 | 12) && b[12] == 1 && size > 9 {
+            let s = Sample { at: body + 5, size: (size - 5) as u32, track: 0 };
+            whole = bmff::fits(w, &s, Codec::Nal(4)) != Some(false) && bmff::clean(w, &s, Codec::Nal(4));
+        }
+        if whole { Step::More } else { Step::Torn }
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let mut walk = Tags { at: HEADER };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 3 });
+    if walk.at == HEADER { None } else { made(&w, walk.at, path, used, "flv", String::new(), 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    #[test]
+    fn a_gap_inside_a_tag() {
+        let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        for i in 0..60u32 {
+            let size = 900 + i;
+            file.extend_from_slice(&[9, 0, (size >> 8) as u8, size as u8, 0, i as u8, 0, 0, 0, 0, 0, 0x12]);
+            file.resize(file.len() + size as usize - 1, 0x44);
+            file.extend_from_slice(&(size + 11).to_be_bytes());
+        }
+        assert!(starts(&file));
+        let mut data = file[..28672].to_vec();
+        data.resize(36864, 0x20);
+        data.extend_from_slice(&file[28672..]);
+        data.resize(98304, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 28672), Run::new(36864, file.len() as u64 - 28672)]);
+        assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+    }
+}
