@@ -96,6 +96,7 @@ mod ntfs_tree;
 mod parts;
 mod photo;
 mod platform;
+mod png;
 mod ranges;
 mod recover;
 mod reel;

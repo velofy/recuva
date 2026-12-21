@@ -194,6 +194,8 @@ mod platform;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
+#[path = "../src/png.rt"]
+mod png;
 #[path = "../src/ranges.rt"]
 mod ranges;
 #[path = "../src/recover.rt"]
