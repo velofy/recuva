@@ -1,0 +1,352 @@
+//! The entropy-coded data of a JPEG: Huffman codes, and the blocks of 64 coefficients that
+//! they spell.
+//!
+//! Nothing here makes pixels. The decoder keeps each block's first coefficient (its mean
+//! brightness, to compare it with its neighbours) and skips the others, because the point is
+//! to find the byte where the data stops making sense.
+
+const ROOT: u32 = 10;
+
+/// A Huffman table from a DHT segment, ready to look codes up.
+#[derive(Clone)]
+pub struct Huffman {
+    /// By the next 10 bits: the bits of the code, and the symbol from bit 8 on.
+    code: Vec<u16>,
+    /// By the next 10 bits: the bits of an AC code and of its value, and from bit 8 on how
+    /// many coefficients it passes.
+    skip: Vec<u16>,
+    /// The first 16-bit value above the codes of each length.
+    limit: [u32; 17],
+    first: [i32; 17],
+    symbols: Vec<u8>,
+}
+
+/// How far an end-of-block code goes: past any block.
+const BLOCK_END: u16 = 128;
+
+impl Huffman {
+    /// Builds the tables from a DHT segment's 16 counts and its symbols.
+    pub fn new(counts: &[u8], symbols: &[u8]) -> Option<Huffman> {
+        let mut total = 0usize;
+        let mut code = 0u32;
+        let mut table = Huffman {
+            code: vec![0u16; 1 << ROOT],
+            skip: vec![0u16; 1 << ROOT],
+            limit: [0u32; 17],
+            first: [0i32; 17],
+            symbols: Vec::new(),
+        };
+        for len in 1..17usize {
+            let n = *counts.get(len - 1)? as usize;
+            table.first[len] = total as i32 - code as i32;
+            for i in 0..n {
+                let symbol = *symbols.get(total + i)?;
+                let bits = len as u32;
+                if bits <= ROOT {
+                    let start = (code << (ROOT - bits)) as usize;
+                    let span = 1usize << (ROOT - bits);
+                    if start + span > 1 << ROOT {
+                        return None;
+                    }
+                    for at in start..start + span {
+                        table.code[at] = (symbol as u16) << 8 | len as u16;
+                        table.skip[at] = passed(symbol) << 8 | (len as u16 + (symbol & 15) as u16);
+                    }
+                }
+                code += 1;
+            }
+            total += n;
+            if code > 1u32 << len {
+                return None;
+            }
+            table.limit[len] = code << (16 - len);
+            code <<= 1;
+        }
+        if total > 256 {
+            return None;
+        }
+        table.symbols = symbols[..total].to_vec();
+        Some(table)
+    }
+
+    /// Finds a code that is longer than the root table takes. Returns its bits and symbol
+    /// as in `code`, or 0.
+    fn long(&self, acc: u64) -> u16 {
+        let peek = (acc >> 48) as u32;
+        for len in (ROOT as usize + 1)..17 {
+            if peek < self.limit[len] {
+                let at = (peek >> (16 - len)) as i32 + self.first[len];
+                return match self.symbols.get(at as usize) {
+                    Some(s) => (*s as u16) << 8 | len as u16,
+                    None => 0,
+                };
+            }
+        }
+        0
+    }
+}
+
+/// How many coefficients an AC symbol passes, with its own.
+fn passed(symbol: u8) -> u16 {
+    if symbol == 0 {
+        BLOCK_END
+    } else if symbol & 15 == 0 {
+        // 16 zeros. The other symbols without a value end a band in a progressive scan.
+        if symbol == 0xF0 { 16 } else { 255 }
+    } else {
+        (symbol >> 4) as u16 + 1
+    }
+}
+
+/// The bits of a scan, from the high end of `acc` down. `FF 00` is read as `FF`, and any
+/// other marker ends the bits.
+#[derive(Clone, Copy, Debug)]
+pub struct Bits {
+    acc: u64,
+    count: u32,
+    /// How many of the lowest bits are zeros that were added at a marker or at the end.
+    fake: u32,
+    /// The next byte to read.
+    pub at: usize,
+}
+
+impl Bits {
+    pub fn new(at: usize) -> Bits {
+        Bits { acc: 0, count: 0, fake: 0, at }
+    }
+
+    /// Holds at least 32 bits after this.
+    #[inline(always)]
+    fn fill(&mut self, buf: &[u8]) {
+        if self.count >= 32 {
+            return;
+        }
+        if let Some(b) = buf.get(self.at..self.at + 4) {
+            let word = ((b[0] as u32) << 24) | ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32);
+            // Whether a byte of `word` is FF.
+            if word & 0x8080_8080 & (!word).wrapping_sub(0x0101_0101) == 0 && self.fake == 0 {
+                self.acc |= (word as u64) << (32 - self.count);
+                self.count += 32;
+                self.at += 4;
+                return;
+            }
+        }
+        self.fill_slowly(buf);
+    }
+
+    #[inline(never)]
+    fn fill_slowly(&mut self, buf: &[u8]) {
+        while self.count <= 56 {
+            let mut x = 0u8;
+            let mut real = false;
+            if self.fake == 0 {
+                match buf.get(self.at) {
+                    Some(0xFF) => {
+                        if buf.get(self.at + 1) == Some(&0) {
+                            x = 0xFF;
+                            real = true;
+                            self.at += 2;
+                        }
+                    }
+                    Some(b) => {
+                        x = *b;
+                        real = true;
+                        self.at += 1;
+                    }
+                    None => {}
+                }
+            }
+            if !real {
+                self.fake += 8;
+            }
+            self.acc |= (x as u64) << (56 - self.count);
+            self.count += 8;
+        }
+    }
+
+    #[inline(always)]
+    fn drop(&mut self, n: u32) {
+        self.acc <<= n & 63;
+        self.count = self.count.wrapping_sub(n);
+    }
+
+    #[inline(always)]
+    fn take(&mut self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let v = (self.acc >> (64 - (n & 63))) as u32;
+        self.drop(n);
+        v
+    }
+
+    /// Whether more bits were used than there are.
+    #[inline(always)]
+    pub fn overrun(&self) -> bool {
+        self.fake > self.count
+    }
+
+    /// Ends a scan or a restart interval. Returns the offset of the marker behind the last
+    /// used byte, or `None` if there are more bytes than the last bits need.
+    pub fn finish(&mut self, buf: &[u8]) -> Option<usize> {
+        self.fill_slowly(buf);
+        if self.overrun() || self.count - self.fake >= 8 {
+            return None;
+        }
+        Some(self.at)
+    }
+}
+
+/// Decodes a code of the next bits. Returns 256 for a code that isn't in the table.
+#[inline(always)]
+fn symbol(bits: &mut Bits, buf: &[u8], table: &Huffman) -> u32 {
+    bits.fill(buf);
+    let mut e = table.code[(bits.acc >> (64 - ROOT)) as usize];
+    if e == 0 {
+        e = table.long(bits.acc);
+        if e == 0 {
+            return 256;
+        }
+    }
+    bits.drop((e & 0xFF) as u32);
+    (e >> 8) as u32
+}
+
+/// Decodes how much a block's mean differs from the last one's. `None` if it can't.
+#[inline(always)]
+pub fn difference(bits: &mut Bits, buf: &[u8], table: &Huffman) -> Option<i32> {
+    let size = symbol(bits, buf, table);
+    if size == 0 {
+        return Some(0);
+    }
+    if size > 16 {
+        return None;
+    }
+    let v = bits.take(size) as i32;
+    Some(if v < 1 << (size - 1) { v - (1 << size) + 1 } else { v })
+}
+
+/// Passes the other 63 coefficients of a sequential block. Returns whether they fit.
+#[inline(always)]
+pub fn pass_block(bits: &mut Bits, buf: &[u8], table: &Huffman) -> bool {
+    let mut k = 1u32;
+    while k < 64 {
+        bits.fill(buf);
+        let mut e = table.skip[(bits.acc >> (64 - ROOT)) as usize];
+        if e == 0 {
+            let code = table.long(bits.acc);
+            if code == 0 {
+                return false;
+            }
+            let s = (code >> 8) as u8;
+            e = passed(s) << 8 | ((code & 0xFF) + (s & 15) as u16);
+        }
+        bits.drop((e & 0xFF) as u32);
+        k += (e >> 8) as u32;
+    }
+    k == 64 || (k > BLOCK_END as u32 && k < BLOCK_END as u32 + 64)
+}
+
+/// The bits from `from` to `to` in a mask of coefficients, with both ends.
+fn band(from: u32, to: u32) -> u64 {
+    if from > to { 0 } else { (u64::MAX >> (63 - (to & 63))) & (u64::MAX << (from & 63)) }
+}
+
+/// The first pass of a progressive scan over a band of one block. Marks the coefficients
+/// that aren't zero in `seen`. `run` counts the blocks that end here without any.
+#[inline(always)]
+pub fn first_pass(bits: &mut Bits, buf: &[u8], table: &Huffman, from: u32, to: u32, run: &mut u32, seen: &mut u64) -> bool {
+    let mut k = from;
+    while k <= to {
+        let s = symbol(bits, buf, table);
+        if s > 255 {
+            return false;
+        }
+        let zeros = s >> 4;
+        let size = s & 15;
+        if size == 0 {
+            if zeros < 15 {
+                bits.fill(buf);
+                *run = (1 << zeros) + bits.take(zeros) - 1;
+                return true;
+            }
+            k += 16;
+            continue;
+        }
+        k += zeros;
+        if k > to {
+            return false;
+        }
+        bits.drop(size);
+        *seen |= 1u64 << (k & 63);
+        k += 1;
+    }
+    k == to + 1
+}
+
+/// Reads one more bit of each coefficient that isn't zero yet in a mask.
+#[inline(always)]
+fn correct(bits: &mut Bits, buf: &[u8], mask: u64) {
+    let mut left = mask.count_ones();
+    while left > 0 {
+        bits.fill(buf);
+        let n = left.min(32);
+        bits.drop(n);
+        left -= n;
+    }
+}
+
+/// A later pass of a progressive scan over a band of one block: one more bit for the
+/// coefficients in `seen`, and new ones between them.
+#[inline(always)]
+pub fn next_pass(bits: &mut Bits, buf: &[u8], table: &Huffman, from: u32, to: u32, run: &mut u32, seen: &mut u64) -> bool {
+    let mut k = from;
+    if *run == 0 {
+        while k <= to {
+            let s = symbol(bits, buf, table);
+            if s > 255 || s & 15 > 1 {
+                return false;
+            }
+            let mut zeros = s >> 4;
+            let new = s & 15 == 1;
+            if new {
+                bits.drop(1);
+            } else if zeros < 15 {
+                bits.fill(buf);
+                *run = (1 << zeros) + bits.take(zeros);
+                break;
+            }
+            // Pass `zeros` coefficients that are still zero, and stop at the next one.
+            let start = k;
+            while k <= to {
+                if *seen >> (k & 63) & 1 == 0 {
+                    if zeros == 0 {
+                        break;
+                    }
+                    zeros -= 1;
+                }
+                k += 1;
+            }
+            correct(bits, buf, *seen & band(start, k - 1));
+            if new {
+                if k > to {
+                    return false;
+                }
+                *seen |= 1u64 << (k & 63);
+            }
+            k += 1;
+        }
+    }
+    if *run > 0 {
+        correct(bits, buf, *seen & band(k, to));
+        *run -= 1;
+    }
+    true
+}
+
+/// Passes one bit.
+#[inline(always)]
+pub fn pass_bit(bits: &mut Bits, buf: &[u8]) {
+    bits.fill(buf);
+    bits.drop(1);
+}
