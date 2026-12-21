@@ -44,15 +44,32 @@ pub fn be64(b: &[u8], o: usize) -> u64 {
 }
 
 /// How many bytes a read of `want` bytes at `off` may take from a volume of `total` bytes.
+///
+/// Proved: it is never more than was asked for, and the read ends inside the volume.
 #[total]
 pub fn fit(off: u64, want: u64, total: u64) -> u64
-    ensures { (result ≤ want) × (result ≤ total) }
+    ensures { (result ≤ want) × ((result ≡ 0) ⊎ (off + result ≤ total)) }
 {
     if off < total {
         let left = total - off;
         if want < left { want } else { left }
     } else {
         0
+    }
+}
+
+/// The offset on the source of byte `off` of a volume at `base`, for a read of `len` bytes.
+/// `None` if any part of the read would be outside the volume or the source.
+///
+/// Proved: what it allows lies inside the volume.
+#[total]
+pub fn within(base: u64, off: u64, len: u64, volume: u64) -> Option<u64>
+    ensures { specs.Inside base off len volume result }
+{
+    if off <= volume {
+        if len <= volume - off { base.checked_add(off) } else { None }
+    } else {
+        None
     }
 }
 
