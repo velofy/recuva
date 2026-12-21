@@ -1,13 +1,694 @@
 //! DEFLATE and zlib, to check and read compressed content.
+//!
+//! Codes are looked up in two steps: a root table that takes the next few bits, and small
+//! tables behind it for the longer codes. An entry packs all that the decoder needs:
+//!
+//! | Entry | Bits 0 to 7 | 8 to 15 | 16 to 27 | 28 to 31 |
+//! | --- | --- | --- | --- | --- |
+//! | nothing | 0 | 0 | 0 | 0 |
+//! | literal | bits of the code | | the byte | `LITERAL` |
+//! | length | bits of the code | extra bits | base value | `COPY` |
+//! | end of block | bits of the code | | | `END` |
+//! | longer code | root bits | bits of the next table | start of the table | `NEXT` |
+//!
+//! The base of a distance needs 15 bits, so its entry has no kind, and only `NEXT` marks it.
+
+const LITERAL: u32 = 0x1000_0000;
+const COPY: u32 = 0x2000_0000;
+const END: u32 = 0x3000_0000;
+const NEXT: u32 = 0x8000_0000;
+const KIND: u32 = 0xF000_0000;
+
+const LEN_ROOT: u32 = 11;
+const DIST_ROOT: u32 = 9;
+
+static LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+static LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+static DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+];
+static DIST_EXTRA: [u8; 30] =
+    [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+static ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Alphabet {
+    Lengths,
+    Distances,
+    Meta,
+}
+
+/// The entry of a symbol, without the bits of its code. 0 if the symbol isn't allowed.
+fn meaning(of: Alphabet, symbol: usize) -> u32 {
+    match of {
+        Alphabet::Meta => LITERAL | ((symbol as u32) << 16),
+        Alphabet::Lengths => {
+            if symbol < 256 {
+                LITERAL | ((symbol as u32) << 16)
+            } else if symbol == 256 {
+                END
+            } else if symbol < 286 {
+                COPY | ((LEN_BASE[symbol - 257] as u32) << 16) | ((LEN_EXTRA[symbol - 257] as u32) << 8)
+            } else {
+                0
+            }
+        }
+        Alphabet::Distances => {
+            if symbol < 30 {
+                ((DIST_BASE[symbol] as u32) << 16) | ((DIST_EXTRA[symbol] as u32) << 8)
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn reversed(code: u32, len: u32) -> u32 {
+    if len == 0 { 0 } else { code.reverse_bits() >> (32 - len) }
+}
+
+/// Builds the lookup table of a set of code lengths. Returns false for a set that isn't a
+/// complete prefix code. A set with one code of one bit, or none, is allowed.
+fn build(of: Alphabet, lens: &[u8], root: u32, table: &mut Vec<u32>) -> bool {
+    let mut count = [0u32; 16];
+    for l in lens.iter() {
+        count[(*l & 15) as usize] += 1;
+    }
+    count[0] = 0;
+    let mut longest = 0u32;
+    let mut left = 1i32;
+    let mut next = [0u32; 16];
+    let mut code = 0u32;
+    for bits in 1..16usize {
+        left = left * 2 - count[bits] as i32;
+        if left < 0 {
+            return false;
+        }
+        next[bits] = code;
+        code = (code + count[bits]) << 1;
+        if count[bits] > 0 {
+            longest = bits as u32;
+        }
+    }
+    if left > 0 && (longest > 1 || of == Alphabet::Meta) {
+        return false;
+    }
+    table.clear();
+    table.resize(1usize << root, 0);
+    // How many bits the codes behind each root entry need.
+    if longest > root {
+        let mut at = next;
+        for l in lens.iter() {
+            let len = *l as u32;
+            if len > 0 {
+                let c = at[len as usize & 15];
+                at[len as usize & 15] += 1;
+                if len > root {
+                    let slot = (reversed(c, len) & ((1 << root) - 1)) as usize;
+                    table[slot] = table[slot].max(len - root);
+                }
+            }
+        }
+        for slot in 0..(1usize << root) {
+            let bits = table[slot];
+            if bits > 0 {
+                let start = table.len();
+                table.resize(start + (1usize << bits), 0);
+                table[slot] = NEXT | ((start as u32) << 16) | (bits << 8) | root;
+            }
+        }
+    }
+    for (symbol, l) in lens.iter().enumerate() {
+        let len = *l as u32;
+        if len == 0 {
+            continue;
+        }
+        let code = reversed(next[len as usize & 15], len);
+        next[len as usize & 15] += 1;
+        let entry = meaning(of, symbol);
+        if len <= root {
+            let entry = if entry == 0 { 0 } else { entry | len };
+            let mut at = code as usize;
+            while at < (1usize << root) {
+                table[at] = entry;
+                at += 1usize << len;
+            }
+        } else {
+            let link = table[(code & ((1 << root) - 1)) as usize];
+            let start = ((link >> 16) & 0xFFF) as usize;
+            let bits = (link >> 8) & 0xFF;
+            let entry = if entry == 0 { 0 } else { entry | (len - root) };
+            let mut at = (code >> root) as usize;
+            while at < (1usize << bits) {
+                table[start + at] = entry;
+                at += 1usize << (len - root);
+            }
+        }
+    }
+    true
+}
+
+/// The input, read from the low bits up.
+struct Bits<'a> {
+    from: &'a [u8],
+    at: usize,
+    held: u64,
+    count: u32,
+    /// Zero bytes that were added past the end of the input.
+    past: usize,
+}
+
+impl<'a> Bits<'a> {
+    fn new(from: &'a [u8]) -> Bits<'a> {
+        Bits { from, at: 0, held: 0, count: 0, past: 0 }
+    }
+
+    /// Holds at least 56 bits after this. Past the end of the input they are zeros.
+    #[inline(always)]
+    fn fill(&mut self) {
+        if let Some(b) = self.from.get(self.at..self.at + 8) {
+            let word = (b[0] as u64)
+                | ((b[1] as u64) << 8)
+                | ((b[2] as u64) << 16)
+                | ((b[3] as u64) << 24)
+                | ((b[4] as u64) << 32)
+                | ((b[5] as u64) << 40)
+                | ((b[6] as u64) << 48)
+                | ((b[7] as u64) << 56);
+            self.held |= word << (self.count & 63);
+            self.at += ((63 - (self.count & 63)) >> 3) as usize;
+            self.count |= 56;
+        } else {
+            self.fill_slowly();
+        }
+    }
+
+    fn fill_slowly(&mut self) {
+        while self.count < 56 {
+            match self.from.get(self.at) {
+                Some(x) => {
+                    self.held |= (*x as u64) << self.count;
+                    self.at += 1;
+                }
+                None => self.past += 1,
+            }
+            self.count += 8;
+        }
+    }
+
+    #[inline(always)]
+    fn drop(&mut self, n: u32) {
+        self.held >>= n & 63;
+        self.count = self.count.wrapping_sub(n);
+    }
+
+    #[inline(always)]
+    fn take(&mut self, n: u32) -> u32 {
+        let v = (self.held & ((1u64 << (n & 63)) - 1)) as u32;
+        self.drop(n);
+        v
+    }
+
+    /// Whether more bits were used than the input has.
+    fn overrun(&self) -> bool {
+        self.past > (self.count / 8) as usize
+    }
+
+    /// The bytes of input that were used, with the current byte.
+    fn used(&self) -> usize {
+        (self.at + self.past).saturating_sub((self.count / 8) as usize).min(self.from.len())
+    }
+
+    /// Goes to the next whole byte, and gives back the bytes that are held.
+    fn align(&mut self) {
+        self.at = self.used();
+        self.held = 0;
+        self.count = 0;
+        self.past = 0;
+    }
+}
+
+struct Tables {
+    lengths: Vec<u32>,
+    distances: Vec<u32>,
+}
+
+/// Reads the code lengths of a dynamic block.
+fn read_tables(bits: &mut Bits, tables: &mut Tables) -> bool {
+    bits.fill();
+    let literals = bits.take(5) as usize + 257;
+    let distances = bits.take(5) as usize + 1;
+    let metas = bits.take(4) as usize + 4;
+    if literals > 286 || distances > 30 {
+        return false;
+    }
+    let mut lens = [0u8; 19];
+    for i in 0..metas {
+        bits.fill();
+        lens[ORDER[i] as usize] = bits.take(3) as u8;
+    }
+    let mut meta: Vec<u32> = Vec::new();
+    if !build(Alphabet::Meta, &lens, 7, &mut meta) {
+        return false;
+    }
+    let mut all = [0u8; 316];
+    let total = literals + distances;
+    let mut n = 0usize;
+    while n < total {
+        bits.fill();
+        let e = meta[(bits.held & 127) as usize];
+        bits.drop(e & 0xFF);
+        let symbol = ((e >> 16) & 0xFFF) as u8;
+        if symbol < 16 {
+            all[n] = symbol;
+            n += 1;
+            continue;
+        }
+        let (value, times) = match symbol {
+            16 => {
+                if n == 0 {
+                    return false;
+                }
+                (all[n - 1], 3 + bits.take(2) as usize)
+            }
+            17 => (0, 3 + bits.take(3) as usize),
+            _ => (0, 11 + bits.take(7) as usize),
+        };
+        if n + times > total {
+            return false;
+        }
+        for x in all[n..n + times].iter_mut() {
+            *x = value;
+        }
+        n += times;
+    }
+    if bits.overrun() || all[256] == 0 {
+        return false;
+    }
+    build(Alphabet::Lengths, &all[..literals], LEN_ROOT, &mut tables.lengths)
+        && build(Alphabet::Distances, &all[literals..total], DIST_ROOT, &mut tables.distances)
+}
+
+fn fixed_tables(tables: &mut Tables) -> bool {
+    let mut lens = [8u8; 288];
+    for x in lens[144..256].iter_mut() {
+        *x = 9;
+    }
+    for x in lens[256..280].iter_mut() {
+        *x = 7;
+    }
+    build(Alphabet::Lengths, &lens, LEN_ROOT, &mut tables.lengths)
+        && build(Alphabet::Distances, &[5u8; 32], DIST_ROOT, &mut tables.distances)
+}
+
+/// The output so far. `data` is longer than `len`, and grows ahead of it.
+struct Output {
+    data: Vec<u8>,
+    len: usize,
+    limit: usize,
+}
+
+impl Output {
+    /// Makes room for at least 512 more bytes, or up to the limit.
+    fn grow(&mut self) {
+        let want = (self.data.len() * 2).max(64 * 1024).min(self.limit);
+        if want > self.data.len() {
+            self.data.resize(want, 0);
+        }
+    }
+
+    /// Repeats `n` bytes from `back` bytes ago. Both were checked.
+    #[inline(always)]
+    fn repeat(&mut self, back: usize, n: usize) {
+        let from = self.len - back;
+        if back >= n + 16 && self.data.len() - self.len >= n + 16 {
+            // Whole blocks, past the end of the copy, are faster than a call for its length.
+            let (old, new) = self.data.split_at_mut(self.len);
+            let mut done = 0usize;
+            while done < n {
+                let mut block = [0u8; 16];
+                block.copy_from_slice(&old[from + done..from + done + 16]);
+                new[done..done + 16].copy_from_slice(&block);
+                done += 16;
+            }
+        } else if back >= n {
+            self.data.copy_within(from..from + n, self.len);
+        } else if back == 1 {
+            let x = self.data[from];
+            for y in self.data[self.len..self.len + n].iter_mut() {
+                *y = x;
+            }
+        } else {
+            // The part that can be copied doubles each time.
+            let mut done = 0usize;
+            while done < n {
+                let step = (back + done).min(n - done);
+                self.data.copy_within(from..from + step, self.len + done);
+                done += step;
+            }
+        }
+        self.len += n;
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Block {
+    Done,
+    /// The output has reached its limit.
+    Full,
+    Broken,
+}
+
+/// Decodes the codes of one block.
+fn codes(bits: &mut Bits, tables: &Tables, out: &mut Output) -> Block {
+    let lengths = tables.lengths.as_slice();
+    let distances = tables.distances.as_slice();
+    loop {
+        if out.data.len() - out.len < 260 {
+            out.grow();
+        }
+        bits.fill();
+        if bits.past > 8 {
+            return Block::Broken;
+        }
+        let mut e = lengths[(bits.held & ((1 << LEN_ROOT) - 1)) as usize];
+        // Two short literals fit in one fill, with the longest copy after them.
+        if e & KIND == LITERAL && out.len < out.data.len() {
+            bits.drop(e & 0xFF);
+            out.data[out.len] = (e >> 16) as u8;
+            out.len += 1;
+            e = lengths[(bits.held & ((1 << LEN_ROOT) - 1)) as usize];
+            if e & KIND == LITERAL && out.len < out.data.len() {
+                bits.drop(e & 0xFF);
+                out.data[out.len] = (e >> 16) as u8;
+                out.len += 1;
+                continue;
+            }
+            bits.fill();
+        }
+        if e & KIND == NEXT {
+            bits.drop(LEN_ROOT);
+            let start = ((e >> 16) & 0xFFF) as usize;
+            e = lengths[start + (bits.held & ((1u64 << ((e >> 8) & 15)) - 1)) as usize];
+        }
+        bits.drop(e & 0xFF);
+        match e & KIND {
+            LITERAL => {
+                if out.len >= out.data.len() {
+                    return Block::Full;
+                }
+                out.data[out.len] = (e >> 16) as u8;
+                out.len += 1;
+            }
+            COPY => {
+                let n = ((e >> 16) & 0xFFF) as usize + bits.take((e >> 8) & 0xFF) as usize;
+                let mut d = distances[(bits.held & ((1 << DIST_ROOT) - 1)) as usize];
+                if d & NEXT != 0 {
+                    bits.drop(DIST_ROOT);
+                    let start = ((d >> 16) & 0xFFF) as usize;
+                    d = distances[start + (bits.held & ((1u64 << ((d >> 8) & 15)) - 1)) as usize];
+                }
+                if d == 0 {
+                    return Block::Broken;
+                }
+                bits.drop(d & 0xFF);
+                let back = (d >> 16) as usize + bits.take((d >> 8) & 0xFF) as usize;
+                if back > out.len {
+                    return Block::Broken;
+                }
+                let room = out.data.len() - out.len;
+                if n > room {
+                    out.repeat(back, room);
+                    return Block::Full;
+                }
+                out.repeat(back, n);
+            }
+            END => return if bits.overrun() { Block::Broken } else { Block::Done },
+            _ => return Block::Broken,
+        }
+    }
+}
+
+/// A copy of the next bytes of the input, as they are.
+fn stored(bits: &mut Bits, out: &mut Output) -> Block {
+    if bits.overrun() {
+        return Block::Broken;
+    }
+    bits.align();
+    let head = match bits.from.get(bits.at..bits.at + 4) {
+        Some(h) => h,
+        None => return Block::Broken,
+    };
+    let n = (head[0] as usize) | ((head[1] as usize) << 8);
+    let check = (head[2] as usize) | ((head[3] as usize) << 8);
+    if n ^ check != 0xFFFF {
+        return Block::Broken;
+    }
+    bits.at += 4;
+    let from = bits.from;
+    let bytes = match from.get(bits.at..bits.at + n) {
+        Some(b) => b,
+        None => return Block::Broken,
+    };
+    let take = n.min(out.limit - out.len);
+    while out.data.len() < out.len + take {
+        out.grow();
+    }
+    out.data[out.len..out.len + take].copy_from_slice(&bytes[..take]);
+    out.len += take;
+    bits.at += take;
+    if take < n { Block::Full } else { Block::Done }
+}
+
+/// Decodes blocks up to the last one, or to the limit. The last value says whether the
+/// stream has ended.
+fn run(input: &[u8], limit: usize) -> Option<(Vec<u8>, usize, bool)> {
+    let mut bits = Bits::new(input);
+    let mut out = Output { data: Vec::new(), len: 0, limit };
+    let mut tables = Tables { lengths: Vec::new(), distances: Vec::new() };
+    let mut ended = false;
+    while !ended {
+        bits.fill();
+        let last = bits.take(1) == 1;
+        let state = match bits.take(2) {
+            0 => stored(&mut bits, &mut out),
+            1 => {
+                if !fixed_tables(&mut tables) {
+                    return None;
+                }
+                codes(&mut bits, &tables, &mut out)
+            }
+            2 => {
+                if !read_tables(&mut bits, &mut tables) {
+                    return None;
+                }
+                codes(&mut bits, &tables, &mut out)
+            }
+            _ => return None,
+        };
+        match state {
+            Block::Broken => return None,
+            Block::Full => {
+                if bits.overrun() {
+                    return None;
+                }
+                break;
+            }
+            Block::Done => ended = last,
+        }
+    }
+    out.data.truncate(out.len);
+    Some((out.data, bits.used(), ended))
+}
 
 /// Inflates a raw DEFLATE stream from the start of `input`. Stops at `limit` bytes of
 /// output. Returns the output and how many bytes of input the stream took, or `None`
 /// if the stream is broken.
-pub fn inflate(_input: &[u8], _limit: usize) -> Option<(Vec<u8>, usize)> {
-    None
+pub fn inflate(input: &[u8], limit: usize) -> Option<(Vec<u8>, usize)> {
+    run(input, limit).map(|(data, used, _)| (data, used))
 }
 
-/// Inflates a zlib stream, and checks its header and Adler-32.
-pub fn zlib(_input: &[u8], _limit: usize) -> Option<(Vec<u8>, usize)> {
-    None
+/// Inflates a zlib stream, and checks its header and Adler-32. If the output reaches the
+/// limit before the stream ends, there is no checksum to check.
+pub fn zlib(input: &[u8], limit: usize) -> Option<(Vec<u8>, usize)> {
+    if !zlib_head(input) {
+        return None;
+    }
+    let (data, used, ended) = run(&input[2..], limit)?;
+    if !ended {
+        return Some((data, used + 2));
+    }
+    let sum = input.get(used + 2..used + 6)?;
+    let sum = ((sum[0] as u32) << 24) | ((sum[1] as u32) << 16) | ((sum[2] as u32) << 8) | (sum[3] as u32);
+    if adler32(1, &data) == sum { Some((data, used + 6)) } else { None }
+}
+
+/// Whether two bytes start a zlib stream without a preset dictionary.
+pub fn zlib_head(b: &[u8]) -> bool {
+    b.len() >= 2
+        && b[0] & 0x0F == 8
+        && b[0] >> 4 <= 7
+        && b[1] & 0x20 == 0
+        && ((b[0] as u32) * 256 + b[1] as u32) % 31 == 0
+}
+
+/// Continues an Adler-32 over more bytes. Start with 1.
+pub fn adler32(sum: u32, data: &[u8]) -> u32 {
+    let mut a = sum & 0xFFFF;
+    let mut b = sum >> 16;
+    // The largest count of bytes for which `b` can't overflow.
+    for part in data.chunks(5552) {
+        let mut fours = part.chunks_exact(4);
+        for x in fours.by_ref() {
+            let (p, q, r, s) = (x[0] as u32, x[1] as u32, x[2] as u32, x[3] as u32);
+            b += 4 * a + 4 * p + 3 * q + 2 * r + s;
+            a += p + q + r + s;
+        }
+        for x in fours.remainder() {
+            a += *x as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{adler32, inflate, zlib};
+
+    fn hex(s: &str) -> Vec<u8> {
+        let d = |c: u8| if c >= b'a' { c - b'a' + 10 } else { c - b'0' };
+        s.as_bytes().chunks(2).map(|p| d(p[0]) * 16 + d(p[1])).collect()
+    }
+
+    fn next(x: &mut u32) -> u32 {
+        *x = x.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+        *x
+    }
+
+    /// Words in an order that python's zlib was given too.
+    fn text(n: usize) -> Vec<u8> {
+        let words = ["photo ", "disk ", "sector ", "lost ", "found ", "byte ", "the ", "and "];
+        let mut x = 1u32;
+        let mut out: Vec<u8> = Vec::new();
+        while out.len() < n {
+            out.extend_from_slice(words[(next(&mut x) >> 16) as usize & 7].as_bytes());
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// Letters with Fibonacci counts, which need codes longer than the root table.
+    fn skewed() -> Vec<u8> {
+        let mut left = vec![1usize, 1];
+        while left.len() < 15 {
+            left.push(left[left.len() - 1] + left[left.len() - 2]);
+        }
+        let mut total: usize = left.iter().sum();
+        let mut x = 7u32;
+        let mut out = Vec::new();
+        while total > 0 {
+            let mut k = (next(&mut x) >> 8) as usize % total;
+            for (i, c) in left.iter_mut().enumerate() {
+                if k < *c {
+                    *c -= 1;
+                    out.push(65 + i as u8);
+                    break;
+                }
+                k -= *c;
+            }
+            total -= 1;
+        }
+        out
+    }
+
+    // Made with python3's zlib: Z_FIXED, level 9, and Z_HUFFMAN_ONLY.
+    const FIXED: &str = "2b4a4dce2f4b2dd2512882305253e0ccccbc7400";
+    const DYNAMIC: &str = "6d934112c3200845afe2d56863279d766aa7d2456fdf08881fcd4262087c1e6278cf898fb5ddeb233d4b6530355fb97c747f\
+         2bdfd72691971fe744c78bbad44a3a2d1b3675536afebe9adbe3ecfb7b2f5c50d1fc2d76c1120e89c234b5ce48088dd9f658\
+         f231a6d33ba63787d20ea7325249cca462afe320db825e25a797f391a8a85aa9e230500eb6f2095a4112a0c4d35d0eb543a0\
+         6f9ec42ae303d7ea61a440054203b8570cad3bcbc9ed80b6d541f12a8ede833ed05008a5705ef3f94e665c4547c4b9b58568\
+         d0c2f497599d3f";
+    const SKEWED: &str = "05c1814104410c03b1da80ffbbddc49ee9bf1ba4158316b12debd5b5bb60959c252862b782bd5885d12019f1ebb7bc154505\
+         b3018aa37240d5558bd65dfbaa2569c42dc66555342858d514aca07bc177a555458a2a4a91e17104e62518ed56ac5a0c9cac\
+         a0a6c1a2d1018d2eae0ce29da4acf74eb450557110a4b49846a01af02a649d9b9d8930294aafa698c5576b7a55f1c383b2cd\
+         c1d12e5e252be8b2515b8fa2e28dd6db6b289062055314ad8286a3b04e5cac6ee03aeda9eb776ab17af0b6def95a2b4215fc\
+         d93295a0b24c6315e8b618548365a946018f1c155e0ba1d34577e3ad8ec661d4b62b9689b8741a97f516acaee26aac718b6b\
+         ab2016154faf8f625d8c8af604a3a8d6a676b1446b51d4d90185316c89d5a45d8d11191b2d2a16abe92b5259154196b3ad41\
+         b71724a6361ab7ed568d18d41a5a870a54c589508884abbad12d54dfa7e26f14645d115b8de9aa5e85be6a48787591aa152d\
+         545395a64762a32d76a9b5293d1744e5d2d16d4554ff8c94030069cfe2b814f4560b8fb660a9ce82dc14ae895562446352b7\
+         4e9c6e15812e0fe88a1880186330daaa5a11b54188d68e501b9fdac51ac822aa522307473a8da50da21e1d11d52bf6e32346\
+         2b1065951b144e63bfeddcd97770453482b1a0aa1a714542b1301d3f1d26ad587d0db78a60fa676fc762074091c662216834\
+         066bba0655d1d6b2eab66f7136da76312b8ad053545d6b8c8ada68431a10918205908878d58edd4570fe01";
+    const ZEROS: &str = "78daedc1a10100000803a01dab75ff479f300209000000000000000000000000000000000000000000000000000000000000\
+         00000000000000000000000000000000000000000000000000000000000000000000000000f06d3b0713f10138";
+
+    #[test]
+    fn fixed_dynamic_and_stored() {
+        let b = hex(FIXED);
+        assert_eq!(inflate(&b, 1000), Some((b"recover, recovered, recovering".to_vec(), b.len())));
+        let mut b = hex(DYNAMIC);
+        let len = b.len();
+        b.extend_from_slice(&[0xFF; 20]);
+        assert_eq!(inflate(&b, 1000), Some((text(900), len)));
+        let b = hex(SKEWED);
+        assert_eq!(inflate(&b, 100_000), Some((skewed(), b.len())));
+        // Two stored blocks, the first of them empty.
+        let b = [0, 0, 0, 0xFF, 0xFF, 1, 3, 0, 0xFC, 0xFF, 7, 8, 9, 99];
+        assert_eq!(inflate(&b, 100), Some((vec![7, 8, 9], 13)));
+    }
+
+    #[test]
+    fn stops_at_the_limit() {
+        let whole = text(900);
+        let b = hex(DYNAMIC);
+        for limit in [0, 1, 7, 300, 899, 900] {
+            assert_eq!(inflate(&b, limit).unwrap().0, whole[..limit]);
+        }
+        assert_eq!(inflate(&[1, 3, 0, 0xFC, 0xFF, 7, 8, 9], 2), Some((vec![7, 8], 7)));
+        assert_eq!(zlib(&hex(ZEROS), 65_000).unwrap().0, vec![0u8; 65_000]);
+    }
+
+    #[test]
+    fn checks_zlib() {
+        let mut b = hex(ZEROS);
+        let mut want = vec![0u8; 70_000];
+        want.extend_from_slice(b"end");
+        assert_eq!(zlib(&b, 1 << 20), Some((want, b.len())));
+        let last = b.len() - 1;
+        b[last] ^= 1;
+        assert_eq!(zlib(&b, 1 << 20), None);
+        b[last] ^= 1;
+        b[0] = 0x79;
+        assert_eq!(zlib(&b, 1 << 20), None);
+        assert_eq!(adler32(adler32(1, b"Wiki"), b"pedia"), 0x11E6_0398);
+    }
+
+    #[test]
+    fn broken_streams_give_nothing() {
+        // Cut anywhere, a stream has no end.
+        for from in [hex(FIXED), hex(DYNAMIC), hex(SKEWED)] {
+            for n in 0..from.len() {
+                assert!(inflate(&from[..n], 100_000).is_none(), "cut at {}", n);
+            }
+        }
+        // Distances before the start, reserved blocks and stored lengths that don't fit.
+        assert_eq!(inflate(&[0x07], 100), None);
+        assert_eq!(inflate(&[1, 3, 0, 0xFC, 0xFE, 7, 8, 9], 100), None);
+        let mut x = 99u32;
+        for _ in 0..4_000 {
+            let noise: Vec<u8> = (0..64).map(|_| (next(&mut x) >> 16) as u8).collect();
+            let _ = inflate(&noise, 5000);
+            let mut b = hex(DYNAMIC);
+            let at = (next(&mut x) >> 8) as usize % b.len();
+            b[at] ^= 1 << ((next(&mut x) >> 16) & 7);
+            let _ = inflate(&b, 5000);
+        }
+    }
 }
