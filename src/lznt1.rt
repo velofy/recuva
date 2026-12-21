@@ -6,9 +6,10 @@
 //! two bytes with a distance and a length. How many of their bits are the distance depends
 //! on how much of the chunk is already out.
 
+use crate::content;
 use crate::disk::Source;
-use crate::kernel::le16;
-use crate::model::Found;
+use crate::kernel::{fit, le16};
+use crate::model::{push_run, Found, Run};
 
 /// What a chunk decodes to.
 const CHUNK: usize = 4096;
@@ -111,16 +112,125 @@ fn chunk(from: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-/// Reads a compressed file. `unit` is the size of a compression unit in bytes.
-pub fn read(_src: &dyn Source, _file: &Found, _unit: u32, _off: u64, buf: &mut [u8]) {
-    for x in buf.iter_mut() {
+/// The largest compression unit that `read` accepts. NTFS uses 64 KB at most.
+const MAX_UNIT: u64 = 4 * 1024 * 1024;
+
+/// What a compression unit has on the disk.
+struct Unit {
+    /// Its runs up to the first hole. They hold the compressed stream, or the plain bytes.
+    runs: Vec<Run>,
+    stored: u64,
+    /// Whether a hole ends it: then it is compressed, or zeros if nothing is stored.
+    holed: bool,
+}
+
+/// Walks a file's runs, one compression unit after another.
+struct Walk<'a> {
+    runs: &'a [Run],
+    /// The run that has the last unit's first byte, and where that run starts in the file.
+    index: usize,
+    start: u64,
+}
+
+impl<'a> Walk<'a> {
+    /// The unit of `len` bytes at `at`, which can't be before the last one.
+    fn unit(&mut self, at: u64, len: u64) -> Unit {
+        while self.index < self.runs.len() {
+            let end = self.start.saturating_add(self.runs[self.index].len);
+            if end > at {
+                break;
+            }
+            self.start = end;
+            self.index += 1;
+        }
+        let mut out = Unit { runs: Vec::new(), stored: 0, holed: false };
+        let mut start = self.start;
+        let stop = at.saturating_add(len);
+        for run in self.runs[self.index..].iter() {
+            if start >= stop {
+                break;
+            }
+            if run.is_hole() {
+                out.holed = true;
+                break;
+            }
+            let end = start.saturating_add(run.len);
+            let from = start.max(at);
+            let n = end.min(stop).saturating_sub(from);
+            push_run(&mut out.runs, Run::new(run.off.saturating_add(from - start), n));
+            out.stored = out.stored.saturating_add(n);
+            start = end;
+        }
+        out
+    }
+}
+
+/// Reads the runs in order into `out`, from `skip` bytes after their start. What they don't
+/// reach becomes zeros.
+fn gather(src: &dyn Source, runs: &[Run], mut skip: u64, out: &mut [u8]) {
+    let mut done = 0usize;
+    for run in runs.iter() {
+        if done == out.len() {
+            return;
+        }
+        if skip >= run.len {
+            skip -= run.len;
+            continue;
+        }
+        let n = fit(skip, (out.len() - done) as u64, run.len) as usize;
+        src.read_at(run.off.saturating_add(skip), &mut out[done..done + n]);
+        done += n;
+        skip = 0;
+    }
+    for x in out[done..].iter_mut() {
         *x = 0;
+    }
+}
+
+/// Reads a compressed file. `unit` is the size of a compression unit in bytes.
+///
+/// A unit whose clusters are all there is stored as it is. One that ends in a hole is
+/// compressed, and one that is a hole is zeros.
+pub fn read(src: &dyn Source, file: &Found, unit: u32, off: u64, buf: &mut [u8]) {
+    let unit = unit as u64;
+    if unit < 512 || unit > MAX_UNIT {
+        content::stored(src, file, off, buf);
+        return;
+    }
+    let mut walk = Walk { runs: &file.runs, index: 0, start: 0 };
+    let mut packed: Vec<u8> = Vec::new();
+    let mut plain: Vec<u8> = Vec::new();
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = off.saturating_add(done as u64);
+        let skip = at % unit;
+        let n = (unit - skip).min((buf.len() - done) as u64) as usize;
+        let part = &mut buf[done..done + n];
+        done += n;
+        let here = walk.unit(at - skip, unit);
+        // The last unit can end with the file.
+        let whole = unit.min(file.size.saturating_sub(at - skip));
+        if !here.holed && here.stored >= whole {
+            gather(src, &here.runs, skip, part);
+            continue;
+        }
+        packed.resize(here.stored as usize, 0);
+        gather(src, &here.runs, 0, &mut packed);
+        if skip == 0 {
+            decode(&packed, part);
+        } else {
+            plain.resize(skip as usize + n, 0);
+            decode(&packed, &mut plain);
+            part.copy_from_slice(&plain[skip as usize..]);
+        }
     }
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Codec, FsKind, Origin};
 
     /// A plain greedy encoder, to test the decoder with.
     pub fn encode(from: &[u8]) -> Vec<u8> {
@@ -241,5 +351,73 @@ pub mod tests {
         decode(&[], &mut out);
         decode(&[0xFF], &mut out);
         assert!(out.iter().all(|x| *x == 0));
+    }
+
+    const UNIT: usize = 65536;
+
+    /// Stores data as NTFS does, with its units apart on the disk.
+    fn store(data: &[u8]) -> (Memory, Found) {
+        let mut disk = vec![0xEEu8; 8192];
+        let mut file = Found::new("a.txt".to_string(), String::new(), data.len() as u64, FsKind::Ntfs, Origin::Live);
+        file.codec = Codec::NtfsLz { unit: UNIT as u32 };
+        for unit in data.chunks(UNIT) {
+            if unit.iter().all(|x| *x == 0) {
+                push_run(&mut file.runs, Run::hole(UNIT as u64));
+                continue;
+            }
+            let packed = encode(unit);
+            let (bytes, len) = if packed.len() + 4096 <= UNIT {
+                (packed.clone(), packed.len().div_ceil(4096) * 4096)
+            } else {
+                (unit.to_vec(), UNIT)
+            };
+            // Two pieces, to have a run that ends inside the stream.
+            let half = (len / 8192) * 4096;
+            for (from, to) in [(0, half), (half, len)] {
+                push_run(&mut file.runs, Run::new(disk.len() as u64, (to - from) as u64));
+                for i in from..to {
+                    disk.push(if i < bytes.len() { bytes[i] } else { 0 });
+                }
+                disk.extend_from_slice(&[0xEE; 4096]);
+            }
+            push_run(&mut file.runs, Run::hole((UNIT - len) as u64));
+        }
+        (Memory { data: disk }, file)
+    }
+
+    #[test]
+    fn units() {
+        let mut data = b"0123456789 all work and no play. ".repeat(5000);
+        data.truncate(2 * UNIT);
+        data.extend_from_slice(&noise(UNIT, 3));
+        data.extend_from_slice(&vec![0u8; UNIT]);
+        data.extend_from_slice(&b"the end ".repeat(300));
+        let (disk, file) = store(&data);
+        assert!(file.runs.iter().any(|r| r.is_hole()));
+        let mut out = vec![1u8; data.len()];
+        assert_eq!(content::read(&disk, &file, 0, &mut out), data.len());
+        assert!(out == data);
+        for (at, len) in [(1, 10), (4095, 3), (UNIT - 1, 2), (UNIT + 9000, 2 * UNIT), (3 * UNIT - 5, UNIT + 10)] {
+            let mut out = vec![1u8; len];
+            assert_eq!(content::read(&disk, &file, at as u64, &mut out), len);
+            assert!(out == data[at..at + len], "{} {}", at, len);
+        }
+    }
+
+    #[test]
+    fn odd_runs_never_panic() {
+        let (disk, mut file) = store(&b"some words ".repeat(20000));
+        let runs = file.runs.clone();
+        let mut out = vec![0u8; 300_000];
+        for (i, unit) in [0u32, 511, 4096, 65536, 1 << 22, 1 << 23, u32::MAX].iter().enumerate() {
+            file.size = u64::MAX;
+            file.runs = runs[i.min(runs.len())..].to_vec();
+            file.runs.push(Run::new(u64::MAX - 5, u64::MAX));
+            file.runs.push(Run::hole(u64::MAX));
+            for off in [0, 65535, u64::MAX - 1000, 1 << 40] {
+                file.codec = Codec::NtfsLz { unit: *unit };
+                content::read(&disk, &file, off, &mut out);
+            }
+        }
     }
 }
