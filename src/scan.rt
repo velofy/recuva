@@ -155,6 +155,10 @@ impl Session {
     pub fn count(&self) -> usize {
         self.files.lock().unwrap().len()
     }
+    /// The files from place `from` of the list on. The interface asks for what is new.
+    pub fn since(&self, from: usize) -> Vec<Arc<Found>> {
+        self.files.lock().unwrap().get(from..).unwrap_or(&[]).to_vec()
+    }
     pub fn volumes(&self) -> Vec<Volume> {
         self.volumes.lock().unwrap().clone()
     }
