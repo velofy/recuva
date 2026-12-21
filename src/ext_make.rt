@@ -1,8 +1,10 @@
 //! Builds small ext volumes in memory, for the tests of the modules that read them.
 
+use crate::disk::{Memory, Source};
 use crate::ext_crc::{crc16, Crc};
 use crate::ext_sb::tests::{put16, put32, small};
 use crate::ext_sb::RO_METADATA_CSUM;
+use crate::model::{Found, Sink};
 
 /// Bytes in a block, and blocks in a group.
 pub const BLOCK: usize = 1024;
@@ -45,6 +47,49 @@ impl Maker {
         put32(&mut self.data, block * BLOCK + index * 4, x);
     }
 
+    /// Where an inode is.
+    pub fn place(&self, ino: u32) -> usize {
+        let group = (ino as usize - 1) / 64;
+        let table = 1 + group * GROUP + if group < 2 { 4 } else { 2 };
+        table * BLOCK + (ino as usize - 1) % 64 * self.inode_size
+    }
+
+    /// Writes an inode with a block map of pointers.
+    pub fn inode(&mut self, ino: u32, mode: u16, links: u16, size: usize, map: &[u32]) {
+        let at = self.place(ino);
+        let raw = &mut self.data[at..at + 128];
+        raw.fill(0);
+        put16(raw, 0, mode);
+        put16(raw, 26, links);
+        put32(raw, 4, size as u32);
+        put32(raw, 16, 1_700_000_000);
+        put32(raw, 100, ino * 7);
+        for (i, p) in map.iter().enumerate() {
+            put32(raw, 40 + i * 4, *p);
+        }
+    }
+
+    pub fn block(&mut self, block: u32, data: &[u8]) {
+        let at = block as usize * BLOCK;
+        self.data[at..at + data.len()].copy_from_slice(data);
+    }
+
+    /// Writes a file of up to 12 blocks in a row.
+    pub fn file(&mut self, ino: u32, block: u32, data: &[u8]) {
+        let count = data.len().div_ceil(BLOCK) as u32;
+        let map: Vec<u32> = (block..block + count).collect();
+        self.inode(ino, 0o100644, 1, data.len(), &map);
+        self.block(block, data);
+    }
+
+    /// Writes a folder of one block.
+    pub fn folder(&mut self, ino: u32, parent: u32, block: u32, list: &[(u32, u8, &str)]) {
+        let mut all = vec![(ino, 2u8, "."), (parent, 2, "..")];
+        all.extend_from_slice(list);
+        self.inode(ino, 0o40755, 2, BLOCK, &[block]);
+        self.block(block, &dirents(&all));
+    }
+
     /// Sets a feature that sums metadata, and sums the descriptors.
     pub fn checksums(&mut self, feature: u32) {
         for g in 0..2usize {
@@ -73,6 +118,43 @@ impl Maker {
             }
         }
     }
+}
+
+/// Keeps what a scan reports.
+pub struct Catch {
+    pub files: Vec<Found>,
+}
+
+impl Catch {
+    /// Runs the scan of a volume.
+    pub fn scan(data: &[u8]) -> Vec<Found> {
+        let src = Memory { data: data.to_vec() };
+        let vol = crate::ext::probe(&src, 0, src.size()).unwrap();
+        let mut sink = Catch { files: Vec::new() };
+        crate::ext::scan(&src, &vol, &mut sink);
+        sink.files
+    }
+}
+
+impl Sink for Catch {
+    fn emit(&mut self, file: Found) {
+        self.files.push(file);
+    }
+    fn progress(&mut self, _done: u64, _total: u64) {}
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn note(&mut self, _text: String) {}
+}
+
+/// `folder/name origin` of each file, sorted.
+pub fn paths(files: &[Found]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in files.iter() {
+        out.push(format!("{}/{} {}", f.path, f.name, f.origin.name()));
+    }
+    out.sort();
+    out
 }
 
 /// A directory block with these entries: inode, type and name. The last one takes the rest.

@@ -1,7 +1,10 @@
 //! ext2, ext3 and ext4, and what their journal remembers.
 
 use crate::disk::{read_vec, Source};
+use crate::ext_fs::Fs;
+use crate::ext_map::Budget;
 use crate::ext_sb::{self, Super};
+use crate::ext_scan::State;
 use crate::kernel::{le16, u8_at};
 use crate::model::{FsKind, Hint, Hints, Sink, Volume};
 
@@ -40,7 +43,15 @@ fn volume(sb: &Super, base: u64) -> Volume {
 }
 
 /// Reports every live and deleted file that the volume's own records describe.
-pub fn scan(_src: &dyn Source, _vol: &Volume, _sink: &mut dyn Sink) {}
+pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
+    let fs = match Fs::open(src, vol.base, vol.len) {
+        Some(fs) => fs,
+        None => return,
+    };
+    let mut budget = Budget::new();
+    let mut state = State::read(&fs, &mut budget, sink);
+    state.report(&fs, &mut budget, sink);
+}
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.

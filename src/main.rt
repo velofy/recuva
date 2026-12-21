@@ -25,6 +25,7 @@ mod ext_inode;
 mod ext_make;
 mod ext_map;
 mod ext_sb;
+mod ext_scan;
 mod fat;
 mod fat_boot;
 mod fat_dir;

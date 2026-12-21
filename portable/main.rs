@@ -45,6 +45,8 @@ mod ext_make;
 mod ext_map;
 #[path = "../src/ext_sb.rt"]
 mod ext_sb;
+#[path = "../src/ext_scan.rt"]
+mod ext_scan;
 #[path = "../src/fat.rt"]
 mod fat;
 #[path = "../src/fat_boot.rt"]
