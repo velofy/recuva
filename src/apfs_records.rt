@@ -1,0 +1,362 @@
+//! The records of an APFS file system tree: inodes, names, extents and attributes.
+
+use crate::apfs_node::{header, Node};
+use crate::kernel::{le16, le64, u8_at};
+use crate::text;
+
+const TYPE_INODE: u64 = 3;
+const TYPE_XATTR: u64 = 4;
+const TYPE_EXTENT: u64 = 8;
+const TYPE_NAME: u64 = 9;
+const ID: u64 = 0x0FFF_FFFF_FFFF_FFFF;
+
+const FIELD_NAME: u8 = 4;
+const FIELD_STREAM: u8 = 8;
+
+/// The ids of the root folder and of the folder for files that are deleted while open.
+pub const ROOT: u64 = 2;
+pub const PRIVATE: u64 = 3;
+
+const CLONED: u64 = 0x10 | 0x400;
+
+#[derive(Clone, Debug)]
+pub struct Inode {
+    pub id: u64,
+    pub xid: u64,
+    pub parent: u64,
+    /// The id that its extents are stored under. Not its own if it is a clone.
+    pub stream: u64,
+    pub size: u64,
+    pub created: u64,
+    pub modified: u64,
+    pub flags: u64,
+    pub mode: u16,
+    pub name: String,
+}
+
+impl Inode {
+    pub fn is_file(&self) -> bool {
+        self.mode & 0xF000 == 0x8000
+    }
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0xF000 == 0x4000
+    }
+    /// Whether it shares blocks with a copy, or has done so.
+    pub fn cloned(&self) -> bool {
+        self.flags & CLONED != 0
+    }
+}
+
+/// A name in a folder.
+#[derive(Clone, Debug)]
+pub struct Name {
+    pub file: u64,
+    pub xid: u64,
+    pub parent: u64,
+    pub name: String,
+}
+
+/// A part of a stream. Block 0 is a hole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Extent {
+    pub stream: u64,
+    pub at: u64,
+    pub len: u64,
+    pub block: u64,
+    pub xid: u64,
+}
+
+/// An extended attribute. Its value is in the record or in a stream of its own.
+#[derive(Clone, Debug)]
+pub struct Attr {
+    pub file: u64,
+    pub xid: u64,
+    pub name: String,
+    pub value: Vec<u8>,
+    pub stream: u64,
+    pub size: u64,
+}
+
+/// Records from any number of leaves.
+#[derive(Clone, Debug, Default)]
+pub struct Records {
+    pub inodes: Vec<Inode>,
+    pub names: Vec<Name>,
+    pub extents: Vec<Extent>,
+    pub attrs: Vec<Attr>,
+}
+
+impl Records {
+    pub fn new() -> Records {
+        Records::default()
+    }
+
+    /// Adds what a leaf of a file system tree has.
+    pub fn add(&mut self, leaf: &[u8]) {
+        let xid = header(leaf).xid;
+        let node = match Node::open(leaf) {
+            Some(n) if n.leaf => n,
+            _ => return,
+        };
+        for i in 0..node.count {
+            let (key, value) = match node.entry(i, 0) {
+                Some(e) => e,
+                None => continue,
+            };
+            let id = le64(key, 0) & ID;
+            match le64(key, 0) >> 60 {
+                TYPE_INODE => self.inode(id, xid, value),
+                TYPE_XATTR => self.attr(id, xid, key, value),
+                TYPE_EXTENT if value.len() >= 16 => {
+                    let len = le64(value, 0) & 0x00FF_FFFF_FFFF_FFFF;
+                    self.extents.push(Extent { stream: id, at: le64(key, 8), len, block: le64(value, 8), xid });
+                }
+                TYPE_NAME if value.len() >= 18 => {
+                    let name = entry_name(key);
+                    if !name.is_empty() {
+                        self.names.push(Name { file: le64(value, 0), xid, parent: id, name });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn inode(&mut self, id: u64, xid: u64, value: &[u8]) {
+        if value.len() < 92 {
+            return;
+        }
+        let mut out = Inode {
+            id,
+            xid,
+            parent: le64(value, 0),
+            stream: le64(value, 8),
+            size: 0,
+            created: le64(value, 16),
+            modified: le64(value, 24),
+            flags: le64(value, 48),
+            mode: le16(value, 80),
+            name: String::new(),
+        };
+        fields(value, 92, &mut |kind: u8, data: &[u8]| match kind {
+            FIELD_NAME => out.name = c_string(data),
+            FIELD_STREAM => out.size = le64(data, 0),
+            _ => {}
+        });
+        self.inodes.push(out);
+    }
+
+    fn attr(&mut self, file: u64, xid: u64, key: &[u8], value: &[u8]) {
+        let flags = le16(value, 0);
+        let len = le16(value, 2) as usize;
+        let name = c_string(key.get(10..).unwrap_or(&[]));
+        let data = value.get(4..).unwrap_or(&[]);
+        if flags & 1 != 0 && data.len() >= 16 {
+            self.attrs.push(Attr { file, xid, name, value: Vec::new(), stream: le64(data, 0), size: le64(data, 8) });
+        } else if flags & 2 != 0 {
+            let data = data.get(..len).unwrap_or(data);
+            self.attrs.push(Attr { file, xid, name, value: data.to_vec(), stream: 0, size: data.len() as u64 });
+        }
+    }
+
+    /// Sorts each kind by id and then newest first, so the lookups below work.
+    pub fn sort(&mut self) {
+        self.inodes.sort_by(|a, b| (a.id, b.xid).cmp(&(b.id, a.xid)));
+        self.names.sort_by(|a, b| (a.file, b.xid).cmp(&(b.file, a.xid)));
+        self.attrs.sort_by(|a, b| (a.file, b.xid).cmp(&(b.file, a.xid)));
+        self.extents.sort_by(|a, b| (a.stream, a.at, b.xid).cmp(&(b.stream, b.at, a.xid)));
+        self.extents.dedup();
+    }
+
+    /// Every version of an inode, newest first.
+    pub fn inodes_of(&self, id: u64) -> &[Inode] {
+        let from = first(self.inodes.len(), &|i: usize| self.inodes[i].id >= id);
+        let to = first(self.inodes.len(), &|i: usize| self.inodes[i].id > id);
+        &self.inodes[from..to]
+    }
+
+    /// Every name of a file, newest first.
+    pub fn names_of(&self, file: u64) -> &[Name] {
+        let from = first(self.names.len(), &|i: usize| self.names[i].file >= file);
+        let to = first(self.names.len(), &|i: usize| self.names[i].file > file);
+        &self.names[from..to]
+    }
+
+    /// Every attribute of a file, newest first.
+    pub fn attrs_of(&self, file: u64) -> &[Attr] {
+        let from = first(self.attrs.len(), &|i: usize| self.attrs[i].file >= file);
+        let to = first(self.attrs.len(), &|i: usize| self.attrs[i].file > file);
+        &self.attrs[from..to]
+    }
+
+    /// Every extent of a stream, in the order of their place in it.
+    pub fn extents_of(&self, stream: u64) -> &[Extent] {
+        let from = first(self.extents.len(), &|i: usize| self.extents[i].stream >= stream);
+        let to = first(self.extents.len(), &|i: usize| self.extents[i].stream > stream);
+        &self.extents[from..to]
+    }
+}
+
+/// The first index that `is` accepts, where it accepts every later one too.
+fn first(len: usize, is: &dyn Fn(usize) -> bool) -> usize {
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if is(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+fn c_string(b: &[u8]) -> String {
+    let len = b.iter().position(|x| *x == 0).unwrap_or(b.len());
+    text::utf8(&b[..len])
+}
+
+/// The name in a folder entry's key. Volumes that ignore case or normalization have a hash
+/// in the key too: then a 32-bit field has the length in its low 10 bits.
+fn entry_name(key: &[u8]) -> String {
+    let plain = le16(key, 8) as usize;
+    if plain + 10 == key.len() && u8_at(key, key.len() - 1) == 0 {
+        return c_string(&key[10..]);
+    }
+    c_string(key.get(12..).unwrap_or(&[]))
+}
+
+/// Passes each extended field that starts at `at` to `each`.
+fn fields(value: &[u8], at: usize, each: &mut dyn FnMut(u8, &[u8])) {
+    let count = le16(value, at) as usize;
+    let mut data = at + 4 + count * 4;
+    for i in 0..count {
+        let head = at + 4 + i * 4;
+        let size = le16(value, head + 2) as usize;
+        let part = match value.get(data..data + size) {
+            Some(p) => p,
+            None => return,
+        };
+        each(u8_at(value, head), part);
+        data += size.div_ceil(8) * 8;
+    }
+}
+
+#[cfg(test)]
+pub mod forge {
+    //! Builds file system records for tests.
+
+    fn key(id: u64, kind: u64) -> Vec<u8> {
+        (id | (kind << 60)).to_le_bytes().to_vec()
+    }
+
+    pub fn inode(id: u64, parent: u64, stream: u64, mode: u16, size: u64, name: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut v = vec![0u8; 92];
+        v[..8].copy_from_slice(&parent.to_le_bytes());
+        v[8..16].copy_from_slice(&stream.to_le_bytes());
+        v[16..24].copy_from_slice(&(1_700_000_000_000_000_000u64 + id).to_le_bytes());
+        v[24..32].copy_from_slice(&(1_700_000_100_000_000_000u64 + id).to_le_bytes());
+        v[80..82].copy_from_slice(&mode.to_le_bytes());
+        let text = name.len() + 1;
+        v.extend_from_slice(&[2, 0, 0, 0, 4, 2, text as u8, 0, 8, 0x20, 40, 0]);
+        v.extend_from_slice(name.as_bytes());
+        v.resize(v.len() + 1 + (8 - text % 8) % 8, 0);
+        v.extend_from_slice(&size.to_le_bytes());
+        v.resize(v.len() + 32, 0);
+        (key(id, 3), v)
+    }
+
+    pub fn name(parent: u64, name: &str, file: u64, dir: bool, hashed: bool) -> (Vec<u8>, Vec<u8>) {
+        let mut k = key(parent, 9);
+        let len = name.len() as u32 + 1;
+        if hashed {
+            k.extend_from_slice(&(len | 0xABCD_E400).to_le_bytes());
+        } else {
+            k.extend_from_slice(&(len as u16).to_le_bytes());
+        }
+        k.extend_from_slice(name.as_bytes());
+        k.push(0);
+        let mut v = file.to_le_bytes().to_vec();
+        v.extend_from_slice(&[0u8; 8]);
+        v.extend_from_slice(&[if dir { 4 } else { 8 }, 0]);
+        (k, v)
+    }
+
+    pub fn extent(stream: u64, at: u64, len: u64, block: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut k = key(stream, 8);
+        k.extend_from_slice(&at.to_le_bytes());
+        let mut v = len.to_le_bytes().to_vec();
+        v.extend_from_slice(&block.to_le_bytes());
+        v.extend_from_slice(&[0u8; 8]);
+        (k, v)
+    }
+
+    pub fn attr(file: u64, name: &str, value: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut k = key(file, 4);
+        k.extend_from_slice(&(name.len() as u16 + 1).to_le_bytes());
+        k.extend_from_slice(name.as_bytes());
+        k.push(0);
+        let mut v = vec![2u8, 0];
+        v.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        v.extend_from_slice(value);
+        (k, v)
+    }
+
+    pub fn attr_stream(file: u64, name: &str, stream: u64, size: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut value = stream.to_le_bytes().to_vec();
+        value.extend_from_slice(&size.to_le_bytes());
+        value.resize(48, 0);
+        let (k, mut v) = attr(file, name, &value);
+        v[0] = 1;
+        (k, v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apfs_node::forge::{node, seal};
+
+    #[test]
+    fn reads_each_kind_of_record() {
+        let entries = vec![
+            forge::inode(20, 2, 20, 0x81A4, 5000, "photo.jpg"),
+            forge::attr(20, "com.apple.decmpfs", b"fpmc"),
+            forge::attr_stream(20, "com.apple.ResourceFork", 21, 300),
+            forge::extent(20, 0, 4096, 77),
+            forge::extent(20, 4096, 4096, 0),
+            forge::name(2, "plain", 22, true, false),
+            forge::name(2, "Überraschung.txt", 20, false, true),
+        ];
+        let mut b = node(&entries, 0, false, false);
+        seal(&mut b, 9, 5, 3, 14);
+        let mut r = Records::new();
+        r.add(&b);
+        r.sort();
+        let i = &r.inodes_of(20)[0];
+        assert_eq!((i.name.as_str(), i.size, i.parent, i.xid), ("photo.jpg", 5000, 2, 5));
+        assert!(i.is_file() && !i.is_dir() && !i.cloned());
+        assert_eq!(r.names_of(20)[0].name, "Überraschung.txt");
+        assert_eq!(r.names_of(22)[0].name, "plain");
+        assert_eq!(r.attrs_of(20).len(), 2);
+        assert_eq!(r.attrs_of(20)[0].value, b"fpmc");
+        assert_eq!((r.attrs_of(20)[1].stream, r.attrs_of(20)[1].size), (21, 300));
+        assert_eq!(r.extents_of(20).len(), 2);
+        assert_eq!(r.extents_of(20)[0].block, 77);
+        assert!(r.extents_of(21).is_empty() && r.inodes_of(1).is_empty());
+    }
+
+    #[test]
+    fn versions_are_newest_first() {
+        let mut r = Records::new();
+        for xid in [4u64, 9, 6] {
+            let mut b = node(&[forge::inode(20, 2, 20, 0x81A4, xid, "a")], 0, false, false);
+            seal(&mut b, 9, xid, 3, 14);
+            r.add(&b);
+        }
+        r.sort();
+        let sizes: Vec<u64> = r.inodes_of(20).iter().map(|i| i.size).collect();
+        assert_eq!(sizes, vec![9, 6, 4]);
+    }
+}
