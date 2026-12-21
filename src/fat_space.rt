@@ -115,6 +115,13 @@ impl Claims {
         let c = self.all[i - 1];
         if cluster - c.start < c.len { Some(c) } else { None }
     }
+
+    /// The claims that start in `from..to`, in order.
+    pub fn starts(&self, from: u32, to: u32) -> &[Claim] {
+        let a = self.all.partition_point(|c| c.start < from);
+        let b = self.all.partition_point(|c| c.start < to);
+        &self.all[a..b.max(a)]
+    }
 }
 
 /// The clusters that a deleted file probably had.
@@ -127,11 +134,34 @@ pub struct Layout {
     pub lost: bool,
 }
 
+/// The first cluster behind a deleted file, which had the free ones from its first on.
+fn behind(c: Claim, used: &Bits) -> Option<u32> {
+    let mut at = c.start;
+    let mut left = c.len.max(1);
+    while left > 0 {
+        at = used.next_free(at)?;
+        let run = used.free_run(at, left);
+        left -= run;
+        at = at.saturating_add(run);
+    }
+    Some(at)
+}
+
 /// Works out the clusters of a file whose chain is gone. Systems give a file the next
 /// free clusters in order, so it had those from its first one on, except the ones that
 /// other files already used. `live` says since when a file has its clusters: one that is
 /// younger than `written` took them from this file after its deletion.
-pub fn infer(start: u32, want: u32, written: i64, used: &Bits, live: &Claims) -> Layout {
+///
+/// `there` looks for an older file that was in the way too, though it is deleted now. It
+/// gets a range of clusters, and gives the first such file that starts in it.
+pub fn infer(
+    start: u32,
+    want: u32,
+    written: i64,
+    used: &Bits,
+    live: &Claims,
+    there: &mut dyn FnMut(u32, u32) -> Option<Claim>,
+) -> Layout {
     let mut out = Layout { pieces: Vec::new(), jumped: false, lost: false };
     if used.get(start) {
         // Another file starts or goes on here. Nothing says where the rest was.
@@ -142,12 +172,24 @@ pub fn infer(start: u32, want: u32, written: i64, used: &Bits, live: &Claims) ->
     let mut at = start;
     let mut left = want;
     while left > 0 {
-        let run = used.free_run(at, left);
+        let mut run = used.free_run(at, left);
+        let older = if run > 0 { there(at.max(start + 1), at.saturating_add(run)) } else { None };
+        if let Some(c) = older {
+            run = c.start.saturating_sub(at).min(run);
+        }
         add_piece(&mut out.pieces, at, run);
         left -= run;
         at = at.saturating_add(run);
         if left == 0 {
             break;
+        }
+        if let Some(c) = older {
+            out.jumped = true;
+            match behind(c, used) {
+                Some(next) => at = next,
+                None => break,
+            }
+            continue;
         }
         if let Some(owner) = live.at(at) {
             if owner.born > written {
@@ -221,13 +263,13 @@ mod tests {
         used.set_all(20, 2);
         used.set_all(90, 12);
         let none = Claims::default();
-        assert_eq!(infer(3, 5, 0, &used, &none), Layout { pieces: vec![(3, 5)], jumped: false, lost: false });
-        assert_eq!(infer(8, 9, 0, &used, &none), Layout { pieces: vec![(8, 2), (15, 5), (22, 2)], jumped: true, lost: false });
-        assert_eq!(infer(11, 9, 0, &used, &none), Layout { pieces: vec![(11, 9)], jumped: false, lost: true });
+        assert_eq!(infer(3, 5, 0, &used, &none, &mut |_, _| None), Layout { pieces: vec![(3, 5)], jumped: false, lost: false });
+        assert_eq!(infer(8, 9, 0, &used, &none, &mut |_, _| None), Layout { pieces: vec![(8, 2), (15, 5), (22, 2)], jumped: true, lost: false });
+        assert_eq!(infer(11, 9, 0, &used, &none, &mut |_, _| None), Layout { pieces: vec![(11, 9)], jumped: false, lost: true });
         // The volume ends before the file does.
-        assert_eq!(infer(88, 9, 0, &used, &none).pieces, vec![(88, 2)]);
-        assert_eq!(infer(95, 90, 0, &used, &none).pieces, vec![(95, 7)]);
-        assert_eq!(infer(500, 9, 0, &used, &none).pieces, Vec::new());
+        assert_eq!(infer(88, 9, 0, &used, &none, &mut |_, _| None).pieces, vec![(88, 2)]);
+        assert_eq!(infer(95, 90, 0, &used, &none, &mut |_, _| None).pieces, vec![(95, 7)]);
+        assert_eq!(infer(500, 9, 0, &used, &none, &mut |_, _| None).pieces, Vec::new());
     }
 
     #[test]
@@ -242,8 +284,25 @@ mod tests {
         assert_eq!(live.at(14), Some(Claim { start: 10, len: 5, born: 300 }));
         assert!(live.at(9).is_none() && live.at(15).is_none() && live.at(22).is_none());
         // The first owner is younger than the file, and the second older.
-        let found = infer(8, 16, 200, &used, &live);
+        let found = infer(8, 16, 200, &used, &live, &mut |_, _| None);
         assert_eq!(found, Layout { pieces: vec![(8, 12), (22, 4)], jumped: true, lost: true });
-        assert_eq!(infer(8, 4, 200, &used, &live).pieces, vec![(8, 4)]);
+        assert_eq!(infer(8, 4, 200, &used, &live, &mut |_, _| None).pieces, vec![(8, 4)]);
+    }
+
+    #[test]
+    fn an_older_file_was_in_the_way() {
+        let mut used = Bits::new(100);
+        used.set_all(24, 3);
+        let old = Claims::build(vec![
+            Claim { start: 8, len: 90, born: 0 },
+            Claim { start: 12, len: 4, born: 0 },
+            Claim { start: 20, len: 6, born: 0 },
+        ]);
+        assert_eq!(old.starts(12, 20).len(), 1);
+        assert_eq!(old.starts(13, 20).len(), 0);
+        let mut there = |from: u32, to: u32| old.starts(from, to).first().copied();
+        let found = infer(8, 10, 5, &used, &Claims::default(), &mut there);
+        // The second one went around clusters in use itself.
+        assert_eq!(found, Layout { pieces: vec![(8, 4), (16, 4), (29, 2)], jumped: true, lost: false });
     }
 }
