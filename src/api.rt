@@ -29,6 +29,7 @@ const STYLE: &str = include_str!("ui/app.css");
 const APP: &str = include_str!("ui/app.js");
 const CORE: &str = include_str!("ui/core.js");
 const FILES: &str = include_str!("ui/files.js");
+const MENU: &str = include_str!("ui/menu.js");
 const SHELL: &str = include_str!("ui/shell.js");
 const LOGO: &str = include_str!("ui/logo.svg");
 
@@ -928,6 +929,7 @@ fn script(path: &str) -> Option<&'static str> {
         "/app.js" => Some(APP),
         "/core.js" => Some(CORE),
         "/files.js" => Some(FILES),
+        "/menu.js" => Some(MENU),
         "/shell.js" => Some(SHELL),
         _ => None,
     }
