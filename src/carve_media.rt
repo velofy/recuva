@@ -20,6 +20,8 @@ pub enum Kind {
     Matroska,
     /// MPEG-TS, with packets of this many bytes.
     Packets(u16),
+    /// MPEG-PS: MPG and VOB.
+    Program,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -29,6 +31,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
     // One look at the first byte or two ends most calls.
     match sector[0] {
         0 if bmff::starts(sector) => Some(Kind::Movie),
+        0 if mpeg::program(sector) => Some(Kind::Program),
         b'R' | b'B' if riff::starts(sector) => Some(Kind::Riff),
         0x1A if ebml::starts(sector) => Some(Kind::Matroska),
         _ => mpeg::packets(sector).map(|size| Kind::Packets(size as u16)),
@@ -41,6 +44,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Riff => riff::carve(src, off, end, used),
         Kind::Matroska => ebml::carve(src, off, end, used),
         Kind::Packets(size) => mpeg::carve_packets(src, size as usize, off, end, used),
+        Kind::Program => mpeg::carve_program(src, off, end, used),
     }
 }
 
@@ -58,6 +62,7 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
         "mts" | "m2ts" => Some(head.first() == Some(&0x47) || head.get(4) == Some(&0x47)),
         // It could be TypeScript, which is text.
         "ts" if mpeg::packets(head).is_some() => Some(true),
+        "mpg" | "mpeg" | "vob" => Some(matches!(be32(head, 0), 0x1BA | 0x1B3) || head.first() == Some(&0x47)),
         _ => None,
     }
 }

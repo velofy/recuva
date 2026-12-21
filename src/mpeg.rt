@@ -1,11 +1,15 @@
-//! MPEG transport streams (TS, M2TS), ISO 13818-1.
+//! MPEG transport streams (TS, M2TS) and program streams (MPG, VOB), ISO 13818-1.
 
 use crate::carve::Carved;
 use crate::disk::{read_vec, Source};
 use crate::join::{follow, made, over, Rules, Step, Walk};
-use crate::kernel::{be16, u8_at};
+use crate::kernel::{be16, be32, u8_at};
 use crate::ranges::Ranges;
 use crate::tape::{Tape, Window};
+
+const PACK: u32 = 0x1BA;
+const SYSTEM: u32 = 0x1BB;
+const NAVIGATION: u32 = 0x1BF;
 
 /// The size of a transport stream's packets, if one starts here: 188 bytes, or 192 if each has
 /// a time before it, as on Blu-ray discs and in AVCHD cameras.
@@ -129,6 +133,122 @@ pub fn carve_packets(src: &dyn Source, size: usize, off: u64, end: u64, used: &R
     if walk.at < 40 * size as u64 { None } else { made(&w, walk.at, path, used, ext, String::new(), 0) }
 }
 
+/// The size of a pack's header, or 0 if there is none.
+fn pack(b: &[u8]) -> usize {
+    if be32(b, 0) != PACK {
+        return 0;
+    }
+    let first = u8_at(b, 4);
+    if first & 0xC4 == 0x44 && u8_at(b, 6) & 4 != 0 && u8_at(b, 8) & 4 != 0 && u8_at(b, 12) & 3 == 3 {
+        return 14 + (u8_at(b, 13) & 7) as usize;
+    }
+    if first & 0xF1 == 0x21 && u8_at(b, 6) & 1 == 1 && u8_at(b, 8) & 1 == 1 { 12 } else { 0 }
+}
+
+/// A pack's time, in ticks of 1/90000 s.
+fn time(b: &[u8]) -> u64 {
+    let (x, y) = (be32(b, 4) as u64, be32(b, 8) as u64);
+    if x >> 30 == 1 {
+        (x >> 27 & 7) << 30 | (x >> 11 & 0x7FFF) << 15 | (x & 0x3FF) << 5 | y >> 27
+    } else {
+        (x >> 25 & 7) << 30 | (x >> 9 & 0x7FFF) << 15 | (x & 0xFF) << 7 | y >> 25
+    }
+}
+
+/// Whether a program stream starts here: a pack, then the header that says what is in it.
+pub fn program(b: &[u8]) -> bool {
+    let size = pack(b);
+    size > 0 && be32(b, size) == SYSTEM && (6..256).contains(&be16(b, size + 4))
+}
+
+#[derive(Clone)]
+struct Packs {
+    at: u64,
+    count: u32,
+    disc: bool,
+    /// The kinds of packets so far, as bits, and the first byte of a pack's time.
+    kinds: u128,
+    form: u8,
+    /// The time of the last pack.
+    time: u64,
+}
+
+impl Walk for Packs {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        let mut b = [0u8; 32];
+        b.copy_from_slice(w.at(self.at, 32));
+        let b = &b[..];
+        let code = be32(b, 0);
+        let len = match code {
+            PACK => pack(b) as u64,
+            SYSTEM..=0x1FF => 6 + be16(b, 4) as u64,
+            _ => 0,
+        };
+        if code == 0x1B9 {
+            self.at += 4;
+            return Step::End;
+        }
+        if len == 0 || self.at + len > w.len() {
+            return over(w, self.at);
+        }
+        if code == PACK {
+            // On a disc the time may start again. Elsewhere that is another file.
+            if time(b) < self.time && !self.disc && self.at % 512 == 0 && be32(b, len as usize) == SYSTEM {
+                return Step::End;
+            }
+            self.time = time(b);
+            if self.count == 0 {
+                self.form = b[4] >> 6;
+            }
+        }
+        // Padding and system headers may come at any time.
+        if !matches!(code, PACK | SYSTEM | 0x1BE) {
+            self.kinds |= 1 << (code & 0x7F);
+        }
+        self.disc |= code == NAVIGATION;
+        self.count += (code == PACK) as u32;
+        self.at += len;
+        Step::More
+    }
+    fn same(&self, w: &mut Window) -> bool {
+        // There is a time at least every 0.7 s.
+        let soon = 63_000;
+        let mut next = self.clone();
+        for _ in 0..1000 {
+            let b = w.at(next.at, 24);
+            if pack(b) > 0 {
+                let same = b[4] >> 6 == self.form && (next.kinds == self.kinds || self.count < 200);
+                return same && (self.disc || time(b).wrapping_sub(self.time) < soon);
+            }
+            if next.step(w) != Step::More {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn carve_program(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    // On a DVD every 2048 bytes are a pack, and a Video CD has 2324 in each.
+    for back in [2048u64, 2324] {
+        if off < back {
+            continue;
+        }
+        let before = read_vec(src, off - back, 24);
+        if pack(&before) > 0 && time(&before) <= time(&read_vec(src, off, 24)) {
+            return None;
+        }
+    }
+    let mut w = Window::new(Tape::new(src, off, end));
+    let mut walk = Packs { at: 0, count: 0, disc: false, kinds: 0, form: 0, time: 0 };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 4 });
+    let ext = if walk.disc { "vob" } else { "mpg" };
+    if walk.count < 4 { None } else { made(&w, walk.at, path, used, ext, String::new(), 0) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +281,24 @@ mod tests {
             // The same packets from the middle are not a file of their own.
             assert!(carve_packets(&src, size, 16384 + 72 * size as u64, src.size(), &Ranges::new()).is_none());
         }
+    }
+
+    #[test]
+    fn a_program_stream() {
+        let mut file: Vec<u8> = Vec::new();
+        for i in 0..40u32 {
+            file.extend_from_slice(&[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8]);
+            if i == 0 {
+                file.extend_from_slice(&[0, 0, 1, 0xBB, 0, 12, 0x80, 0, 1, 4, 0xE1, 0x7F, 0xE0, 0xE0, 0xC0, 0xC0, 0x20, 0x20]);
+            }
+            file.extend_from_slice(&[0, 0, 1, 0xE0, 3, 0xE8]);
+            file.resize(file.len() + 1000, 0x77);
+        }
+        file.extend_from_slice(&[0, 0, 1, 0xB9]);
+        assert!(program(&file));
+        let src = on_disk(&file, 20480, 4096);
+        let c = carve_program(&src, 16384, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(16384, 20480), Run::new(40960, file.len() as u64 - 20480)]);
+        assert_eq!((c.ext, c.size, c.health), ("mpg", file.len() as u64, Health::Good));
     }
 }
