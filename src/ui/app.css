@@ -167,7 +167,8 @@ input:focus-visible { outline-offset: -1px; }
   border-radius: 6px;
   background: var(--surface);
 }
-.notice .icon { margin-top: 2px; }
+.notice > .icon { margin-top: 2px; }
+.notice button { flex: none; margin: -2px -4px -2px 0; height: 24px; }
 .notice.alarm { background: var(--alarm); border-color: var(--alarm-line); }
 .notice.alarm > .icon { color: var(--poor); }
 
