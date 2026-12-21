@@ -1,0 +1,92 @@
+//! Files of an ext volume that another one was made over.
+
+use crate::disk::{read_vec, Source};
+use crate::ext;
+use crate::ext_fs::{Fs, View};
+use crate::ext_old::Reuse;
+use crate::ext_sb::Super;
+use crate::model::{Found, FsKind, Health, Hint, Hints, Origin, Sink, Volume};
+
+/// Old volumes to read at most. Each costs a pass over its inode tables.
+const MOST: usize = 32;
+
+/// Reports the files of an older volume as lost.
+struct Lost<'a> {
+    inner: &'a mut dyn Sink,
+    /// The volume that is there now, if it is ext, to see what it has taken.
+    now: Option<&'a Fs<'a>>,
+    reuse: Reuse,
+}
+
+impl<'a> Sink for Lost<'a> {
+    fn emit(&mut self, mut f: Found) {
+        if f.size == 0 {
+            return;
+        }
+        f.origin = Origin::Lost;
+        if let Some(now) = self.now {
+            if f.health == Health::Unknown {
+                self.reuse.grade(now, &mut f, true);
+            }
+        }
+        self.inner.emit(f);
+    }
+    fn progress(&mut self, done: u64, total: u64) {
+        self.inner.progress(done, total);
+    }
+    fn stopped(&self) -> bool {
+        self.inner.stopped()
+    }
+    fn note(&mut self, text: String) {
+        self.inner.note(text);
+    }
+    fn in_use(&self, off: u64) -> bool {
+        self.inner.in_use(off)
+    }
+}
+
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    let mut known: Vec<Fs> = Vec::new();
+    for v in vols.iter().filter(|v| v.fs == FsKind::Ext) {
+        known.extend(Fs::open(src, v.base, v.len));
+    }
+    for old in older(src, hints, &known, sink) {
+        if sink.stopped() {
+            return;
+        }
+        let now = known.iter().find(|k| k.base <= old.base && old.base - k.base < k.sb.len());
+        let mut lost = Lost { inner: &mut *sink, now, reuse: Reuse::new() };
+        ext::survey(old, &mut lost);
+    }
+    for now in known.iter() {
+        if sink.stopped() {
+            return;
+        }
+        let rest = Fs::with(src, now.base, now.sb.clone(), View::Rest);
+        let mut lost = Lost { inner: &mut *sink, now: Some(now), reuse: Reuse::new() };
+        ext::survey(rest, &mut lost);
+    }
+}
+
+/// The volumes that left a superblock, and aren't one that a scan has read.
+fn older<'a>(src: &'a dyn Source, hints: &Hints, known: &[Fs], sink: &dyn Sink) -> Vec<Fs<'a>> {
+    let mut out: Vec<Fs<'a>> = Vec::new();
+    for (hint, off) in hints.iter() {
+        if *hint != Hint::ExtSuper || sink.in_use(*off) || out.len() >= MOST {
+            continue;
+        }
+        let sb = match Super::parse(&read_vec(src, *off, 1024)) {
+            Some(sb) => sb,
+            None => continue,
+        };
+        let base = match sb.base(*off) {
+            Some(base) => base,
+            None => continue,
+        };
+        let seen = |f: &Fs| f.base == base && f.sb.same(&sb);
+        if !known.iter().any(seen) && !out.iter().any(seen) {
+            out.push(Fs::with(src, base, sb, View::Old));
+        }
+    }
+    out
+}

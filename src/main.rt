@@ -22,6 +22,7 @@ mod ext_dir;
 mod ext_fs;
 mod ext_inode;
 mod ext_jbd;
+mod ext_lost;
 #[cfg(test)]
 mod ext_make;
 mod ext_map;

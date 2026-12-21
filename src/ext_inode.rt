@@ -1,10 +1,11 @@
 //! Inodes: what a file is, how big it is, and when it changed.
 
-use crate::ext_fs::Fs;
+use crate::ext_fs::{Fs, View};
 use crate::ext_sb::RO_METADATA_CSUM;
 use crate::kernel::{le16, le32, u8_at};
 
 pub const FLAG_INDEX: u32 = 0x1000;
+pub const FLAG_HUGE: u32 = 0x4_0000;
 pub const FLAG_EXTENTS: u32 = 0x8_0000;
 pub const FLAG_EA_INODE: u32 = 0x20_0000;
 pub const FLAG_INLINE: u32 = 0x1000_0000;
@@ -18,6 +19,11 @@ pub struct Inode {
     pub size: u64,
     /// Changes when the number is given to a new file.
     pub generation: u32,
+    /// The space that the volume counts for it, with index blocks, in units of 512 bytes. A
+    /// huge file counts blocks.
+    pub stored: u64,
+    /// It has a block of attributes, which counts too.
+    pub attributes: bool,
     /// Seconds since 1970, or 0.
     pub created: i64,
     pub changed: i64,
@@ -37,6 +43,7 @@ impl Inode {
         // Only a file can be larger than 4 GiB. A folder kept something else there once.
         let high = if mode & 0xF000 == 0x8000 { (le32(raw, 108) as u64) << 32 } else { 0 };
         let flags = le32(raw, 32);
+        let sectors = le32(raw, 28) as u64 | ((le16(raw, 116) as u64) << 32);
         let mut map = [0u8; 60];
         if raw.len() >= 100 {
             map.copy_from_slice(&raw[40..100]);
@@ -51,6 +58,8 @@ impl Inode {
             flags,
             size: le32(raw, 4) as u64 | high,
             generation: le32(raw, 100),
+            stored: sectors,
+            attributes: le32(raw, 104) != 0,
             created: time(more(144), more(148)),
             changed: time(le32(raw, 12), more(132)),
             modified: time(le32(raw, 16), more(136)),
@@ -58,6 +67,16 @@ impl Inode {
             map,
             inline: if flags & FLAG_INLINE != 0 { inline_data(raw) } else { Vec::new() },
         }
+    }
+
+    /// The blocks that the volume counts for the content and its index. `None` if the count
+    /// doesn't come to whole blocks.
+    pub fn data_blocks(&self, fs: &Fs) -> Option<u64> {
+        let each = if self.flags & FLAG_HUGE != 0 { 1 } else { fs.sb.block / 512 };
+        if self.stored % each != 0 {
+            return None;
+        }
+        Some((self.stored / each).saturating_sub(if self.attributes { 1 } else { 0 }))
     }
 
     pub fn is_file(&self) -> bool {
@@ -75,6 +94,84 @@ impl Inode {
 /// Seconds since 1970. The low two bits of the extra word count further periods of 2^32.
 fn time(low: u32, extra: u32) -> i64 {
     low as i32 as i64 + (((extra & 3) as i64) << 32)
+}
+
+/// Whether an inode that nothing vouches for is one: its checksum is right, or without one,
+/// its fields make sense together and its map stays inside the volume.
+pub fn credible(fs: &Fs, i: &Inode, raw: &[u8]) -> bool {
+    if fs.view == View::Old {
+        if let Some(right) = sum_fits(fs, i.ino, raw) {
+            return right;
+        }
+    }
+    if i.links == 0 || i.links > 65000 || i.size == 0 || i.size > 1 << 44 || i.changed <= 0 || i.modified <= 0 {
+        return false;
+    }
+    if i.flags & FLAG_INLINE != 0 {
+        return raw.len() > 128 && i.size < raw.len() as u64;
+    }
+    // The count of what is stored fits only one size of block.
+    match i.data_blocks(fs) {
+        Some(stored) if i.flags & FLAG_EXTENTS == 0 => pointers_fit(fs, i, stored),
+        Some(stored) => extents_fit(fs, i, stored),
+        None => false,
+    }
+}
+
+/// Whether pointers stay in the volume, and a file without holes has as many blocks as its
+/// size needs.
+fn pointers_fit(fs: &Fs, i: &Inode, stored: u64) -> bool {
+    let each = fs.sb.block / 4;
+    let data = i.size.div_ceil(fs.sb.block);
+    let mut set = 0u64;
+    let mut tables = false;
+    for k in 0..15usize {
+        let p = le32(&i.map, k * 4) as u64;
+        if p != 0 && !fs.holds(p, 1) {
+            return false;
+        }
+        if p != 0 && k < 12 {
+            set += 1;
+        }
+        tables = tables || (p != 0 && k >= 12);
+    }
+    let mut need = data;
+    let mut rest = data.saturating_sub(12);
+    for level in 1..4u32 {
+        let span = each.pow(level);
+        let part = rest.min(span);
+        for below in 0..level {
+            need += part.div_ceil(each.pow(below + 1));
+        }
+        rest -= part;
+    }
+    // A file with holes has fewer. If they are only behind an index block, it isn't believed.
+    if set == data.min(12) { stored == need } else if tables { stored > set && stored < need } else { stored == set }
+}
+
+fn extents_fit(fs: &Fs, i: &Inode, stored: u64) -> bool {
+    let entries = le16(&i.map, 2) as usize;
+    let depth = le16(&i.map, 6);
+    if le16(&i.map, 0) != 0xF30A || le16(&i.map, 4) != 4 || entries == 0 || entries > 4 || depth > 5 {
+        return false;
+    }
+    let mut sum = 0u64;
+    for k in 0..entries {
+        let e = 12 + k * 12;
+        let (start, count) = if depth == 0 {
+            let len = le16(&i.map, e + 4) as u64;
+            let start = le32(&i.map, e + 8) as u64 | ((le16(&i.map, e + 6) as u64) << 32);
+            (start, if len > 32768 { len - 32768 } else { len })
+        } else {
+            (le32(&i.map, e + 4) as u64 | ((le16(&i.map, e + 8) as u64) << 32), 1)
+        };
+        if count == 0 || !fs.holds(start, count) {
+            return false;
+        }
+        sum += count;
+    }
+    // Clusters round the count up, and nodes below the root aren't read here.
+    if depth > 0 || fs.sb.cluster > 1 { stored >= sum } else { stored == sum }
 }
 
 /// Whether an inode's checksum is right. `None` if the volume has no checksums.
@@ -137,6 +234,8 @@ fn inline_data(raw: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::{Memory, Source};
+    use crate::ext_make::Maker;
     use crate::ext_sb::tests::{put16, put32};
 
     pub fn raw() -> Vec<u8> {
@@ -163,6 +262,35 @@ mod tests {
         put32(&mut b, 16, 0x8000_0000);
         put32(&mut b, 136, 1);
         assert_eq!(Inode::parse(12, &b).modified, 1 << 31);
+    }
+
+    #[test]
+    fn believes_only_inodes_that_add_up() {
+        let src = Memory { data: Maker::new(256).data };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        let mut b = raw();
+        put32(&mut b, 108, 0);
+        put32(&mut b, 12, 1_700_000_000);
+        put32(&mut b, 4, 14 * 1024);
+        for i in 0..13usize {
+            put32(&mut b, 40 + i * 4, 100 + i as u32);
+        }
+        // 14 blocks and one of pointers, in units of 512 bytes.
+        put32(&mut b, 28, 30);
+        assert!(credible(&fs, &Inode::parse(12, &b), &b));
+        // The same file with blocks of 4K would count more.
+        put32(&mut b, 28, 14 * 8);
+        assert!(!credible(&fs, &Inode::parse(12, &b), &b));
+        put32(&mut b, 28, 30);
+        put32(&mut b, 44, u32::MAX);
+        assert!(!credible(&fs, &Inode::parse(12, &b), &b));
+        put32(&mut b, 32, FLAG_EXTENTS);
+        for (i, x) in [0x1_F30Au32, 4, 0, 0, 14, 100].iter().enumerate() {
+            put32(&mut b, 40 + i * 4, *x);
+        }
+        assert!(!credible(&fs, &Inode::parse(12, &b), &b));
+        put32(&mut b, 28, 28);
+        assert!(credible(&fs, &Inode::parse(12, &b), &b));
     }
 
     #[test]
