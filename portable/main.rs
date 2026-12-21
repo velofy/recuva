@@ -52,6 +52,8 @@ mod crc32;
 mod decmpfs;
 #[path = "../src/disk.rt"]
 mod disk;
+#[path = "../src/ebml.rt"]
+mod ebml;
 #[path = "../src/entropy.rt"]
 mod entropy;
 #[path = "../src/exfat.rt"]
@@ -95,6 +97,20 @@ mod ext_sb;
 mod ext_scan;
 #[path = "../src/fat.rt"]
 mod fat;
+#[path = "../src/fat_boot.rt"]
+mod fat_boot;
+#[path = "../src/fat_dir.rt"]
+mod fat_dir;
+#[path = "../src/fat_guess.rt"]
+mod fat_guess;
+#[path = "../src/fat_lost.rt"]
+mod fat_lost;
+#[path = "../src/fat_space.rt"]
+mod fat_space;
+#[path = "../src/fat_table.rt"]
+mod fat_table;
+#[path = "../src/fat_tree.rt"]
+mod fat_tree;
 #[path = "../src/flac.rt"]
 mod flac;
 #[path = "../src/flate.rt"]
@@ -103,8 +119,12 @@ mod flate;
 mod flv;
 #[path = "../src/frames.rt"]
 mod frames;
+#[path = "../src/gif.rt"]
+mod gif;
 #[path = "../src/gzip.rt"]
 mod gzip;
+#[path = "../src/heif.rt"]
+mod heif;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/hfs_files.rt"]
@@ -127,10 +147,12 @@ mod iff;
 mod image;
 #[path = "../src/inflate.rt"]
 mod inflate;
-#[path = "../src/jpeg.rt"]
-mod jpeg;
+#[path = "../src/join.rt"]
+mod join;
 #[path = "../src/join_head.rt"]
 mod join_head;
+#[path = "../src/jpeg.rt"]
+mod jpeg;
 #[path = "../src/json.rt"]
 mod json;
 mod kernel {
@@ -138,8 +160,14 @@ mod kernel {
 }
 #[path = "../src/layout.rt"]
 mod layout;
+#[path = "../src/lzbitmap.rt"]
+mod lzbitmap;
+#[path = "../src/lzfse.rt"]
+mod lzfse;
 #[path = "../src/lznt1.rt"]
 mod lznt1;
+#[path = "../src/lzvn.rt"]
+mod lzvn;
 #[path = "../src/midi.rt"]
 mod midi;
 #[path = "../src/model.rt"]
@@ -152,6 +180,33 @@ mod movie;
 mod mpeg;
 #[path = "../src/ntfs.rt"]
 mod ntfs;
+#[path = "../src/ntfs_bin.rt"]
+mod ntfs_bin;
+#[path = "../src/ntfs_claims.rt"]
+mod ntfs_claims;
+#[path = "../src/ntfs_folders.rt"]
+mod ntfs_folders;
+#[path = "../src/ntfs_guests.rt"]
+mod ntfs_guests;
+#[path = "../src/ntfs_journal.rt"]
+mod ntfs_journal;
+#[path = "../src/ntfs_lost.rt"]
+mod ntfs_lost;
+#[cfg(test)]
+#[path = "../src/ntfs_make.rt"]
+mod ntfs_make;
+#[path = "../src/ntfs_mft.rt"]
+mod ntfs_mft;
+#[path = "../src/ntfs_names.rt"]
+mod ntfs_names;
+#[path = "../src/ntfs_parts.rt"]
+mod ntfs_parts;
+#[path = "../src/ntfs_record.rt"]
+mod ntfs_record;
+#[path = "../src/ntfs_start.rt"]
+mod ntfs_start;
+#[path = "../src/ntfs_tree.rt"]
+mod ntfs_tree;
 #[path = "../src/ogg.rt"]
 mod ogg;
 #[path = "../src/ole.rt"]
@@ -162,6 +217,10 @@ mod packed;
 mod parts;
 #[path = "../src/pdf.rt"]
 mod pdf;
+#[path = "../src/photo.rt"]
+mod photo;
+#[path = "../src/pictures.rt"]
+mod pictures;
 #[cfg(target_os = "linux")]
 #[path = "../src/platform.rt"]
 mod platform;
@@ -179,18 +238,19 @@ mod ranges;
 mod raw;
 #[path = "../src/recover.rt"]
 mod recover;
+#[path = "../src/reel.rt"]
+mod reel;
 #[path = "../src/riff.rt"]
 mod riff;
 #[path = "../src/rtf.rt"]
 mod rtf;
 #[path = "../src/scan.rt"]
 mod scan;
-#[path = "../src/join.rt"]
-mod join;
 #[path = "../src/seam.rt"]
 mod seam;
 #[path = "../src/sha256.rt"]
 mod sha256;
+mod space;
 #[path = "../src/sqlite.rt"]
 mod sqlite;
 #[path = "../src/tape.rt"]
@@ -199,6 +259,8 @@ mod tape;
 mod tar;
 #[path = "../src/text.rt"]
 mod text;
+#[path = "../src/tiff.rt"]
+mod tiff;
 #[path = "../src/view.rt"]
 mod view;
 #[path = "../src/volume.rt"]

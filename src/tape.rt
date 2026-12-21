@@ -1,0 +1,245 @@
+//! A file's bytes in order, wherever its pieces are on the source.
+//!
+//! A carver reads a file through a tape, so it doesn't see where the pieces are. Offsets on
+//! a tape are the file's own.
+
+use crate::disk::Source;
+use crate::kernel::{be16, be32, be64, le16, le32, le64};
+use crate::model::{push_run, Run};
+use crate::ranges::Ranges;
+
+#[derive(Clone)]
+pub struct Tape<'a> {
+    src: &'a dyn Source,
+    /// Where each piece starts on the tape, and the piece. The last one goes on to the end of the source.
+    parts: Vec<(u64, Run)>,
+    len: u64,
+}
+
+impl<'a> Tape<'a> {
+    /// The bytes from `off` to `end`, in one piece.
+    pub fn new(src: &'a dyn Source, off: u64, end: u64) -> Tape<'a> {
+        let end = end.min(src.size());
+        let len = end.saturating_sub(off);
+        Tape { src, parts: vec![(0, Run::new(off, len))], len }
+    }
+
+    /// The bytes from `off` to `end` that no live file uses. A live file's last cluster is
+    /// skipped whole. Follows at most `want` bytes.
+    pub fn around(src: &'a dyn Source, off: u64, end: u64, used: &Ranges, want: u64) -> Tape<'a> {
+        let end = end.min(src.size());
+        let mut tape = Tape { src, parts: Vec::new(), len: 0 };
+        let mut at = off;
+        while at < end && tape.parts.len() < 4096 {
+            let stop = used.next_used(at).min(end);
+            if stop > at {
+                tape.parts.push((tape.len, Run::new(at, stop - at)));
+                tape.len += stop - at;
+            }
+            if stop >= end || tape.len >= want {
+                break;
+            }
+            at = whole_blocks(used.next_free(stop), off, 4096);
+        }
+        tape
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The piece that has the byte `at`, as an index.
+    fn part(&self, at: u64) -> usize {
+        self.parts.partition_point(|p| p.0 <= at).saturating_sub(1)
+    }
+
+    /// Where a byte of the file is on the source.
+    pub fn place(&self, at: u64) -> u64 {
+        match self.parts.get(self.part(at)) {
+            Some((start, run)) => run.off.saturating_add(at.saturating_sub(*start)),
+            None => u64::MAX,
+        }
+    }
+
+    /// The same file if `gap` bytes that aren't its own start at `at`.
+    pub fn cut(&self, at: u64, gap: u64) -> Tape<'a> {
+        let i = self.part(at);
+        let next = self.place(at).saturating_add(gap);
+        let mut parts: Vec<(u64, Run)> = self.parts[..(i + 1).min(self.parts.len())].to_vec();
+        if let Some(last) = parts.last_mut() {
+            last.1.len = at.saturating_sub(last.0);
+            if last.1.len == 0 {
+                parts.pop();
+            }
+        }
+        let rest = self.src.size().saturating_sub(next);
+        parts.push((at, Run::new(next, rest)));
+        Tape { src: self.src, parts, len: at.saturating_add(rest) }
+    }
+
+    /// The runs of the bytes from `from` to `to`.
+    pub fn runs(&self, from: u64, to: u64) -> Vec<Run> {
+        let mut out: Vec<Run> = Vec::new();
+        for (start, run) in self.parts.iter() {
+            let end = start.saturating_add(run.len);
+            let a = from.max(*start);
+            let b = to.min(end);
+            if a < b {
+                push_run(&mut out, Run::new(run.off + (a - start), b - a));
+            }
+        }
+        out
+    }
+
+    /// Reads at any offset. Returns how many bytes are on the tape, and fills the rest with zeros.
+    pub fn read(&self, at: u64, buf: &mut [u8]) -> usize {
+        let mut done = 0usize;
+        let mut i = self.part(at);
+        while done < buf.len() && i < self.parts.len() {
+            let (start, run) = self.parts[i];
+            let skip = at.saturating_add(done as u64).saturating_sub(start);
+            if skip < run.len {
+                let n = ((run.len - skip).min((buf.len() - done) as u64)) as usize;
+                self.src.read_at(run.off + skip, &mut buf[done..done + n]);
+                done += n;
+            }
+            i += 1;
+        }
+        for x in buf[done..].iter_mut() {
+            *x = 0;
+        }
+        done
+    }
+
+    /// Reads up to `len` bytes, and fewer at the end of the tape.
+    pub fn vec(&self, at: u64, len: usize) -> Vec<u8> {
+        let len = (len as u64).min(self.len.saturating_sub(at)) as usize;
+        let mut buf = vec![0u8; len];
+        self.read(at, &mut buf);
+        buf
+    }
+}
+
+/// Rounds `at` up to a whole number of blocks after `from`.
+pub fn whole_blocks(at: u64, from: u64, block: u64) -> u64 {
+    let past = at.saturating_sub(from) % block;
+    if past == 0 { at } else { at.saturating_add(block - past) }
+}
+
+/// Reads a tape through one buffer, for code that goes forward in small steps.
+pub struct Window<'a> {
+    pub tape: Tape<'a>,
+    base: u64,
+    buf: Vec<u8>,
+    step: usize,
+}
+
+impl<'a> Window<'a> {
+    pub fn new(tape: Tape<'a>) -> Window<'a> {
+        Window { tape, base: 0, buf: Vec::new(), step: 64 * 1024 }
+    }
+
+    /// A window that reads little at a time, for looks at many places.
+    pub fn narrow(tape: Tape<'a>) -> Window<'a> {
+        Window { tape, base: 0, buf: Vec::new(), step: 2048 }
+    }
+
+    pub fn set(&mut self, tape: Tape<'a>) {
+        self.tape = tape;
+        self.buf.clear();
+    }
+
+    pub fn len(&self) -> u64 {
+        self.tape.len()
+    }
+
+    /// `n` bytes at `at`, with zeros past the end of the tape.
+    pub fn at(&mut self, at: u64, n: usize) -> &[u8] {
+        let held = self.buf.len() as u64;
+        let inside = at >= self.base && at - self.base <= held && held - (at - self.base) >= n as u64;
+        if !inside {
+            let want = n.max(self.step);
+            self.buf.resize(want, 0);
+            self.tape.read(at, &mut self.buf);
+            self.base = at;
+        }
+        let from = (at - self.base) as usize;
+        &self.buf[from..from + n]
+    }
+
+    pub fn u8(&mut self, at: u64) -> u8 {
+        self.at(at, 1)[0]
+    }
+    pub fn be16(&mut self, at: u64) -> u16 {
+        be16(self.at(at, 2), 0)
+    }
+    pub fn be32(&mut self, at: u64) -> u32 {
+        be32(self.at(at, 4), 0)
+    }
+    pub fn be64(&mut self, at: u64) -> u64 {
+        be64(self.at(at, 8), 0)
+    }
+    pub fn le16(&mut self, at: u64) -> u16 {
+        le16(self.at(at, 2), 0)
+    }
+    pub fn le32(&mut self, at: u64) -> u32 {
+        le32(self.at(at, 4), 0)
+    }
+    pub fn le64(&mut self, at: u64) -> u64 {
+        le64(self.at(at, 8), 0)
+    }
+
+    /// Whether the file could end at `at`: it is the end of a sector, or zeros fill the
+    /// rest of it. Systems write whole sectors, and clear what follows the last byte.
+    pub fn ends_at(&mut self, at: u64) -> bool {
+        if at >= self.len() {
+            return at == self.len();
+        }
+        let rest = ((512 - at % 512) % 512) as usize;
+        self.at(at, rest).iter().all(|x| *x == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+
+    fn numbered(len: usize) -> Memory {
+        let mut data = vec![0u8; len];
+        for (i, x) in data.iter_mut().enumerate() {
+            *x = (i / 512) as u8;
+        }
+        Memory { data }
+    }
+
+    #[test]
+    fn a_cut_leaves_out_the_gap() {
+        let src = numbered(16 * 512);
+        let tape = Tape::new(&src, 1024, 16 * 512).cut(512, 1024).cut(1536, 512);
+        assert_eq!(tape.runs(0, 2048), vec![Run::new(1024, 512), Run::new(2560, 1024), Run::new(4096, 512)]);
+        let mut buf = vec![0u8; 4];
+        assert_eq!(tape.read(510, &mut buf), 4);
+        assert_eq!(buf, vec![2, 2, 5, 5]);
+        assert_eq!(tape.place(1536), 4096);
+        assert_eq!(tape.len(), 1536 + 8 * 512);
+        assert_eq!(tape.read(tape.len() - 1, &mut buf), 1);
+    }
+
+    #[test]
+    fn around_skips_live_files() {
+        let src = numbered(64 * 512);
+        let used = Ranges::build(vec![(8192, 100), (20480, 4096)]);
+        let tape = Tape::around(&src, 4096, 64 * 512, &used, u64::MAX);
+        assert_eq!(tape.runs(0, 16384), vec![Run::new(4096, 4096), Run::new(12288, 8192), Run::new(24576, 4096)]);
+    }
+
+    #[test]
+    fn a_window_reads_past_the_end_as_zeros() {
+        let src = Memory { data: vec![7u8; 1000] };
+        let mut w = Window::new(Tape::new(&src, 0, 1000));
+        assert_eq!(w.be32(998), 0x0707_0000);
+        assert!(!w.ends_at(600));
+        assert!(w.ends_at(1000) && w.ends_at(512));
+    }
+}
