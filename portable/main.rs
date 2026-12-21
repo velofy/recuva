@@ -10,6 +10,8 @@
 mod apfs;
 #[path = "../src/apfs_container.rt"]
 mod apfs_container;
+#[path = "../src/apfs_files.rt"]
+mod apfs_files;
 #[path = "../src/apfs_node.rt"]
 mod apfs_node;
 #[path = "../src/apfs_records.rt"]

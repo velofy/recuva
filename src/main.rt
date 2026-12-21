@@ -7,6 +7,7 @@
 
 mod apfs;
 mod apfs_container;
+mod apfs_files;
 mod apfs_node;
 mod apfs_records;
 mod api;

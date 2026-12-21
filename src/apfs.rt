@@ -1,10 +1,12 @@
 //! APFS: the current checkpoint, older ones, and orphaned nodes.
 
 use crate::apfs_container::{self as container, Container, Omap, Super};
+use crate::apfs_files::{self as files, Folders};
 use crate::apfs_node::{self as node, header, Place};
+use crate::apfs_records::Records;
 use crate::disk::Source;
 use crate::kernel::{le16, le32, le64};
-use crate::model::{FsKind, Hint, Hints, Sink, Volume};
+use crate::model::{FsKind, Hint, Hints, Origin, Sink, Volume};
 use crate::text;
 use std::collections::HashSet;
 
@@ -116,8 +118,59 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     }
     let (_, vols) = current(src, &c);
     for v in vols.iter() {
+        if sink.stopped() {
+            return;
+        }
         if v.encrypted {
             sink.note(locked(v));
+            continue;
+        }
+        let top = if vols.len() > 1 { v.name.clone() } else { String::new() };
+        if let Some(live) = read_live(src, &c.place, v, sink) {
+            report_live(&c.place, &live, &top, sink);
+        }
+    }
+}
+
+/// Reads the current file system tree of a volume.
+fn read_live(src: &dyn Source, place: &Place, v: &Vol, sink: &mut dyn Sink) -> Option<Records> {
+    let map = match Omap::load(src, place, v.omap, &mut HashSet::new()) {
+        Some(m) => m,
+        None => {
+            sink.note(format!("The object map of the APFS volume \"{}\" is damaged.", v.name));
+            return None;
+        }
+    };
+    let find = |oid: u64| -> Option<u64> { if v.sealed { Some(oid) } else { map.find(oid, v.xid).map(|m| m.address) } };
+    let root = find(v.root)?;
+    let mut records = Records::new();
+    let mut leaves = 0u64;
+    let done = node::walk(src, place, root, node::FS_TREE, &find, &mut HashSet::new(), &mut |_, leaf: &[u8]| {
+        records.add(leaf);
+        leaves += 1;
+        if leaves % 4096 == 0 {
+            sink.progress(records.inodes.len() as u64, v.files);
+        }
+        !sink.stopped()
+    });
+    let broken = done.broken + map.broken;
+    if broken > 0 {
+        sink.note(format!("{} blocks of the APFS volume \"{}\" are damaged, so some of its files are missing.", broken, v.name));
+    }
+    records.sort();
+    Some(records)
+}
+
+fn report_live(place: &Place, live: &Records, top: &str, sink: &mut dyn Sink) {
+    let mut folders = Folders::new(vec![live], top);
+    for i in live.inodes.iter() {
+        if !i.is_file() {
+            continue;
+        }
+        for (parent, name) in files::names(live, i) {
+            let path = folders.path(parent);
+            let (file, _) = files::build(place, live, i, &name, path, Origin::Live);
+            sink.emit(file);
         }
     }
 }
@@ -252,6 +305,11 @@ pub mod forge {
             self.slot = (self.slot + 1) % 4;
         }
 
+        /// Writes content at a block address of its own and returns that.
+        pub fn content(&mut self, byte: u8, len: usize) -> u64 {
+            self.write(&vec![byte; len])
+        }
+
         pub fn source(&self) -> Memory {
             Memory { data: self.data.clone() }
         }
@@ -262,6 +320,52 @@ pub mod forge {
 mod tests {
     use super::forge::*;
     use super::*;
+    use crate::apfs_records::forge::*;
+    use crate::content;
+    use crate::disk::Memory;
+    use crate::model::Found;
+
+    #[derive(Default)]
+    struct Bag {
+        files: Vec<Found>,
+        notes: Vec<String>,
+    }
+
+    impl Sink for Bag {
+        fn emit(&mut self, file: Found) {
+            self.files.push(file);
+        }
+        fn progress(&mut self, _done: u64, _total: u64) {}
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn note(&mut self, text: String) {
+            self.notes.push(text);
+        }
+    }
+
+    impl Bag {
+        fn list(&self) -> Vec<String> {
+            self.files.iter().map(|f| format!("{} {}/{}", f.origin.name(), f.path, f.name)).collect()
+        }
+    }
+
+    fn scanned(image: &Image) -> (Memory, Bag) {
+        let src = image.source();
+        let vol = probe(&src, 0, src.size()).unwrap();
+        let mut bag = Bag::default();
+        scan(&src, &vol, &mut bag);
+        (src, bag)
+    }
+
+    fn bytes(src: &Memory, file: &Found) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        content::stream(src, file, &mut |part: &[u8]| {
+            out.extend_from_slice(part);
+            true
+        });
+        out
+    }
 
     #[test]
     fn recognizes_a_container() {
@@ -276,5 +380,43 @@ mod tests {
         let c = Container::open(&src, 0).unwrap();
         image.data[c.checkpoints[0].omap as usize * 4096 + 100] ^= 1;
         assert_eq!(probe(&image.source(), 0, src.size()).unwrap().label, "Holiday");
+    }
+
+    #[test]
+    fn lists_live_files_with_their_folders() {
+        let mut image = Image::new(256, 1);
+        let a = image.content(1, 5000);
+        let b = image.content(2, 4096);
+        let leaves = vec![
+            vec![
+                name(2, "Pictures", 20, true, true),
+                name(2, "link", 30, false, true),
+                inode(20, 2, 20, 0x41ED, 0, "Pictures"),
+                name(20, "cat.jpg", 30, false, true),
+            ],
+            vec![inode(30, 20, 30, 0x81A4, 9000, "cat.jpg"), extent(30, 0, 8192, a), extent(30, 8192, 4096, b)],
+        ];
+        image.checkpoint(3, &[State { name: "Main", flags: 1, leaves }]);
+        let (src, bag) = scanned(&image);
+        assert_eq!(bag.list(), vec!["live /link", "live Pictures/cat.jpg"]);
+        let got = bytes(&src, &bag.files[1]);
+        assert_eq!(got.len(), 9000);
+        assert!(got[..5000].iter().all(|x| *x == 1) && got[5000..8192].iter().all(|x| *x == 0));
+        assert!(got[8192..].iter().all(|x| *x == 2));
+        assert_eq!((bag.files[1].created, bag.files[1].modified), (1_700_000_000, 1_700_000_100));
+    }
+
+    #[test]
+    fn keeps_volumes_apart_and_says_which_is_encrypted() {
+        let mut image = Image::new(256, 1);
+        let mut one = Vec::new();
+        for flags in [1u64, 1, 0] {
+            let leaves = vec![vec![name(2, "a.txt", 30, false, true), inode(30, 2, 30, 0x81A4, 0, "a.txt")]];
+            one.push(State { name: if one.is_empty() { "One" } else { "Two" }, flags, leaves });
+        }
+        image.checkpoint(3, &one);
+        let (_, bag) = scanned(&image);
+        assert_eq!(bag.list(), vec!["live One/a.txt", "live Two/a.txt"]);
+        assert_eq!(bag.notes.len(), 1);
     }
 }
