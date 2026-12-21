@@ -1,0 +1,316 @@
+//! Sound that is a chain of small frames, each with a header: MP3 and AAC (ADTS).
+
+use crate::carve::Carved;
+use crate::disk::{read_vec, Source};
+use crate::join::{follow, made, over, title, Rules, Step, Walk};
+use crate::kernel::{be32, le32, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::{utf16be, utf16le, utf8};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Form {
+    /// MPEG audio, layers II and III.
+    Mpeg,
+    Adts,
+}
+
+/// What a frame's header says: the bits that every frame of a file shares, and its length.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Head {
+    key: u32,
+    len: u32,
+}
+
+const RATES: [[u32; 15]; 4] = [
+    // MPEG-1 layers III and II, then MPEG-2 layers III and II, in kbit/s.
+    [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+];
+
+fn head(form: Form, b: &[u8]) -> Option<Head> {
+    let x = be32(b, 0);
+    if form == Form::Adts {
+        let len = (x & 3) << 11 | (u8_at(b, 4) as u32) << 3 | u8_at(b, 5) as u32 >> 5;
+        let fits = x >> 20 == 0xFFF && x >> 17 & 3 == 0 && x >> 10 & 15 < 13 && len > 8;
+        return if fits { Some(Head { key: x & 0xFFFF_FDC0, len }) } else { None };
+    }
+    let (version, layer, rate, hz) = (x >> 19 & 3, x >> 17 & 3, x >> 12 & 15, x >> 10 & 3);
+    if x >> 21 != 0x7FF || version == 1 || !(layer == 1 || layer == 2) || rate == 0 || rate == 15 || hz == 3 || x & 3 == 2 {
+        return None;
+    }
+    let first = version == 3;
+    let kbits = RATES[(if first { 0 } else { 2 }) + (layer == 2) as usize][rate as usize];
+    let base = [44_100u32, 48_000, 32_000][hz as usize] >> if first { 0 } else if version == 2 { 1 } else { 2 };
+    let samples = if first || layer == 2 { 144_000 } else { 72_000 };
+    Some(Head { key: x & 0xFFFE_0C00, len: samples * kbits / base + (x >> 9 & 1) })
+}
+
+/// Whether a chain of frames starts here. Every header in view has to fit.
+pub fn starts(b: &[u8]) -> Option<Form> {
+    for form in [Form::Mpeg, Form::Adts] {
+        let first = match head(form, b) {
+            Some(h) => h,
+            None => continue,
+        };
+        let mut at = first.len as usize;
+        let mut count = 1;
+        while at + 8 <= b.len() && count < 8 {
+            match head(form, &b[at..]) {
+                Some(h) if h.key == first.key => at += h.len as usize,
+                _ => break,
+            }
+            count += 1;
+        }
+        if count >= 8 || count >= 3 && at + 8 > b.len() {
+            return Some(form);
+        }
+    }
+    None
+}
+
+/// The size of an ID3v2 tag, which can come before any kind of sound.
+pub fn tag_size(b: &[u8]) -> Option<u64> {
+    let size = be32(b, 6);
+    if !b.starts_with(b"ID3") || !(2..=4).contains(&b[3]) || b[4] == 0xFF || b[5] & 15 != 0 || size & 0x8080_8080 != 0 {
+        return None;
+    }
+    Some(sevens(size) as u64 + if b[5] & 16 != 0 { 20 } else { 10 })
+}
+
+/// A number with seven bits in each byte.
+fn sevens(x: u32) -> u32 {
+    (x & 0x7F) | (x >> 8 & 0x7F) << 7 | (x >> 16 & 0x7F) << 14 | (x >> 24 & 0x7F) << 21
+}
+
+#[derive(Clone)]
+struct Frames {
+    at: u64,
+    form: Form,
+    key: u32,
+    count: u32,
+    /// Only tags are left.
+    ended: bool,
+}
+
+impl Walk for Frames {
+    fn at(&self) -> u64 {
+        self.at
+    }
+
+    fn step(&mut self, w: &mut Window) -> Step {
+        if self.at == 0
+            && let Some(size) = tag_size(w.at(0, 10))
+        {
+            self.at = size;
+            return if size + 4 < w.len() { Step::More } else { Step::Bad };
+        }
+        if self.count == 0 {
+            // Some programs leave zeros between the tag and the sound.
+            let mut skip = 0u64;
+            while skip < 8192 && w.u8(self.at + skip) == 0 {
+                skip += 1;
+            }
+            self.at += skip;
+        }
+        let mut b = [0u8; 32];
+        b.copy_from_slice(w.at(self.at, 32));
+        if !self.ended
+            && let Some(h) = head(self.form, &b)
+            && (self.count == 0 || h.key == self.key)
+            && self.at + h.len as u64 <= w.len()
+        {
+            self.key = h.key;
+            self.count += 1;
+            self.at += h.len as u64;
+            return Step::More;
+        }
+        let tag = closing_tag(&b);
+        if self.count > 0 && tag > 0 && self.at + tag <= w.len() {
+            self.ended = true;
+            self.at += tag;
+            return Step::More;
+        }
+        if self.count == 0 { Step::Bad } else { over(w, self.at) }
+    }
+}
+
+/// The size of a tag after the sound: ID3v1 or APE.
+fn closing_tag(b: &[u8]) -> u64 {
+    if b.starts_with(b"TAG") {
+        return 128;
+    }
+    if b.starts_with(b"APETAGEX") && le32(b, 20) & 0x2000_0000 != 0 && le32(b, 12) < 1 << 24 {
+        return le32(b, 12) as u64 + 32;
+    }
+    0
+}
+
+/// Whether a frame before this place leads here: then this is the middle of a file.
+fn in_the_middle(src: &dyn Source, form: Form, off: u64) -> bool {
+    let n = 2048u64.min(off);
+    let b = read_vec(src, off - n, n as usize + 8);
+    let here = head(form, &b[n as usize..]);
+    (0..n as usize).any(|at| match (head(form, &b[at..]), here) {
+        (Some(h), Some(me)) => at + h.len as usize == n as usize && h.key == me.key,
+        _ => false,
+    })
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let tag = tag_size(w.at(0, 10)).unwrap_or(0);
+    let form = match starts(w.at(0, 4096)) {
+        Some(form) => form,
+        // The tag's own bytes may be in two pieces, so the sound isn't always where it says.
+        None => starts(w.at(tag, 4096)).unwrap_or(Form::Mpeg),
+    };
+    if tag == 0 && in_the_middle(src, form, off) {
+        return None;
+    }
+    let mut walk = Frames { at: 0, form, key: 0, count: 0, ended: false };
+    let mut path = follow(&mut w, &mut walk, &Rules { used, reach: 64 << 20, steps: 6 });
+    if walk.count < 8 {
+        return None;
+    }
+    if path.joins > 0 && !size_fits(&mut w, tag, walk.at) {
+        path.guessed = true;
+    }
+    let ext = if form == Form::Adts {
+        "aac"
+    } else if walk.key >> 17 & 3 == 2 {
+        "mp2"
+    } else {
+        "mp3"
+    };
+    let name = name(&mut w, tag, walk.at);
+    made(&w, walk.at, path, used, ext, name, 0)
+}
+
+/// Whether the size in the first frame, if it has one, fits what was found.
+fn size_fits(w: &mut Window, tag: u64, end: u64) -> bool {
+    let b = w.at(tag, 64);
+    for at in [13usize, 21, 36] {
+        if matches!(&b[at..at + 4], b"Xing" | b"Info") && b[at + 7] & 3 == 3 {
+            let bytes = be32(b, at + 12) as u64;
+            return tag + bytes <= end && end <= tag + bytes + 65536;
+        }
+    }
+    true
+}
+
+/// The artist and the title from the tag at the start, or else from the one at the end.
+fn name(w: &mut Window, tag: u64, end: u64) -> String {
+    let b = w.tape.vec(0, tag.min(1 << 20) as usize);
+    let (mut song, mut by) = (String::new(), String::new());
+    let old = u8_at(&b, 3) == 2;
+    let (n, head) = if old { (3usize, 6usize) } else { (4, 10) };
+    let mut at = 10usize;
+    while at + head < b.len() && b[at] != 0 {
+        let size = match u8_at(&b, 3) {
+            2 => be32(&b, at + 2) as usize & 0xFF_FFFF,
+            3 => be32(&b, at + 4) as usize,
+            _ => sevens(be32(&b, at + 4)) as usize,
+        };
+        let body = b.get(at + head..(at + head).saturating_add(size)).unwrap_or(&[]);
+        match &b[at..at + n] {
+            b"TIT2" | b"TT2" => song = text(body),
+            b"TPE1" | b"TP1" => by = text(body),
+            _ => {}
+        }
+        at = at.saturating_add(head + size);
+    }
+    if song.is_empty() && end > 128 {
+        let b = w.at(end - 128, 128);
+        if b.starts_with(b"TAG") {
+            song = utf8(&b[3..33]);
+            by = utf8(&b[33..63]);
+        }
+    }
+    let (song, by) = (title(&song), title(&by));
+    if song.is_empty() || by.is_empty() { song } else { format!("{} - {}", by, song) }
+}
+
+/// Text in an ID3v2 frame. Its first byte says how it is written.
+fn text(b: &[u8]) -> String {
+    let body = b.get(1..).unwrap_or(&[]);
+    match b.first() {
+        Some(0) => body.iter().map(|x| *x as char).collect(),
+        Some(1) if body.starts_with(&[0xFE, 0xFF]) => utf16be(&body[2..]),
+        Some(1) if body.starts_with(&[0xFF, 0xFE]) => utf16le(&body[2..]),
+        Some(2) => utf16be(body),
+        Some(3) => utf8(body),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    fn mp3(count: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..count {
+            // 128 kbit/s at 44100 Hz: 417 bytes, and one more in some frames.
+            let pad = i % 49 != 0;
+            out.extend_from_slice(&[0xFF, 0xFB, if pad { 0x92 } else { 0x90 }, 0x64]);
+            out.resize(out.len() + 413 + pad as usize, 0x2A);
+        }
+        out
+    }
+
+    fn carved(file: &[u8], at: usize, gap: usize) -> Carved {
+        let mut data = vec![0u8; 4096];
+        data.extend_from_slice(&file[..at]);
+        data.resize(4096 + at + gap, 0x20);
+        data.extend_from_slice(&file[at..]);
+        data.resize(262_144, 0);
+        let src = Memory { data };
+        assert!(tag_size(file).is_some() || starts(file).is_some());
+        carve(&src, 4096, src.size(), &Ranges::new()).unwrap()
+    }
+
+    #[test]
+    fn an_mp3_with_tags_at_both_ends() {
+        let mut file = b"ID3\x03\0\0\0\0\0\x30TPE1\0\0\0\x05\0\0\0Anna".to_vec();
+        file.extend_from_slice(b"TIT2\0\0\0\x0D\0\0\x01\xFF\xFER\0a\0i\0n\0!\0");
+        file.resize(10 + 48, 0);
+        file.extend(mp3(300));
+        let size = file.len();
+        file.extend_from_slice(b"TAG");
+        file.resize(size + 128, 0x20);
+        let c = carved(&file, 0, 0);
+        assert_eq!((c.ext, c.size, c.health), ("mp3", file.len() as u64, Health::Good));
+        assert_eq!(c.name, "Anna - Rain!");
+        let c = carved(&file, 45056, 8192);
+        assert_eq!(c.runs, vec![Run::new(4096, 45056), Run::new(57344, file.len() as u64 - 45056)]);
+        assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+    }
+
+    #[test]
+    fn frames_in_the_middle_are_not_a_file() {
+        let data = mp3(1000);
+        // The first frame that starts a sector.
+        let at = (1..1000).map(|i| i * 512).find(|at| starts(&data[*at..]).is_some()).unwrap();
+        let src = Memory { data };
+        assert!(carve(&src, at as u64, src.size(), &Ranges::new()).is_none());
+        assert!(carve(&src, 0, src.size(), &Ranges::new()).is_some());
+    }
+
+    #[test]
+    fn aac_frames() {
+        let mut file: Vec<u8> = Vec::new();
+        for i in 0..200u32 {
+            let len = 300 + i % 50;
+            file.extend_from_slice(&[0xFF, 0xF1, 0x50, 0x80 | (len >> 11) as u8, (len >> 3) as u8, (len << 5) as u8 | 0x1F, 0xFC]);
+            file.resize(file.len() + len as usize - 7, 0x21);
+        }
+        let c = carved(&file, 36864, 4096);
+        assert_eq!(c.runs, vec![Run::new(4096, 36864), Run::new(45056, file.len() as u64 - 36864)]);
+        assert_eq!((c.ext, c.size, c.health), ("aac", file.len() as u64, Health::Good));
+    }
+}

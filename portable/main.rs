@@ -95,6 +95,8 @@ mod ext_scan;
 mod fat;
 #[path = "../src/flv.rt"]
 mod flv;
+#[path = "../src/frames.rt"]
+mod frames;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/hfs_files.rt"]
