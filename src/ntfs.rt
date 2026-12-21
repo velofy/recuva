@@ -4,6 +4,7 @@ use crate::disk::{read_vec, Source};
 use crate::model::{FsKind, Hint, Hints, Sink, Volume};
 use crate::ntfs_mft::{self as mft, Boot, Mft};
 use crate::ntfs_record as record;
+use crate::ntfs_tree::{report, Tree};
 use crate::text;
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
@@ -89,8 +90,11 @@ fn label(src: &dyn Source, table: &Mft) -> String {
 }
 
 /// Reports every live and deleted file that the volume's own records describe.
-pub fn scan(src: &dyn Source, vol: &Volume, _sink: &mut dyn Sink) {
-    let _table = reopen(src, vol);
+pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
+    if let Some(table) = reopen(src, vol) {
+        let records = table.load(src, sink);
+        report(&table.boot, records, &mut Tree::new(), vol.lost, sink);
+    }
 }
 
 /// Recognizes a structure of this file system at the start of a sector.

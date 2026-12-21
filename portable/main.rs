@@ -58,6 +58,8 @@ mod ntfs_make;
 mod ntfs_mft;
 #[path = "../src/ntfs_record.rt"]
 mod ntfs_record;
+#[path = "../src/ntfs_tree.rt"]
+mod ntfs_tree;
 #[path = "../src/parts.rt"]
 mod parts;
 #[cfg(target_os = "linux")]
