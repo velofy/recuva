@@ -1,5 +1,5 @@
 // What stays on every screen: the bar at the top.
-import { h, icon, keep, onGone, paint, settings, tool } from './core.js';
+import { button, dialog, h, icon, keep, onGone, paint, post, settings, tool } from './core.js';
 
 /** What the engine says about itself and the system. */
 export const state = {};
@@ -33,12 +33,29 @@ export function show(screen, path = []) {
   main.replaceChildren(screen);
 }
 
-onGone(() => {
-  document.getElementById('app').replaceChildren(h('div', { class: 'empty grow' },
-    icon('power'),
-    h('h2', null, 'Recuva has stopped'),
-    h('p', null, 'Its engine doesn’t answer any more. Nothing on the disk was changed. Start Recuva again to go on.')));
-});
+const over = words => document.getElementById('app').replaceChildren(h('div', { class: 'empty grow' }, icon('power'), h('h2', null, 'Recuva has stopped'), h('p', null, words)));
+onGone(() => over('Its engine doesn’t answer any more. Nothing on the disk was changed. Start Recuva again to go on.'));
+
+/** In a browser, closing the page leaves the engine running, maybe as an administrator. */
+function quit() {
+  const d = dialog('Quit Recuva', 'small',
+    h('header', null, h('h2', null, 'Quit Recuva?')),
+    h('p', { class: 'text' }, 'Results that were not recovered are lost. Finding them again needs another scan.'),
+    h('footer', null, h('div', { class: 'grow' }), button('Cancel', { onclick: () => d.close() }), button('Quit', {
+      class: 'primary',
+      async onclick() {
+        onGone(null);
+        await post('quit').catch(() => {});
+        d.close();
+        over('You can close this page.');
+      },
+    })));
+}
+
+/** Adds the buttons that depend on how the engine was started. */
+export function ready() {
+  if (!state.child) document.getElementById('bar').append(tool('power', 'Quit Recuva', { onclick: quit }));
+}
 
 document.getElementById('app').append(
   h('header', { id: 'bar' },

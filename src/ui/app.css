@@ -189,6 +189,8 @@ dialog { padding: 0; border: 1px solid var(--line); border-radius: 10px; backgro
 dialog[open] { display: flex; flex-direction: column; }
 dialog.wide { width: 760px; height: 560px; }
 dialog::backdrop { background: var(--veil); }
+dialog.small { width: 400px; }
+dialog > .text { padding: 0 20px 20px; }
 dialog > header { flex: none; display: flex; align-items: center; gap: 8px; padding: 14px 12px 12px 20px; }
 dialog > footer { flex: none; display: flex; align-items: center; gap: 8px; padding: 12px 16px 12px 20px; border-top: 1px solid var(--line); }
 dialog > footer button { height: 32px; padding: 0 16px; }
