@@ -3,7 +3,7 @@
 use crate::disk::{read_vec, Source};
 use crate::kernel::{fit, le16, le32, le64, u8_at};
 use crate::model::{push_run, Run, Sink};
-use crate::ntfs_record::{self as record, Record, Stream, DATA};
+use crate::ntfs_record::{self as record, number_of, Entry, Record, Stream, DATA, LIST};
 
 /// What a boot sector says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,6 +117,14 @@ impl Map {
         if self.runs[i].is_hole() { None } else { Some(self.runs[i].off.saturating_add(skip)) }
     }
 
+    /// How many bytes of a hole follow an offset of the content.
+    fn hole_at(&self, off: u64) -> u64 {
+        match self.find(off) {
+            Some((i, skip)) if self.runs[i].is_hole() => self.runs[i].len - skip,
+            _ => 0,
+        }
+    }
+
     /// Reads at an offset of the content. Holes and what is past the end become zeros.
     pub fn read(&self, src: &dyn Source, off: u64, buf: &mut [u8]) {
         let mut done = 0usize;
@@ -171,6 +179,23 @@ pub fn main_stream(r: &Record) -> Option<&Stream> {
     r.streams.iter().find(|s| s.kind == DATA && s.name.is_empty())
 }
 
+/// The most bytes that an attribute list can have, with some room.
+const MAX_LIST: u64 = 1024 * 1024;
+
+/// The entries of a record's attribute list. It has one if its attributes don't fit in one
+/// record.
+pub fn list_of(src: &dyn Source, boot: &Boot, r: &Record) -> Vec<Entry> {
+    match r.streams.iter().find(|s| s.kind == LIST) {
+        Some(s) if s.resident => record::entries(&s.inline),
+        Some(s) => {
+            let mut b = vec![0u8; s.size.min(MAX_LIST) as usize];
+            Map::new(place_runs(boot, &s.runs).0).read(src, 0, &mut b);
+            record::entries(&b)
+        }
+        None => Vec::new(),
+    }
+}
+
 /// A volume's master file table.
 #[derive(Clone, Debug)]
 pub struct Mft {
@@ -189,7 +214,8 @@ impl Mft {
         for lcn in [boot.mft, boot.mirror] {
             let mut b = read_vec(src, boot.place(lcn), boot.record);
             if let Some(r) = record::parse(&mut b, boot.place(lcn)) {
-                if let Some(mft) = Mft::from_record(boot, &r) {
+                if let Some(mut mft) = Mft::from_record(boot, &r) {
+                    mft.extend(src, &r);
                     return Some(mft);
                 }
             }
@@ -205,8 +231,45 @@ impl Mft {
         }
         let (runs, _) = place_runs(boot, &own.runs);
         let map = Map::new(runs);
-        let size = if own.size == 0 { map.len() } else { own.size.min(map.len()) };
-        Some(Mft { boot: *boot, map, count: size / boot.record as u64, made: r.created })
+        let mut out = Mft { boot: *boot, map, count: 0, made: r.created };
+        out.resize(own.size);
+        Some(out)
+    }
+
+    /// Adds the rest of a table that has too many runs for its own record. The parts are in
+    /// other records of the table, which the parts before them already reach.
+    fn extend(&mut self, src: &dyn Source, r: &Record) {
+        let own = match main_stream(r) {
+            Some(own) => own,
+            None => return,
+        };
+        let mut parts = list_of(src, &self.boot, r);
+        parts.retain(|e| e.kind == DATA && !e.named && e.vcn > 0);
+        parts.sort_by(|a, b| a.vcn.cmp(&b.vcn));
+        let mut next = own.clusters;
+        for part in parts {
+            let holder = self.record(src, number_of(part.holder));
+            let found = holder.as_ref().and_then(|h| h.streams.iter().find(|s| s.kind == DATA && s.vcn == part.vcn));
+            let more = match found {
+                Some(more) if part.vcn >= next => more,
+                _ => continue,
+            };
+            let mut runs = std::mem::take(&mut self.map.runs);
+            push_run(&mut runs, Run::hole((part.vcn - next).saturating_mul(self.boot.cluster)));
+            for run in place_runs(&self.boot, &more.runs).0 {
+                push_run(&mut runs, run);
+            }
+            next = part.vcn + more.clusters;
+            self.map = Map::new(runs);
+            // The next part's record can be in this part.
+            self.resize(own.size);
+        }
+    }
+
+    /// Counts the records. No size from the disk gives more than the volume can hold.
+    fn resize(&mut self, size: u64) {
+        let bytes = if size == 0 { self.map.len() } else { size.min(self.map.len()) };
+        self.count = bytes.min(self.boot.bytes()) / self.boot.record as u64;
     }
 
     /// Reads one record.
@@ -252,6 +315,9 @@ impl Mft {
     /// Reads `n` records that follow each other.
     fn batch(&self, src: &dyn Source, first: u64, n: u64) -> Vec<Record> {
         let size = self.boot.record as u64;
+        if self.map.hole_at(first * size) >= n * size {
+            return Vec::new();
+        }
         let mut b = vec![0u8; (n * size) as usize];
         self.map.read(src, first * size, &mut b);
         let mut out = Vec::with_capacity(n as usize);
@@ -359,5 +425,28 @@ mod tests {
             *x = 0;
         }
         assert!(Mft::open(&v.source(), &at).is_none());
+    }
+
+    #[test]
+    fn a_table_in_pieces() {
+        let mut v = make::Disk::small();
+        v.system("");
+        // 64 records in place, 32 more elsewhere, and the last 32 described by record 70.
+        let cs = v.boot.cluster;
+        let size = 128 * 1024;
+        let first = make::stored(DATA, "", 0, 0, 0, &[Run::new(16, 64), Run::new(300, 32)], size, size, cs);
+        let list = [make::entry(DATA, "", 0, 0), make::entry(DATA, "", 96, record::reference(70, 1))].concat();
+        let name = make::name(record::ROOT, "$MFT", 3, false);
+        let r = make::record(1024, 0, 1, 1, 0, &[make::resident(LIST, "", &list), name, first]);
+        v.record(0, &r);
+        let rest = make::stored(DATA, "", 0, 0, 96, &[Run::new(500, 32)], 0, 0, cs);
+        v.put(306, &make::record(1024, 70, 1, 1, record::reference(0, 1), &[rest]));
+        v.put(531, &make::record(1024, 127, 1, 1, 0, &[make::name(record::ROOT, "last", 1, false)]));
+        let src = v.source();
+        let mft = Mft::open(&src, &v.boot).unwrap();
+        assert_eq!(mft.count, 128);
+        assert_eq!(mft.record(&src, 127).unwrap().names[0].text, "last");
+        let all = mft.load(&src, &mut make::Bag::default());
+        assert_eq!(all.iter().map(|r| r.number).collect::<Vec<u64>>(), [0, 1, 3, 5, 70, 127]);
     }
 }

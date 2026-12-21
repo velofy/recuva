@@ -129,6 +129,21 @@ pub fn name(parent: u64, name: &str, space: u8, dir: bool) -> Vec<u8> {
     resident(0x30, "", &name_value(parent, name, space, dir))
 }
 
+/// An entry of an attribute list.
+pub fn entry(kind: u32, name: &str, vcn: u64, holder: u64) -> Vec<u8> {
+    let name = utf16(name);
+    let mut b = vec![0u8; (0x1A + name.len()).div_ceil(8) * 8];
+    let len = b.len() as u16;
+    put(&mut b, 0, &kind.to_le_bytes());
+    put(&mut b, 4, &len.to_le_bytes());
+    b[6] = (name.len() / 2) as u8;
+    b[7] = 0x1A;
+    put(&mut b, 8, &vcn.to_le_bytes());
+    put(&mut b, 0x10, &holder.to_le_bytes());
+    put(&mut b, 0x1A, &name);
+    b
+}
+
 /// Puts the update sequence into a record or an index block.
 pub fn protect(b: &mut [u8], list: usize) {
     let count = b.len() / 512 + 1;
