@@ -293,6 +293,8 @@ pub enum Hint {
     ExtSuper,
     /// A block of an ext3 or ext4 journal.
     ExtJournal,
+    /// A block that maps a file of ext2, ext3 or ext4: pointers to its blocks, or extents.
+    ExtMap,
     /// An APFS container superblock (`NXSB`).
     ApfsContainer,
     /// An APFS volume superblock (`APSB`).
