@@ -23,6 +23,10 @@ const PLACES: usize = 64;
 /// How near is near enough: by chance, one lower half in 128 is.
 const NEAR: u32 = 256;
 
+/// How far behind a folder to look for its next part, and how far for all folders together.
+const SEARCH: u64 = 64 * 1024 * 1024;
+const ALL_SEARCHES: u64 = 512 * 1024 * 1024;
+
 /// A folder to read.
 struct Folder {
     cluster: u32,
@@ -53,6 +57,8 @@ pub struct Tree<'a> {
     gone: Vec<Gone>,
     /// Clusters in which the sweep saw a folder go on, in order.
     more: Vec<u32>,
+    /// How many bytes `search` may still go over.
+    budget: u64,
     /// The files among them, once the folders were read.
     files: Vec<Gone>,
 }
@@ -66,14 +72,14 @@ impl<'a> Tree<'a> {
     pub fn new(src: &'a dyn Source, g: &Geometry, sink: &mut dyn Sink) -> Tree<'a> {
         let mut table = Table::new(src, g);
         let used = table.used(sink);
-        Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new(), more: Vec::new(), files: Vec::new() }
+        Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new(), more: Vec::new(), budget: ALL_SEARCHES, files: Vec::new() }
     }
 
     /// The folders of a volume that was formatted. Its tables are gone, and `used` has the
     /// clusters that were written since.
     pub fn old(src: &'a dyn Source, g: &Geometry, used: Bits) -> Tree<'a> {
         let table = Table::new(src, g);
-        Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new(), more: Vec::new(), files: Vec::new() }
+        Tree { src, g: g.clone(), table, used, claims: Vec::new(), seen: HashSet::new(), gone: Vec::new(), more: Vec::new(), budget: ALL_SEARCHES, files: Vec::new() }
     }
 
     pub fn used(&self) -> &Bits {
@@ -285,6 +291,10 @@ impl<'a> Tree<'a> {
             let mut found = false;
             let mut nexts: Vec<u32> = places.into_iter().filter_map(|p| self.used.next_free(p)).collect();
             nexts.extend(self.alike(last, &recent));
+            let more = nexts.iter().any(|c| *c != last && self.goes_on_at(*c));
+            if !more {
+                nexts.extend(self.search(last, &recent));
+            }
             for next in nexts {
                 let more = read_vec(self.src, self.g.grid.offset(next), size);
                 if next != last && fat_dir::continues(&more) {
@@ -302,17 +312,44 @@ impl<'a> Tree<'a> {
         }
     }
 
+    fn goes_on_at(&self, cluster: u32) -> bool {
+        fat_dir::continues(&read_vec(self.src, self.g.grid.offset(cluster), self.g.grid.cluster as usize))
+    }
+
+    /// Whether a folder goes on in a cluster with names like the last ones of `recent`.
+    fn names_fit(&self, cluster: u32, recent: &[Entry]) -> bool {
+        let raw = read_vec(self.src, self.g.grid.offset(cluster), self.g.grid.cluster as usize);
+        let mine = recent.iter().rev().find_map(|e| fat_dir::pattern(&e.name));
+        // The first name can be cut, because its start is in the part before this one.
+        let list = fat_dir::parse(&raw, self.g.wide());
+        let alike = list.iter().take(4).any(|e| fat_dir::pattern(&e.name) == mine);
+        mine.is_some() && alike && fat_dir::continues(&raw)
+    }
+
     /// The next cluster that the sweep saw a folder go on in, if its files have names like
     /// the last ones of this folder.
     fn alike(&self, last: u32, recent: &[Entry]) -> Option<u32> {
-        let mine = recent.iter().rev().find_map(|e| fat_dir::pattern(&e.name))?;
         let from = self.more.partition_point(|c| *c <= last);
-        for c in self.more[from..].iter().take(16) {
-            let raw = read_vec(self.src, self.g.grid.offset(*c), self.g.grid.cluster as usize);
-            let first = fat_dir::parse(&raw, self.g.wide()).iter().find_map(|e| fat_dir::pattern(&e.name));
-            if !self.used.get(*c) && first.as_ref() == Some(&mine) {
-                return Some(*c);
+        self.more[from..].iter().take(16).copied().find(|c| !self.used.get(*c) && self.names_fit(*c, recent))
+    }
+
+    /// Looks for the next part of a folder in the free clusters behind it. Some tools write
+    /// a folder's entries after all of its files. The sweep finds such a part anywhere.
+    fn search(&mut self, last: u32, recent: &[Entry]) -> Option<u32> {
+        if !self.more.is_empty() {
+            return None;
+        }
+        let mut at = last.saturating_add(1);
+        let mut left = (SEARCH / self.g.grid.cluster).min(self.budget / self.g.grid.cluster);
+        while left > 0 {
+            let next = self.used.next_free(at)?;
+            let first = read_vec(self.src, self.g.grid.offset(next), 512);
+            self.budget = self.budget.saturating_sub(self.g.grid.cluster);
+            if fat_dir::goes_on(&first) && self.names_fit(next, recent) {
+                return Some(next);
             }
+            at = next.saturating_add(1);
+            left -= 1;
         }
         None
     }
