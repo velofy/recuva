@@ -3,6 +3,7 @@
 use crate::disk::{read_vec, Source};
 use crate::ext_fs::Fs;
 use crate::ext_map::Budget;
+use crate::ext_old::Old;
 use crate::ext_sb::{self, Super};
 use crate::ext_scan::State;
 use crate::kernel::{le16, u8_at};
@@ -51,6 +52,8 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     let mut budget = Budget::new();
     let mut state = State::read(&fs, &mut budget, sink);
     state.report(&fs, &mut budget, sink);
+    let mut old = Old::collect(&fs, &mut state, &mut budget, sink);
+    old.report(&fs, &mut state, &mut budget, sink);
 }
 
 /// Recognizes a structure of this file system at the start of a sector.

@@ -43,6 +43,8 @@ mod ext_inode;
 mod ext_make;
 #[path = "../src/ext_map.rt"]
 mod ext_map;
+#[path = "../src/ext_old.rt"]
+mod ext_old;
 #[path = "../src/ext_sb.rt"]
 mod ext_sb;
 #[path = "../src/ext_scan.rt"]

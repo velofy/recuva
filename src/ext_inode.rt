@@ -26,6 +26,8 @@ pub struct Inode {
     pub deleted: u32,
     /// The block map: pointers, the root of an extent tree, or a small file's first bytes.
     pub map: [u8; 60],
+    /// The content, if the inode holds it. It can be longer than the size.
+    pub inline: Vec<u8>,
 }
 
 impl Inode {
@@ -34,6 +36,7 @@ impl Inode {
         let mode = le16(raw, 0);
         // Only a file can be larger than 4 GiB. A folder kept something else there once.
         let high = if mode & 0xF000 == 0x8000 { (le32(raw, 108) as u64) << 32 } else { 0 };
+        let flags = le32(raw, 32);
         let mut map = [0u8; 60];
         if raw.len() >= 100 {
             map.copy_from_slice(&raw[40..100]);
@@ -45,7 +48,7 @@ impl Inode {
             ino,
             mode,
             links: le16(raw, 26),
-            flags: le32(raw, 32),
+            flags,
             size: le32(raw, 4) as u64 | high,
             generation: le32(raw, 100),
             created: time(more(144), more(148)),
@@ -53,6 +56,7 @@ impl Inode {
             modified: time(le32(raw, 16), more(136)),
             deleted: le32(raw, 20),
             map,
+            inline: if flags & FLAG_INLINE != 0 { inline_data(raw) } else { Vec::new() },
         }
     }
 
@@ -99,7 +103,7 @@ pub fn sum_fits(fs: &Fs, ino: u32, raw: &[u8]) -> Option<bool> {
 
 /// The content of a file that is stored in its inode: 60 bytes in place of the block map,
 /// and the rest in the attribute `system.data`.
-pub fn inline_data(raw: &[u8]) -> Vec<u8> {
+fn inline_data(raw: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     if raw.len() < 100 {
         return out;

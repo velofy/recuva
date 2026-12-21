@@ -24,6 +24,7 @@ mod ext_inode;
 #[cfg(test)]
 mod ext_make;
 mod ext_map;
+mod ext_old;
 mod ext_sb;
 mod ext_scan;
 mod fat;
