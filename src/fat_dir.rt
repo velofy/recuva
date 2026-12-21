@@ -37,8 +37,12 @@ pub fn parse(raw: &[u8], wide: bool) -> Vec<Entry> {
             continue;
         }
         let deleted = e[0] == DELETED || ended;
+        let name = match long_name(raw, i, deleted) {
+            Some(long) => long,
+            None => short_name(e),
+        };
         out.push(Entry {
-            name: short_name(e),
+            name,
             deleted,
             dir: e[11] & DIRECTORY != 0,
             cluster: cluster(e, wide),
@@ -132,6 +136,106 @@ fn short_name(e: &[u8]) -> String {
     if ext.is_empty() { stem } else { format!("{}.{}", stem, ext) }
 }
 
+/// The checksum of a short name that each piece of its long name has.
+fn checksum(short: &[u8]) -> u8 {
+    let mut sum = 0u8;
+    for x in short.iter() {
+        sum = sum.rotate_right(1).wrapping_add(*x);
+    }
+    sum
+}
+
+/// The first letter that a deleted short name had. Deletion overwrites it, but only one
+/// letter gives the checksum that the long name's pieces still have.
+fn lost_letter(e: &[u8], sum: u8) -> Option<u8> {
+    let mut b = [0u8; 11];
+    b.copy_from_slice(&e[..11]);
+    for x in 1..=255u8 {
+        b[0] = x;
+        if checksum(&b) == sum {
+            let fine = x == 0x05 || (x > b' ' && x != DELETED && fits(x));
+            return if fine { Some(x) } else { None };
+        }
+    }
+    None
+}
+
+/// The UTF-16 units of a long name's piece, and whether it has the name's end.
+fn piece(p: &[u8]) -> (Vec<u8>, bool) {
+    let mut out: Vec<u8> = Vec::with_capacity(26);
+    for range in [1..11usize, 14..26, 28..32] {
+        for pair in p[range].chunks_exact(2) {
+            if pair[0] == 0 && pair[1] == 0 {
+                return (out, true);
+            }
+            out.extend_from_slice(pair);
+        }
+    }
+    (out, false)
+}
+
+/// The long name of entry `at`. Its pieces are the entries before it, the last one first.
+/// Deletion overwrites their numbers, so then their order and the checksum tell.
+fn long_name(raw: &[u8], at: usize, deleted: bool) -> Option<String> {
+    let e = &raw[at * ENTRY..(at + 1) * ENTRY];
+    let erased = e[0] == DELETED;
+    let mut sum = checksum(&e[..11]);
+    let mut units: Vec<u8> = Vec::new();
+    let mut whole = false;
+    for n in 1..=20usize {
+        if n > at {
+            break;
+        }
+        let p = &raw[(at - n) * ENTRY..(at - n + 1) * ENTRY];
+        let numbered = p[0] & 0x3F == n as u8 && p[0] & 0x80 == 0;
+        if p[11] & 0x3F != LONG || p[12] != 0 || le16(p, 26) != 0 || !(numbered || (deleted && p[0] == DELETED)) {
+            break;
+        }
+        if n == 1 && erased {
+            sum = p[13];
+        }
+        if p[13] != sum {
+            break;
+        }
+        let (part, end) = piece(p);
+        units.extend_from_slice(&part);
+        whole = end || (numbered && p[0] & 0x40 != 0);
+        if whole {
+            break;
+        }
+    }
+    if units.is_empty() || (!deleted && !whole) {
+        return None;
+    }
+    let mut name = text::utf16le(&units);
+    if !text::plausible(&name) {
+        return None;
+    }
+    if erased {
+        // The pieces of another file can be in front of this one.
+        let letter = lost_letter(e, sum)?;
+        let first = name.chars().find(|c| *c != '.' && *c != ' ')?;
+        if first.is_ascii_alphanumeric() && first.to_ascii_uppercase() as u32 != letter as u32 {
+            return None;
+        }
+    }
+    if !whole {
+        // A newer entry took the end of the name. If the extension went too, the short
+        // name still has the start of it.
+        let ext = text::cp437(trim(&e[8..11]));
+        let (stem, has) = match name.rfind('.') {
+            Some(dot) => (name[..dot].to_string(), name[dot + 1..].to_uppercase()),
+            None => (name.clone(), String::new()),
+        };
+        if !ext.is_empty() && !has.starts_with(ext.as_str()) {
+            // Part of the extension can be left too.
+            let stem = if ext.starts_with(has.as_str()) { stem } else { name };
+            name = format!("{}.{}", stem, ext.to_lowercase());
+        }
+    }
+    Some(name)
+}
+
 fn trim(b: &[u8]) -> &[u8] {
     let mut n = b.len();
     while n > 0 && b[n - 1] == b' ' {
@@ -162,6 +266,82 @@ pub mod tests {
         put16(&mut e, 26, cluster as u16);
         put32(&mut e, 28, size);
         e
+    }
+
+    /// The entries of a file with a long name: its pieces, and then its short entry.
+    pub fn long(name: &str, short_entry: Vec<u8>) -> Vec<u8> {
+        let mut units: Vec<u16> = name.encode_utf16().collect();
+        if units.len() % 13 != 0 {
+            units.push(0);
+            while units.len() % 13 != 0 {
+                units.push(0xFFFF);
+            }
+        }
+        let count = units.len() / 13;
+        let mut out = Vec::new();
+        for n in (0..count).rev() {
+            let mut p = vec![0u8; 32];
+            p[0] = (n + 1) as u8 | if n + 1 == count { 0x40 } else { 0 };
+            p[11] = 0x0F;
+            p[13] = checksum(&short_entry[..11]);
+            for i in 0..13 {
+                let at = if i < 5 { 1 + i * 2 } else if i < 11 { 14 + (i - 5) * 2 } else { 28 + (i - 11) * 2 };
+                put16(&mut p, at, units[n * 13 + i]);
+            }
+            out.extend(p);
+        }
+        out.extend(short_entry);
+        out
+    }
+
+    /// Does what a system does to the entries of a deleted file.
+    pub fn delete(entries: &mut [u8]) {
+        for e in entries.chunks_exact_mut(32) {
+            e[0] = 0xE5;
+        }
+    }
+
+    #[test]
+    fn long_names() {
+        let names = [
+            "a",
+            "exactly13.jpg",
+            "fourteen c.jpg",
+            "twenty six character l.jpg",
+            "Urlaub in Österreich, Größe 1.jpeg",
+            "日本の写真 🗻 2026.heic",
+            "a name.with.dots.and spaces.txt",
+        ];
+        for name in names {
+            let first = if name.is_ascii() { name.as_bytes()[0].to_ascii_uppercase() } else { b'X' };
+            let mut e = short(b"XXXXXX~1JPG", 0x20, 9, 5);
+            e[0] = if name.starts_with('U') { b'U' } else { first };
+            let mut raw = long(name, e);
+            assert_eq!(parse(&raw, true)[0].name, name);
+            delete(&mut raw);
+            let old = parse(&raw, true);
+            assert!(old[0].deleted);
+            assert_eq!(old[0].name, name);
+        }
+    }
+
+    #[test]
+    fn pieces_of_another_file_are_not_used() {
+        let mut raw = long("holiday photo one.jpg", short(b"HOLIDA~1JPG", 0x20, 9, 5));
+        raw.truncate(raw.len() - 32);
+        raw.extend(short(b"OTHER   JPG", 0x20, 9, 5));
+        assert_eq!(parse(&raw, true)[0].name, "OTHER.JPG");
+        delete(&mut raw);
+        assert_eq!(parse(&raw, true)[0].name, "_THER.JPG");
+    }
+
+    #[test]
+    fn a_name_whose_end_was_overwritten() {
+        let mut raw = long("holiday photo number one.jpeg", short(b"HOLIDA~1JPE", 0x20, 9, 5));
+        delete(&mut raw);
+        assert_eq!(parse(&raw[32..], true)[0].name, "holiday photo number one.jpe");
+        assert_eq!(parse(&raw[64..], true)[0].name, "holiday photo.jpe");
+        assert_eq!(parse(&raw[96..], true)[0].name, "_OLIDA~1.JPE");
     }
 
     #[test]
