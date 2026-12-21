@@ -234,6 +234,7 @@ impl<'a> Tree<'a> {
                 start: e.cluster,
                 sure: true,
                 firm: false,
+                by_size: true,
                 stored: e.valid,
                 known,
                 born: e.born,
