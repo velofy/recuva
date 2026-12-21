@@ -2,6 +2,7 @@
 
 use crate::fat_table::{add_piece, Pieces};
 use crate::model::{push_run, Run};
+use crate::ranges::Ranges;
 
 /// Where the clusters of a volume are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +73,35 @@ impl Bits {
             self.words[(i / 64) as usize] |= (u64::MAX >> (64 - n)) << (i % 64);
             c += n;
         }
+    }
+
+    /// Adds the clusters in use to a list of byte ranges.
+    pub fn ranges(&self, grid: &Grid, out: &mut Vec<(u64, u64)>) {
+        let mut at = 2u32;
+        while at - 2 < self.count {
+            let free = self.free_run(at, u32::MAX);
+            let from = at.saturating_add(free);
+            let to = self.next_free(from).unwrap_or(self.count.saturating_add(2));
+            if to > from {
+                out.push((grid.offset(from), ((to - from) as u64).saturating_mul(grid.cluster)));
+            }
+            at = to.max(from).max(at.saturating_add(1));
+        }
+    }
+
+    /// The clusters of a volume that touch byte ranges in use.
+    pub fn from_ranges(grid: &Grid, used: &Ranges) -> Bits {
+        let mut bits = Bits::new(grid.count);
+        let mut at = used.next_used(grid.data);
+        let end = grid.offset(grid.count.saturating_add(2));
+        while at < end {
+            let stop = used.next_free(at).min(end);
+            let first = (at - grid.data) / grid.cluster;
+            let last = (stop - 1 - grid.data) / grid.cluster;
+            bits.set_all(first as u32 + 2, (last - first) as u32 + 1);
+            at = used.next_used(stop);
+        }
+        bits
     }
 
     /// Whether a cluster is in use. What isn't on the volume is.
@@ -352,5 +382,21 @@ mod tests {
         let found = infer(8, 10, 5, &used, &Claims::default(), &mut there);
         // The second one went around clusters in use itself.
         assert_eq!(found, Layout { pieces: vec![(8, 4), (16, 4), (29, 2)], jumped: true, lost: false });
+    }
+
+    #[test]
+    fn clusters_and_byte_ranges() {
+        let from = Grid { data: 10_000, cluster: 1000, count: 100 };
+        let mut used = Bits::new(100);
+        used.set_all(5, 3);
+        used.set_all(90, 12);
+        let mut ranges = Vec::new();
+        used.ranges(&from, &mut ranges);
+        assert_eq!(ranges, vec![(13_000, 3000), (98_000, 12_000)]);
+        // A volume with other clusters in the same place.
+        let to = Grid { data: 8000, cluster: 4000, count: 25 };
+        let same = Bits::from_ranges(&to, &Ranges::build(ranges));
+        let found: Vec<u32> = (2..27).filter(|c| same.get(*c)).collect();
+        assert_eq!(found, [3, 24, 25, 26]);
     }
 }
