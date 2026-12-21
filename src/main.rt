@@ -80,6 +80,7 @@ mod movie;
 mod mpeg;
 mod ntfs;
 mod ogg;
+mod ole;
 mod packed;
 mod parts;
 mod photo;

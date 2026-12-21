@@ -1,0 +1,133 @@
+//! OLE2 files ([MS-CFB]): DOC, XLS, PPT and MSG. A small file system in sectors, with a table that
+//! says how each sector is used.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{made, Path};
+use crate::kernel::{le16, le32, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::utf16le;
+
+const MARK: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+const FREE: u32 = 0xFFFF_FFFF;
+const TABLE: u32 = 0xFFFF_FFFD;
+
+pub fn starts(b: &[u8]) -> bool {
+    b.starts_with(MARK) && le16(b, 28) == 0xFFFE && matches!((le16(b, 26), le16(b, 30)), (3, 9) | (4, 12)) && le32(b, 44) > 0
+}
+
+/// Reads the table of sectors. Says whether each of its own sectors is marked as such.
+fn table(w: &mut Window, b: &[u8], unit: u64) -> (Vec<u32>, bool) {
+    let count = (le32(b, 44) as usize).min(65536);
+    let mut places: Vec<u32> = (0..count.min(109)).map(|i| le32(b, 76 + i * 4)).collect();
+    // A large file lists the rest in sectors of their own, each with the next one's number at its end.
+    let mut next = le32(b, 68);
+    let each = unit as usize / 4 - 1;
+    while places.len() < count && next < TABLE - 2 {
+        let more = w.tape.vec((next as u64 + 1) * unit, unit as usize);
+        for i in 0..each.min(count - places.len()) {
+            places.push(le32(&more, i * 4));
+        }
+        if more.len() < unit as usize {
+            break;
+        }
+        next = le32(&more, each * 4);
+    }
+    let mut all: Vec<u32> = Vec::new();
+    let mut whole = places.len() == count;
+    for place in places.iter() {
+        let part = w.tape.vec((*place as u64 + 1) * unit, unit as usize);
+        whole &= part.len() == unit as usize;
+        all.extend(part.chunks_exact(4).map(|x| le32(x, 0)));
+    }
+    // Apple's programs leave the last sectors out of the table.
+    whole &= places.iter().all(|p| *p as usize >= all.len() || all[*p as usize] == TABLE);
+    (all, whole)
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let b = w.at(0, 512).to_vec();
+    let unit = 1u64 << le16(&b, 30);
+    let (table, marked) = table(&mut w, &b, unit);
+    let mut last = table.iter().rposition(|x| *x != FREE)? as u64;
+    // Parts that the table leaves out are in one piece each.
+    let mut beyond = |from: u32, count: u64| {
+        if from as usize >= table.len() && from < TABLE - 2 && count < 65536 {
+            last = last.max(from as u64 + count.max(1) - 1);
+        }
+    };
+    beyond(le32(&b, 48), 1);
+    beyond(le32(&b, 60), le32(&b, 64) as u64);
+    // The names of the streams say which program wrote it.
+    let mut ext = "";
+    let mut root = false;
+    let mut at = le32(&b, 48);
+    let mut steps = 0usize;
+    while at < TABLE - 2 && steps < table.len().min(4096) {
+        let part = w.tape.vec((at as u64 + 1) * unit, unit as usize);
+        for entry in part.chunks_exact(128) {
+            let n = (le16(entry, 64) as usize).clamp(2, 64) - 2;
+            let name = utf16le(&entry[..n]);
+            if name == "Root Entry" && u8_at(entry, 66) == 5 {
+                root = true;
+                beyond(le32(entry, 116), (le32(entry, 120) as u64).div_ceil(unit));
+            }
+            ext = match name.as_str() {
+                "WordDocument" => "doc",
+                "Workbook" | "Book" => "xls",
+                "PowerPoint Document" => "ppt",
+                "__properties_version1.0" => "msg",
+                "VisioDocument" => "vsd",
+                _ => ext,
+            };
+        }
+        at = match table.get(at as usize) {
+            Some(next) => *next,
+            None => break,
+        };
+        steps += 1;
+    }
+    let size = (last + 2) * unit;
+    if !root && !marked || size > w.len() {
+        return None;
+    }
+    let path = Path { whole: root && marked, ..Path::default() };
+    made(&w, size, path, used, if ext.is_empty() { "ole" } else { ext }, String::new(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::Health;
+
+    #[test]
+    fn a_small_document() {
+        let mut file = MARK.to_vec();
+        file.resize(512, 0);
+        file[24..32].copy_from_slice(&[0x3E, 0, 3, 0, 0xFE, 0xFF, 9, 0]);
+        file[44] = 1;
+        file[48] = 1;
+        file[68..76].copy_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+        // Sector 0 is the table, sector 1 the directory, and 2 to 9 are the text.
+        let mut table = vec![TABLE, 0xFFFF_FFFE, 3, 4, 5, 6, 7, 8, 9, 0xFFFF_FFFE];
+        table.resize(128, FREE);
+        file.extend(table.iter().flat_map(|x| x.to_le_bytes()));
+        for (name, kind) in [("Root Entry", 5u8), ("WordDocument", 2), ("", 0), ("", 0)] {
+            let mut entry: Vec<u8> = name.encode_utf16().flat_map(|x| x.to_le_bytes()).collect();
+            entry.resize(64, 0);
+            entry.extend_from_slice(&[(name.len() * 2 + 2) as u8, 0, kind]);
+            entry.resize(128, 0);
+            file.extend(entry);
+        }
+        file.resize(11 * 512, 0x42);
+        assert!(starts(&file));
+        let mut data = file.clone();
+        data.resize(65536, 0);
+        let src = Memory { data };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((c.ext, c.size, c.health), ("doc", file.len() as u64, Health::Good));
+    }
+}
