@@ -1,0 +1,337 @@
+//! The found files as the interface shows them: in folders, filtered, sorted and counted.
+//!
+//! A deep scan can find a million files. What a filter or a sort needs of each is kept in one
+//! flat array, so one pass over that gives a view and every count beside it.
+
+use crate::model::{Found, Group, Health, Origin, Volume};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// How many levels of folders the tree shows. A damaged disk can nest them without end.
+const DEPTH: usize = 64;
+/// How many parts the map of the source has.
+pub const MAP: usize = 256;
+
+pub const GROUPS: [Group; 8] = [
+    Group::Image,
+    Group::Video,
+    Group::Audio,
+    Group::Document,
+    Group::Archive,
+    Group::Database,
+    Group::Code,
+    Group::Other,
+];
+pub const ORIGINS: [Origin; 4] = [Origin::Deleted, Origin::Lost, Origin::Carved, Origin::Live];
+pub const HEALTHS: [Health; 4] = [Health::Good, Health::Partial, Health::Poor, Health::Unknown];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    Top,
+    Volume,
+    /// The files that no record describes, by their extension.
+    Rebuilt,
+    Folder,
+}
+
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub name: String,
+    pub parent: u32,
+    pub place: Place,
+    pub children: Vec<u32>,
+}
+
+/// What the filters and sorts need of a file.
+#[derive(Clone, Copy)]
+struct Fact {
+    /// The start of the name, in a form whose bytes sort as people do.
+    key: u128,
+    size: u64,
+    time: i64,
+    folder: u32,
+    ext: u32,
+    group: u8,
+    origin: u8,
+    health: u8,
+    picked: bool,
+}
+
+pub struct Index {
+    pub files: Vec<Arc<Found>>,
+    facts: Vec<Fact>,
+    pub folders: Vec<Folder>,
+    /// The folder of a path, for each volume.
+    paths: Vec<HashMap<String, u32>>,
+    rebuilt: HashMap<String, u32>,
+    pub exts: Vec<String>,
+    ext_ids: HashMap<String, u32>,
+    /// How many files that aren't live start in each part of the source.
+    pub map: Vec<u32>,
+    source: u64,
+}
+
+fn group_code(g: Group) -> u8 {
+    GROUPS.iter().position(|x| *x == g).unwrap_or(7) as u8
+}
+
+fn origin_code(o: Origin) -> u8 {
+    ORIGINS.iter().position(|x| *x == o).unwrap_or(0) as u8
+}
+
+fn health_code(h: Health) -> u8 {
+    HEALTHS.iter().position(|x| *x == h).unwrap_or(3) as u8
+}
+
+/// Bytes that sort as people do: without case, and with `img 9` before `img 10`. A number
+/// becomes its length and then its digits.
+pub fn natural(name: &str) -> Vec<u8> {
+    let b = name.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() + 4);
+    if !name.is_ascii() {
+        let lower = name.to_lowercase();
+        if lower != name {
+            return natural(&lower);
+        }
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            out.push(b[i].to_ascii_lowercase());
+            i += 1;
+            continue;
+        }
+        while i < b.len() && b[i] == b'0' {
+            i += 1;
+        }
+        let from = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        out.push(b'0' + (i - from).min(15) as u8);
+        out.extend_from_slice(&b[from..i]);
+    }
+    out
+}
+
+fn short_key(name: &str) -> u128 {
+    let b = natural(name);
+    let mut out = 0u128;
+    for i in 0..16 {
+        out = (out << 8) | (b.get(i).copied().unwrap_or(0) as u128);
+    }
+    out
+}
+
+impl Index {
+    /// An empty index for a source of `source` bytes.
+    pub fn new(source: u64) -> Index {
+        let top = Folder { name: String::new(), parent: 0, place: Place::Top, children: Vec::new() };
+        Index {
+            files: Vec::new(),
+            facts: Vec::new(),
+            folders: vec![top],
+            paths: Vec::new(),
+            rebuilt: HashMap::new(),
+            exts: Vec::new(),
+            ext_ids: HashMap::new(),
+            map: vec![0u32; MAP],
+            source: source.max(1),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Adds files that a scan found, in the order of their ids.
+    pub fn add(&mut self, files: Vec<Arc<Found>>, volumes: &[Volume]) {
+        for f in files {
+            let folder = if f.origin == Origin::Carved {
+                self.rebuilt_folder(&f.ext)
+            } else {
+                self.folder(f.volume, &f.path, volumes)
+            };
+            let ext = self.ext(&f.ext);
+            if f.origin != Origin::Live {
+                if let Some(run) = f.runs.iter().find(|r| !r.is_hole()) {
+                    let at = (run.off as u128 * MAP as u128 / self.source as u128) as usize;
+                    self.map[at.min(MAP - 1)] += 1;
+                }
+            }
+            self.facts.push(Fact {
+                key: short_key(&f.name),
+                size: f.size,
+                time: f.modified,
+                folder,
+                ext,
+                group: group_code(f.group()),
+                origin: origin_code(f.origin),
+                health: health_code(f.health),
+                picked: false,
+            });
+            self.files.push(f);
+        }
+    }
+
+    fn ext(&mut self, ext: &str) -> u32 {
+        if let Some(n) = self.ext_ids.get(ext) {
+            return *n;
+        }
+        let n = self.exts.len() as u32;
+        self.exts.push(ext.to_string());
+        self.ext_ids.insert(ext.to_string(), n);
+        n
+    }
+
+    fn new_folder(&mut self, parent: u32, name: &str, place: Place) -> u32 {
+        let n = self.folders.len() as u32;
+        self.folders.push(Folder { name: name.to_string(), parent, place, children: Vec::new() });
+        self.folders[parent as usize].children.push(n);
+        n
+    }
+
+    fn rebuilt_folder(&mut self, ext: &str) -> u32 {
+        if let Some(n) = self.rebuilt.get(ext) {
+            return *n;
+        }
+        // An extension is never empty here, so that is the key of the parent.
+        let parent = match self.rebuilt.get("") {
+            Some(n) => *n,
+            None => {
+                let n = self.new_folder(0, "Rebuilt from content", Place::Rebuilt);
+                self.rebuilt.insert(String::new(), n);
+                n
+            }
+        };
+        if ext.is_empty() {
+            return parent;
+        }
+        let n = self.new_folder(parent, &ext.to_uppercase(), Place::Folder);
+        self.rebuilt.insert(ext.to_string(), n);
+        n
+    }
+
+    fn folder(&mut self, volume: u16, path: &str, volumes: &[Volume]) -> u32 {
+        let at = volume as usize;
+        while self.paths.len() <= at {
+            self.paths.push(HashMap::new());
+        }
+        if let Some(n) = self.paths[at].get(path) {
+            return *n;
+        }
+        // The empty path is the volume itself.
+        let mut node = match self.paths[at].get("") {
+            Some(n) => *n,
+            None => {
+                let name = match volumes.get(at) {
+                    Some(v) if !v.label.is_empty() => v.label.clone(),
+                    Some(v) => format!("{} volume", v.fs.name()),
+                    None => "Unknown volume".to_string(),
+                };
+                let n = self.new_folder(0, &name, Place::Volume);
+                self.paths[at].insert(String::new(), n);
+                n
+            }
+        };
+        let mut end = 0usize;
+        for part in path.split('/').take(DEPTH) {
+            let from = end;
+            end = from + part.len() + 1;
+            if part.is_empty() {
+                continue;
+            }
+            let whole = &path[..end - 1];
+            node = match self.paths[at].get(whole) {
+                Some(n) => *n,
+                None => {
+                    let n = self.new_folder(node, part, Place::Folder);
+                    self.paths[at].insert(whole.to_string(), n);
+                    n
+                }
+            };
+        }
+        node
+    }
+
+    /// The names from the volume down to a folder.
+    pub fn path_of(&self, folder: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut n = folder;
+        while n != 0 {
+            let f = &self.folders[n as usize];
+            out.push(f.name.clone());
+            n = f.parent;
+        }
+        out.reverse();
+        out
+    }
+
+    pub fn folder_of(&self, id: u32) -> u32 {
+        self.facts.get(id as usize).map(|f| f.folder).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FsKind, Run};
+
+    fn volumes() -> Vec<Volume> {
+        let v = |label: &str| Volume { fs: FsKind::Fat32, base: 0, len: 1000, label: label.to_string(), block: 512, lost: false };
+        vec![v("CARD"), v("")]
+    }
+
+    fn file(name: &str, path: &str, size: u64, origin: Origin) -> Found {
+        let mut f = Found::new(name.to_string(), path.to_string(), size, FsKind::Fat32, origin);
+        f.runs.push(Run::new(size % 1000, size));
+        f.health = Health::Good;
+        f
+    }
+
+    fn sample() -> Index {
+        let mut all = vec![
+            file("IMG_10.jpg", "DCIM/100", 300, Origin::Deleted),
+            file("IMG_9.JPG", "DCIM/100", 200, Origin::Deleted),
+            file("notes.txt", "", 5, Origin::Live),
+            file("clip.mp4", "DCIM/101", 900, Origin::Lost),
+            file("jpg-000001.jpg", "", 400, Origin::Carved),
+            file("Caf\u{e9}.pdf", "Papers//Old", 70, Origin::Deleted),
+        ];
+        all[3].volume = 1;
+        all[3].health = Health::Poor;
+        let mut index = Index::new(1000);
+        index.add(all.into_iter().map(Arc::new).collect(), &volumes());
+        index
+    }
+
+    #[test]
+    fn names_sort_as_people_do() {
+        let mut names = vec!["img_10", "IMG_9", "img_009b", "a", "B", "img_1"];
+        names.sort_by(|a, b| natural(a).cmp(&natural(b)));
+        assert_eq!(names, ["a", "B", "img_1", "IMG_9", "img_009b", "img_10"]);
+        assert!(short_key("photo 2") < short_key("Photo 11"));
+    }
+
+    #[test]
+    fn folders() {
+        let x = sample();
+        let names = |n: usize| -> Vec<String> {
+            x.folders[n].children.iter().map(|c| x.folders[*c as usize].name.clone()).collect()
+        };
+        assert_eq!(names(0), ["CARD", "FAT32 volume", "Rebuilt from content"]);
+        assert_eq!(names(1), ["DCIM", "Papers"]);
+        assert_eq!(x.path_of(x.folder_of(0)), ["CARD", "DCIM", "100"]);
+        assert_eq!(x.path_of(x.folder_of(5)), ["CARD", "Papers", "Old"]);
+        assert_eq!(x.path_of(x.folder_of(4)), ["Rebuilt from content", "JPG"]);
+        assert_eq!(x.folder_of(2), 1);
+        assert_eq!(x.map.iter().sum::<u32>(), 5);
+    }
+
+    #[test]
+    fn a_path_without_end() {
+        let mut x = Index::new(1);
+        x.add(vec![Arc::new(file("a", &"d/".repeat(5000), 1, Origin::Deleted))], &volumes());
+        assert_eq!(x.folders.len(), DEPTH + 2);
+    }
+}
