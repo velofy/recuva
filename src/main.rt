@@ -27,6 +27,7 @@ mod kernel;
 mod lznt1;
 mod model;
 mod ntfs;
+mod ntfs_record;
 mod parts;
 mod platform;
 mod ranges;

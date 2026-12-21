@@ -51,6 +51,8 @@ mod lznt1;
 mod model;
 #[path = "../src/ntfs.rt"]
 mod ntfs;
+#[path = "../src/ntfs_record.rt"]
+mod ntfs_record;
 #[path = "../src/parts.rt"]
 mod parts;
 #[cfg(target_os = "linux")]
