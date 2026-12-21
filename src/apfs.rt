@@ -1,91 +1,13 @@
 //! APFS: the current checkpoint, older ones, and orphaned nodes.
 
-use crate::apfs_container::{self as container, Container, Omap, Super};
+use crate::apfs_container::{self as container, current, volumes, Container, Omap, Vol};
 use crate::apfs_files::{self as files, Folders};
 use crate::apfs_node::{self as node, header, Place};
-use crate::apfs_old::{self as old, Known};
+use crate::apfs_old::{self as old, Known, Strays};
 use crate::apfs_records::Records;
 use crate::disk::Source;
-use crate::kernel::{le16, le32, le64};
-use crate::model::{FsKind, Hint, Hints, Origin, Sink, Volume};
-use crate::text;
+use crate::model::{Found, FsKind, Hint, Hints, Origin, Sink, Volume};
 use std::collections::HashSet;
-
-const UNENCRYPTED: u64 = 1;
-
-/// A volume superblock (`apfs_superblock_t`).
-#[derive(Clone, Debug)]
-pub struct Vol {
-    pub oid: u64,
-    pub xid: u64,
-    pub name: String,
-    pub uuid: [u8; 16],
-    pub encrypted: bool,
-    pub role: u16,
-    pub omap: u64,
-    pub root: u64,
-    /// Whether the tree's children are block addresses, as in a sealed system volume.
-    pub sealed: bool,
-    pub snapshots: u64,
-    pub files: u64,
-}
-
-impl Vol {
-    pub fn parse(b: &[u8]) -> Option<Vol> {
-        if b.len() < node::MIN_BLOCK || &b[32..36] != b"APSB" || header(b).kind != node::FS {
-            return None;
-        }
-        let mut uuid = [0u8; 16];
-        uuid.copy_from_slice(&b[240..256]);
-        let name = &b[704..960];
-        let len = name.iter().position(|x| *x == 0).unwrap_or(name.len());
-        Some(Vol {
-            oid: header(b).oid,
-            xid: header(b).xid,
-            name: text::utf8(&name[..len]),
-            uuid,
-            encrypted: le64(b, 264) & UNENCRYPTED == 0,
-            role: le16(b, 964),
-            omap: le64(b, 128),
-            root: le64(b, 136),
-            sealed: le32(b, 116) & node::PHYSICAL != 0,
-            snapshots: le64(b, 152),
-            files: le64(b, 184),
-        })
-    }
-}
-
-/// The volumes of a checkpoint. A superblock that can't be read is left out.
-fn volumes(src: &dyn Source, place: &Place, at: &Super) -> Vec<Vol> {
-    let mut out: Vec<Vol> = Vec::new();
-    let map = match Omap::load(src, place, at.omap, &mut HashSet::new()) {
-        Some(m) => m,
-        None => return out,
-    };
-    for oid in at.volumes.iter() {
-        if let Some(m) = map.find(*oid, at.xid) {
-            if let Some(b) = place.object(src, m.address) {
-                if let Some(v) = Vol::parse(&b) {
-                    if v.oid == *oid {
-                        out.push(v);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The newest checkpoint whose volumes can be read, and those volumes.
-fn current(src: &dyn Source, c: &Container) -> (usize, Vec<Vol>) {
-    for (i, at) in c.checkpoints.iter().enumerate() {
-        let vols = volumes(src, &c.place, at);
-        if !vols.is_empty() || at.volumes.is_empty() {
-            return (i, vols);
-        }
-    }
-    (0, Vec::new())
-}
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
 pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
@@ -119,14 +41,31 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     }
     let mut seen: HashSet<u64> = HashSet::new();
     let mut known = gather(src, &c, &mut seen, sink);
-    let strays = old::near(src, &c, &seen, sink);
-    old::adopt(src, &c, &mut known, &strays, &mut seen);
     let many = known.iter().filter(|k| k.current).count() > 1;
     for k in known.iter() {
         let top = if many { k.name.as_str() } else { "" };
         report_live(&c.place, &k.live, top, sink);
     }
-    old::report(src, &c, &mut known, &seen, Origin::Deleted, sink);
+    let strays = old::near(src, &c, &seen, sink);
+    old::rebuild(src, &c, &mut known, &strays, &mut seen, Origin::Deleted, sink);
+}
+
+/// What has the notes of a scan that was done before, and passes on the rest.
+struct Quiet<'a> {
+    inner: &'a mut dyn Sink,
+}
+
+impl<'a> Sink for Quiet<'a> {
+    fn emit(&mut self, file: Found) {
+        self.inner.emit(file);
+    }
+    fn progress(&mut self, done: u64, total: u64) {
+        self.inner.progress(done, total);
+    }
+    fn stopped(&self) -> bool {
+        self.inner.stopped()
+    }
+    fn note(&mut self, _text: String) {}
 }
 
 /// Reads the volumes of a container: their current trees, and what older checkpoints and
@@ -140,7 +79,7 @@ fn gather(src: &dyn Source, c: &Container, seen: &mut HashSet<u64>, sink: &mut d
             sink.note(locked(v));
             continue;
         }
-        let mut k = Known::new(&v.name, v.uuid);
+        let mut k = Known::new(&v.name, v);
         k.current = true;
         if let Some((live, map)) = read_live(src, &c.place, v, seen, &mut k.leaves, sink) {
             k.set_live(live);
@@ -159,7 +98,7 @@ fn gather(src: &dyn Source, c: &Container, seen: &mut HashSet<u64>, sink: &mut d
             let i = match out.iter().position(|k| k.uuid == v.uuid) {
                 Some(i) => i,
                 None => {
-                    out.push(Known::new(&v.name, v.uuid));
+                    out.push(Known::new(&v.name, v));
                     out.len() - 1
                 }
             };
@@ -233,12 +172,48 @@ fn locked(v: &Vol) -> String {
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
-pub fn sniff(_sector: &[u8]) -> Option<Hint> {
-    None
+pub fn sniff(sector: &[u8]) -> Option<Hint> {
+    if sector.len() < 64 || sector[25] != 0 || sector[26] != 0 || sector[29] != 0 {
+        return None;
+    }
+    match sector[24] {
+        1 if &sector[32..36] == b"NXSB" => Some(Hint::ApfsContainer),
+        0xD if &sector[32..36] == b"APSB" => Some(Hint::ApfsVolume),
+        2 | 3 if sector[28] == 0xE && (old::is_leaf(sector) || node::is_large(sector)) => Some(Hint::ApfsNode),
+        _ => None,
+    }
 }
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
-pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
+    for vol in vols.iter() {
+        if vol.fs != FsKind::Apfs || sink.stopped() {
+            continue;
+        }
+        if let Some(c) = Container::open(src, vol.base) {
+            let strays = inside(&c.place, hints);
+            let mut seen: HashSet<u64> = HashSet::new();
+            let mut quiet = Quiet { inner: &mut *sink };
+            let mut known = gather(src, &c, &mut seen, &mut quiet);
+            old::rebuild(src, &c, &mut known, &strays, &mut seen, Origin::Lost, &mut quiet);
+        }
+    }
+}
+
+/// The metadata that the sweep saw in a container.
+fn inside(place: &Place, hints: &Hints) -> Strays {
+    let mut out = Strays::default();
+    for (hint, off) in hints.iter() {
+        if let Some(address) = place.address(*off) {
+            match hint {
+                Hint::ApfsNode => out.leaves.push(address),
+                Hint::ApfsVolume => out.volumes.push(address),
+                _ => {}
+            }
+        }
+    }
+    out
+}
 
 #[cfg(test)]
 pub mod forge {
@@ -371,7 +346,6 @@ mod tests {
     use crate::apfs_records::forge::*;
     use crate::content;
     use crate::disk::Memory;
-    use crate::model::Found;
 
     #[derive(Default)]
     struct Bag {
@@ -525,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn a_leaf_of_another_volume_does_not_mix_in() {
+    fn a_volume_from_before_a_format_stays_apart() {
         let mut image = Image::new(1024, 1);
         let a = image.content(1, 5000);
         let mut other = tree(&[(30, "a.jpg", a)]);
@@ -533,10 +507,18 @@ mod tests {
             // The folder with id 20 was created at another time.
             value[16] ^= 0x55;
         }
-        for xid in 3..8 {
-            let leaves = if xid == 3 { other.clone() } else { tree(&[(21, "b.jpg", 0)]) };
-            image.checkpoint(xid, &[State { name: "Main", flags: 1, leaves }]);
+        image.uuid = 9;
+        image.checkpoint(3, &[State { name: "Old", flags: 1, leaves: other }]);
+        let old = image.next - 3;
+        image.uuid = 1;
+        for xid in 2..7 {
+            image.checkpoint(xid, &[State { name: "Main", flags: 1, leaves: tree(&[(21, "b.jpg", 0)]) }]);
         }
+        let (_, bag) = scanned(&image);
+        assert_eq!(bag.list(), vec!["live Trip/b.jpg", "deleted Old/Trip/a.jpg"]);
+        // Without its superblock, the old volume has no name.
+        assert_eq!(&image.data[old * 4096 + 32..old * 4096 + 36], b"APSB");
+        image.data[old * 4096 + 40] ^= 1;
         let (_, bag) = scanned(&image);
         assert_eq!(bag.list(), vec!["live Trip/b.jpg", "deleted Older volume/Trip/a.jpg"]);
     }
@@ -584,5 +566,41 @@ mod tests {
         ];
         let got: Vec<(&str, &str)> = got.iter().map(|x| (x.0.as_str(), x.1)).collect();
         assert_eq!(got, want);
+    }
+
+    /// What the sweep would hint at.
+    fn hints(src: &Memory) -> Hints {
+        let mut out: Hints = Vec::new();
+        for (i, sector) in src.data.windows(4096).step_by(512).enumerate() {
+            if let Some(h) = sniff(sector) {
+                out.push((h, i as u64 * 512));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_format_leaves_the_old_files_to_the_sweep() {
+        let mut image = Image::new(4096, 9);
+        image.next = 2000;
+        let a = image.content(1, 5000);
+        let b = image.content(2, 5000);
+        image.checkpoint(3, &[State { name: "Old", flags: 1, leaves: tree(&[(30, "a.jpg", a), (31, "b.jpg", b)]) }]);
+        // The new container has a file with the same id, on the same block as one of them.
+        image.next = 16;
+        image.uuid = 1;
+        for xid in 2..7 {
+            image.checkpoint(xid, &[State { name: "New", flags: 1, leaves: tree(&[(31, "c.jpg", b)]) }]);
+        }
+        let (src, mut bag) = scanned(&image);
+        assert_eq!(bag.list(), vec!["live Trip/c.jpg"]);
+        let vol = probe(&src, 0, src.size()).unwrap();
+        harvest(&src, &hints(&src), &[vol], &mut bag);
+        let mut list = bag.list();
+        list.sort();
+        assert_eq!(list, vec!["live Trip/c.jpg", "lost Old/Trip/a.jpg", "lost Old/Trip/b.jpg"]);
+        for f in bag.files.iter().filter(|f| f.origin == Origin::Lost) {
+            assert_eq!(f.health.name(), if f.name == "a.jpg" { "unknown" } else { "poor" });
+        }
     }
 }

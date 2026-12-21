@@ -95,6 +95,12 @@ impl Place {
         }
     }
 
+    /// The block address of a byte offset, if a block of the container starts there.
+    pub fn address(&self, off: u64) -> Option<u64> {
+        let at = off.checked_sub(self.base)?;
+        if at % self.block == 0 && at / self.block < self.blocks { Some(at / self.block) } else { None }
+    }
+
     /// Reads an object, and returns it only if its checksum is right.
     pub fn object(&self, src: &dyn Source, address: u64) -> Option<Vec<u8>> {
         let at = self.offset(address)?;
@@ -171,6 +177,13 @@ impl<'a> Node<'a> {
         let to = (from + value_len).min(self.values);
         Some((key, self.data.get(from..to)?))
     }
+}
+
+/// Whether the start of a node says that the node is larger than the smallest block.
+pub fn is_large(data: &[u8]) -> bool {
+    let table = le16(data, 40) as usize + le16(data, 42) as usize;
+    let free = le16(data, 44) as usize + le16(data, 46) as usize;
+    le32(data, 36) > 0 && le16(data, 34) == 0 && HEAD + table + free > MIN_BLOCK
 }
 
 /// How the tree below a root was read.
