@@ -28,6 +28,7 @@ mod decmpfs;
 mod disk;
 mod ebml;
 mod exfat;
+mod exfat_boot;
 mod ext;
 mod ext_crc;
 mod ext_dir;

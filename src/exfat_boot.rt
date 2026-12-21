@@ -1,0 +1,210 @@
+//! The exFAT boot region: where the table, the root directory and the clusters are.
+
+use crate::disk::{read_vec, Source};
+use crate::fat_boot::Geometry;
+use crate::fat_space::Grid;
+use crate::kernel::{le16, le32, le64, u8_at};
+use crate::model::FsKind;
+
+/// The sectors of the boot region. A copy of it follows.
+const REGION: u64 = 12;
+
+/// Where everything is in an exFAT volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Boot {
+    pub base: u64,
+    /// The volume's length, cut at the end of the source.
+    pub len: u64,
+    pub sector: u64,
+    pub grid: Grid,
+    /// The root directory's first cluster.
+    pub root: u32,
+    /// The table has the same form as FAT32's.
+    pub table: Geometry,
+}
+
+/// Whether a sector could be an exFAT boot sector: the name, the zeros where FAT has its
+/// fields, and the signature.
+pub fn looks_like(b: &[u8]) -> bool {
+    b.len() >= 512 && &b[3..11] == b"EXFAT   " && b[11..64].iter().all(|x| *x == 0) && b[510] == 0x55 && b[511] == 0xAA
+}
+
+/// Reads a boot sector that belongs to the volume at `base`.
+fn parse(b: &[u8], base: u64, room: u64) -> Option<Boot> {
+    if !looks_like(b) {
+        return None;
+    }
+    let (shift, per) = (u8_at(b, 108), u8_at(b, 109));
+    if !(9..=12).contains(&shift) || per > 25 - shift {
+        return None;
+    }
+    let sector = 1u64 << shift;
+    let cluster = sector << per;
+    let length = le64(b, 72);
+    let table = le32(b, 80) as u64;
+    let table_len = le32(b, 84) as u64;
+    let heap = le32(b, 88) as u64;
+    let count = le32(b, 92);
+    let root = le32(b, 96);
+    let tables = u8_at(b, 110) as u64;
+    if table < 24 || table_len == 0 || !(1..=2).contains(&tables) || heap < table + table_len * tables {
+        return None;
+    }
+    if heap >= length || heap * sector >= room || count == 0 || root < 2 || root - 2 >= count {
+        return None;
+    }
+    // Every cluster has an entry in the table and a place in the volume.
+    if table_len * sector / 4 < count as u64 || (count as u64).saturating_mul(cluster) > (length - heap).saturating_mul(sector) {
+        return None;
+    }
+    let inside = (room - heap * sector).div_ceil(cluster);
+    let count = (count as u64).min(inside).min(0x0FFF_FFF5) as u32;
+    let grid = Grid { data: base.checked_add(heap * sector)?, cluster, count };
+    let mut g = Geometry::of_grid(grid);
+    g.kind = FsKind::Fat32;
+    g.table = base + table * sector;
+    g.table_len = table_len * sector;
+    g.tables = tables;
+    g.active = Some((le16(b, 106) & 1) as u64).filter(|a| *a < tables).or(Some(0));
+    Some(Boot { base, len: length.saturating_mul(sector).min(room), sector, grid, root, table: g })
+}
+
+/// Whether the last sector of a boot region has the checksum of the others.
+fn sound(src: &dyn Source, at: u64, sector: u64) -> bool {
+    let b = read_vec(src, at, (REGION * sector) as usize);
+    let end = ((REGION - 1) * sector) as usize;
+    let mut sum = 0u32;
+    for (i, x) in b[..end].iter().enumerate() {
+        // The flags and the use in percent change while the volume is in use.
+        if !matches!(i, 106 | 107 | 112) {
+            sum = sum.rotate_right(1).wrapping_add(*x as u32);
+        }
+    }
+    le32(&b, end) == sum
+}
+
+/// Whether the table starts with the two entries that it has to have.
+fn table_starts(src: &dyn Source, boot: &Boot) -> bool {
+    let b = read_vec(src, boot.table.table, 8);
+    le32(&b, 0) == 0xFFFF_FFF8 && le32(&b, 4) == 0xFFFF_FFFF
+}
+
+fn read(src: &dyn Source, at: u64, base: u64, len: u64) -> Option<Boot> {
+    let b = read_vec(src, at, 512);
+    parse(&b, base, len.min(src.size().saturating_sub(base)))
+}
+
+/// Finds the geometry of the volume at `base`. `len` is the room it may take.
+///
+/// The first region wins if its checksum is right, then the copy behind it. If both are
+/// damaged, the first one whose fields make sense has to do. If `base` is the copy itself,
+/// the volume starts before it, and the result says where.
+pub fn open(src: &dyn Source, base: u64, len: u64) -> Option<Boot> {
+    let first = read(src, base, base, len);
+    if let Some(boot) = &first {
+        if !table_starts(src, boot) {
+            let back = REGION * boot.sector;
+            if let Some(real) = base.checked_sub(back).and_then(|b| read(src, base, b, len.saturating_add(back))) {
+                if table_starts(src, &real) {
+                    return Some(real);
+                }
+            }
+        }
+        if sound(src, base, boot.sector) {
+            return first;
+        }
+    }
+    for shift in 9..=12u32 {
+        let sector = 1u64 << shift;
+        let at = base.saturating_add(REGION * sector);
+        if let Some(copy) = read(src, at, base, len) {
+            if copy.sector == sector && sound(src, at, sector) && (first.is_some() || table_starts(src, &copy)) {
+                return Some(copy);
+            }
+        }
+    }
+    first
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::fat_boot::tests::put32;
+
+    /// Writes both boot regions and the start of the table. `per` is the sectors of a
+    /// cluster as a power of two, and the root directory is in cluster 5.
+    pub fn format(disk: &mut [u8], base: usize, per: u8, clusters: usize) {
+        let table_len = ((clusters + 2) * 4).div_ceil(512);
+        let heap = 128 + table_len;
+        let mut b = vec![0u8; 12 * 512];
+        b[..11].copy_from_slice(b"\xEB\x76\x90EXFAT   ");
+        b[72..80].copy_from_slice(&((heap + (clusters << per)) as u64).to_le_bytes());
+        put32(&mut b, 80, 128);
+        put32(&mut b, 84, table_len as u32);
+        put32(&mut b, 88, heap as u32);
+        put32(&mut b, 92, clusters as u32);
+        put32(&mut b, 96, 5);
+        b[105] = 1;
+        b[108] = 9;
+        b[109] = per;
+        b[110] = 1;
+        b[111] = 0x80;
+        for i in 0..9 {
+            b[i * 512 + 510] = 0x55;
+            b[i * 512 + 511] = 0xAA;
+        }
+        let mut sum = 0u32;
+        for (i, x) in b[..11 * 512].iter().enumerate() {
+            if !matches!(i, 106 | 107 | 112) {
+                sum = sum.rotate_right(1).wrapping_add(*x as u32);
+            }
+        }
+        for i in 0..128 {
+            put32(&mut b, 11 * 512 + i * 4, sum);
+        }
+        disk[base..base + 6144].copy_from_slice(&b);
+        disk[base + 6144..base + 12288].copy_from_slice(&b);
+        let t = base + 128 * 512;
+        put32(disk, t, 0xFFFF_FFF8);
+        put32(disk, t + 4, 0xFFFF_FFFF);
+        put32(disk, t + 20, 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn reads_the_boot_region() {
+        let mut disk = vec![0u8; 8 * 1024 * 1024];
+        format(&mut disk, 1024, 3, 1500);
+        let src = Memory { data: disk.clone() };
+        let boot = open(&src, 1024, u64::MAX).unwrap();
+        assert_eq!((boot.grid.cluster, boot.grid.count, boot.root), (4096, 1500, 5));
+        assert_eq!(boot.grid.data, 1024 + (128 + 12) * 512);
+        assert_eq!(boot.base + boot.len, boot.grid.offset(1502));
+        // The sweep finds the copy too. It leads back to the volume.
+        assert_eq!(open(&src, 1024 + 6144, u64::MAX).unwrap(), boot);
+        // FAT's reader doesn't take it.
+        assert!(crate::fat_boot::open(&src, 1024, u64::MAX).is_none());
+        disk[1024 + 40] = 1;
+        assert!(!looks_like(&disk[1024..1536]));
+    }
+
+    #[test]
+    fn the_copy_replaces_a_damaged_region() {
+        let mut disk = vec![0u8; 8 * 1024 * 1024];
+        format(&mut disk, 0, 3, 1500);
+        let whole = open(&Memory { data: disk.clone() }, 0, u64::MAX).unwrap();
+        // A wrong field that makes sense: only the checksum shows it.
+        let mut wrong = disk.clone();
+        wrong[96] = 9;
+        assert_eq!(open(&Memory { data: wrong.clone() }, 0, u64::MAX).unwrap(), whole);
+        // Without the copy, the wrong one is better than none.
+        for x in wrong[6144..12288].iter_mut() {
+            *x = 0;
+        }
+        assert_eq!(open(&Memory { data: wrong }, 0, u64::MAX).unwrap().root, 9);
+        for x in disk[..6144].iter_mut() {
+            *x = 0;
+        }
+        assert_eq!(open(&Memory { data: disk }, 0, u64::MAX).unwrap(), whole);
+    }
+}
