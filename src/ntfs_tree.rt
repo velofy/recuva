@@ -1,7 +1,7 @@
 //! Turns NTFS records into files with their paths and their content's places.
 
 use crate::disk::Source;
-use crate::model::{Codec, Found, FsKind, Health, Origin, Sink};
+use crate::model::{push_run, Codec, Found, FsKind, Health, Origin, Run, Sink};
 use crate::ntfs_mft::{place_runs, Boot};
 use crate::ntfs_parts::{gather, join};
 use crate::ntfs_record::{number_of, reference, Name, Record, Stream, COMPRESSED, DATA, ROOT};
@@ -192,7 +192,14 @@ fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, sink: &mut dyn 
         let mut found = Found::new(title, folder.path.clone(), s.size, FsKind::Ntfs, origin);
         found.created = r.created;
         found.modified = r.modified;
+        let (init, plain) = (s.init, s.flags & COMPRESSED == 0);
         fill(boot, s, &mut found);
+        if plain && init < found.size && !found.runs.is_empty() {
+            if origin == Origin::Live {
+                sink.reserve(&found.runs);
+            }
+            unwritten(&mut found.runs, init);
+        }
         sink.emit(found);
     }
 }
@@ -210,16 +217,44 @@ fn fill(boot: &Boot, s: Stream, out: &mut Found) {
         out.size = out.size.min(mapped);
     }
     let unit = boot.cluster << s.unit.min(16);
+    let mut step = boot.cluster;
     if s.flags & COMPRESSED != 0 && s.unit > 0 && unit <= 1 << 22 {
         out.codec = Codec::NtfsLz { unit: unit as u32 };
+        step = unit;
     }
     out.runs = runs;
+    if out.origin != Origin::Live {
+        // Space that was set aside after the end doesn't count for the grade.
+        out.runs = split(&out.runs, out.size.div_ceil(step).saturating_mul(step)).0;
+    }
+}
+
+/// Splits runs at an offset of the content.
+fn split(runs: &[Run], at: u64) -> (Vec<Run>, Vec<Run>) {
+    let mut before: Vec<Run> = Vec::with_capacity(runs.len());
+    let mut after: Vec<Run> = Vec::new();
+    let mut start = 0u64;
+    for run in runs.iter() {
+        let n = at.saturating_sub(start).min(run.len);
+        let rest = if run.is_hole() { Run::hole(run.len - n) } else { Run::new(run.off.saturating_add(n), run.len - n) };
+        push_run(&mut before, Run { off: run.off, len: n });
+        push_run(&mut after, rest);
+        start = start.saturating_add(run.len);
+    }
+    (before, after)
+}
+
+/// Makes what was never written read as zeros, as NTFS does. The clusters are the file's,
+/// but what is in them is older.
+fn unwritten(runs: &mut Vec<Run>, init: u64) {
+    let (mut written, rest) = split(runs, init);
+    push_run(&mut written, Run::hole(rest.iter().fold(0u64, |sum, r| sum.saturating_add(r.len))));
+    *runs = written;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Run;
     use crate::ntfs_make::{self as make, Bag, Disk};
     use crate::ntfs_record::INDEX;
 
@@ -271,6 +306,28 @@ mod tests {
         }
         let folder = tree.folder(reference(100, 1));
         assert!(folder.lost && folder.path.len() < MAX_PATH);
+    }
+
+    #[test]
+    fn what_was_never_written() {
+        let mut v = Disk::small();
+        v.system("");
+        let data = crate::lznt1::tests::noise(6 * 1024, 5);
+        v.put(100, &data);
+        // Six clusters for 4,000 bytes, and only 1,500 of them were written.
+        let runs = [Run::new(100, 3), Run::new(103, 3)];
+        let part = make::stored(DATA, "", 0, 0, 0, &runs, 4000, 1500, 1024);
+        v.file(40, 1, 1, reference(ROOT, 5), "live", &[part.clone()]);
+        v.file(41, 1, 0, reference(ROOT, 5), "dead", &[part]);
+        let bag = v.scan();
+        for name in ["live", "dead"] {
+            let got = bag.content(&v.source(), name);
+            assert!(got[..1500] == data[..1500] && got[1500..] == [0u8; 2500]);
+        }
+        let first = v.boot.place(100);
+        assert_eq!(bag.get("live").runs, vec![Run::new(first, 1500), Run::hole(6 * 1024 - 1500)]);
+        assert!(bag.reserved.contains(&Run::new(first, 6 * 1024)));
+        assert_eq!(bag.get("dead").runs, vec![Run::new(first, 1500), Run::hole(4096 - 1500)]);
     }
 
     #[test]
