@@ -1,0 +1,344 @@
+//! Pictures that say how long they are, or that end where their pixels do: BMP, WebP, ICO,
+//! ICNS and QOI.
+
+use crate::kernel::{be32, le16, le32};
+use crate::tiff::{Read, Taken, bytes};
+
+/// What a walk has found out about a file.
+pub struct Shape {
+    pub ext: &'static str,
+    pub size: u64,
+    /// Whether all that can be checked fits.
+    pub fits: bool,
+    /// Whether the content proves that every byte is the file's, up to the end.
+    pub proved: bool,
+    pub taken: Option<Taken>,
+}
+
+impl Shape {
+    pub fn new(ext: &'static str, size: u64) -> Shape {
+        Shape { ext, size, fits: true, proved: false, taken: None }
+    }
+}
+
+/// Reads a file from its start to its end in large blocks.
+pub struct Stream<'a> {
+    read: Read<'a>,
+    size: u64,
+    buf: Vec<u8>,
+    /// The file offset of `buf`, and the next byte in it.
+    base: u64,
+    at: usize,
+}
+
+const BLOCK: usize = 256 * 1024;
+
+impl<'a> Stream<'a> {
+    pub fn new(read: Read<'a>, size: u64, from: u64) -> Stream<'a> {
+        Stream { read, size, buf: Vec::new(), base: from, at: 0 }
+    }
+
+    pub fn place(&self) -> u64 {
+        self.base + self.at as u64
+    }
+
+    /// Makes `n` more bytes readable. Returns whether the file has them.
+    pub fn need(&mut self, n: usize) -> bool {
+        if self.buf.len() - self.at >= n {
+            return true;
+        }
+        self.base += self.at as u64;
+        self.buf.drain(..self.at);
+        self.at = 0;
+        let had = self.buf.len();
+        let from = self.base + had as u64;
+        let more = (BLOCK.max(n) as u64).min(self.size.saturating_sub(from)) as usize;
+        self.buf.resize(had + more, 0);
+        (self.read)(from, &mut self.buf[had..]);
+        self.buf.len() >= n
+    }
+
+    #[inline(always)]
+    pub fn byte(&mut self) -> Option<u8> {
+        if self.at >= self.buf.len() && !self.need(1) {
+            return None;
+        }
+        self.at += 1;
+        Some(self.buf[self.at - 1])
+    }
+
+    pub fn skip(&mut self, n: u64) -> bool {
+        let left = (self.buf.len() - self.at) as u64;
+        if n <= left {
+            self.at += n as usize;
+        } else {
+            self.base = self.base.saturating_add(self.at as u64).saturating_add(n);
+            self.buf.clear();
+            self.at = 0;
+        }
+        self.place() <= self.size
+    }
+}
+
+pub fn is_bmp(b: &[u8]) -> bool {
+    b.starts_with(b"BM") && b.len() >= 64 && bmp_size(b).is_some()
+}
+
+/// The size of a BMP, if every field of its header fits the others.
+fn bmp_size(b: &[u8]) -> Option<u64> {
+    let (size, zero, data, head) = (le32(b, 2) as u64, le32(b, 6), le32(b, 10) as u64, le32(b, 14) as u64);
+    if zero != 0 || !matches!(head, 12 | 40 | 52 | 56 | 64 | 108 | 124) || data < 14 + head || data > 14 + head + 1100 {
+        return None;
+    }
+    let (wide, high, planes, depth, packing, stored) = if head == 12 {
+        (le16(b, 18) as u64, le16(b, 20) as u64, le16(b, 22), le16(b, 24) as u64, 0, 0)
+    } else {
+        let high = le32(b, 22) as i32;
+        let packing = le32(b, 30);
+        (le32(b, 18) as u64, high.unsigned_abs() as u64, le16(b, 26), le16(b, 28) as u64, packing, le32(b, 34) as u64)
+    };
+    if planes != 1 || wide == 0 || high == 0 || wide > 65535 || high > 65535 {
+        return None;
+    }
+    if !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32) || packing > 6 {
+        return None;
+    }
+    let plain = (wide * depth).div_ceil(32) * 4 * high;
+    let image = if packing == 1 || packing == 2 { stored } else { plain };
+    let least = data + image;
+    if image == 0 {
+        return None;
+    }
+    // Some writers leave the size out, count it without the header, or pad the file.
+    if size >= least && size <= least + 4096 {
+        Some(size)
+    } else if size == 0 || size == image {
+        Some(least)
+    } else {
+        None
+    }
+}
+
+pub fn bmp(read: Read, _size: u64) -> Option<Shape> {
+    Some(Shape::new("bmp", bmp_size(&bytes(read, 0, 64))?))
+}
+
+pub fn is_webp(b: &[u8]) -> bool {
+    b.starts_with(b"RIFF")
+        && b.len() >= 32
+        && &b[8..12] == b"WEBP"
+        && (b[12..16] == *b"VP8 " || b[12..16] == *b"VP8L" || b[12..16] == *b"VP8X")
+}
+
+/// Walks the chunks of a WebP. They have to fill exactly the length in its header.
+pub fn webp(read: Read, _size: u64) -> Option<Shape> {
+    let head = bytes(read, 0, 12);
+    let size = le32(&head, 4) as u64 + 8;
+    let mut shape = Shape::new("webp", size);
+    let mut at = 12u64;
+    let mut image = false;
+    while at + 8 <= size {
+        let b = bytes(read, at, 24);
+        let len = le32(&b, 4) as u64;
+        let known = matches!(
+            &b[..4],
+            b"VP8 " | b"VP8L" | b"VP8X" | b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP" | b"EXIF" | b"XMP "
+        );
+        if !known {
+            break;
+        }
+        if &b[..4] == b"VP8 " {
+            image |= b[11..14] == [0x9D, 0x01, 0x2A];
+        }
+        if &b[..4] == b"VP8L" {
+            image |= b[8] == 0x2F;
+        }
+        image |= &b[..4] == b"ANMF";
+        if &b[..4] == b"EXIF" {
+            let skip = if &b[8..14] == b"Exif\0\0" { 6 } else { 0 };
+            shape.taken = crate::tiff::Tiff::open(read, at + 8 + skip).and_then(|t| t.taken());
+        }
+        at += 8 + len + (len & 1);
+    }
+    if !image {
+        return None;
+    }
+    // An odd last chunk may lack its padding byte.
+    shape.fits = at == size || at == size + 1;
+    Some(shape)
+}
+
+pub fn is_ico(b: &[u8]) -> bool {
+    b.starts_with(&[0, 0, 1, 0]) && b.len() >= 64 && ico_size(b, b.len() as u64, true).is_some()
+}
+
+/// The end of the last image of an icon. The images follow the list of them without a gap.
+fn ico_size(b: &[u8], seen: u64, quick: bool) -> Option<u64> {
+    let count = le16(b, 4) as usize;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let mut end = 6 + 16 * count as u64;
+    let mut parts: Vec<(u64, u64)> = Vec::new();
+    for i in 0..count {
+        let e = b.get(6 + 16 * i..22 + 16 * i)?;
+        let (planes, depth, len, at) = (le16(e, 4), le16(e, 6), le32(e, 8) as u64, le32(e, 12) as u64);
+        if e[3] != 0 || planes > 1 || !matches!(depth, 0 | 1 | 4 | 8 | 16 | 24 | 32) || len < 40 || len > 1 << 24 {
+            return None;
+        }
+        parts.push((at, len));
+    }
+    parts.sort();
+    for (at, len) in parts {
+        if at < end || at > end + 64 {
+            return None;
+        }
+        let known = |h: &[u8]| le32(h, 0) == 40 || h.starts_with(&[0x89, b'P', b'N', b'G']);
+        if at + 4 <= seen && !known(&b[at as usize..]) {
+            return None;
+        }
+        if at + 4 > seen && !quick {
+            return None;
+        }
+        end = at + len;
+    }
+    Some(end)
+}
+
+pub fn ico(read: Read, size: u64) -> Option<Shape> {
+    let head = bytes(read, 0, 6 + 16 * 64);
+    let end = ico_size(&head, head.len() as u64, true)?;
+    let all = bytes(read, 0, end.min(size) as usize);
+    let mut shape = Shape::new("ico", end);
+    shape.fits = ico_size(&all, end, false).is_some();
+    Some(shape)
+}
+
+pub fn is_icns(b: &[u8]) -> bool {
+    b.starts_with(b"icns")
+        && b.len() >= 32
+        && be32(b, 4) > 16
+        && be32(b, 4) < 1 << 28
+        && b[8..12].iter().all(|x| x.is_ascii_graphic() || *x == b' ')
+        && be32(b, 12) >= 8
+        && be32(b, 12) <= be32(b, 4) - 8
+}
+
+pub fn icns(read: Read, _size: u64) -> Option<Shape> {
+    let size = be32(&bytes(read, 0, 8), 4) as u64;
+    let mut at = 8u64;
+    let mut shape = Shape::new("icns", size);
+    while at + 8 <= size {
+        let b = bytes(read, at, 8);
+        let len = be32(&b, 4) as u64;
+        if len < 8 || !b[..4].iter().all(|x| x.is_ascii_graphic() || *x == b' ') {
+            break;
+        }
+        at += len;
+    }
+    shape.fits = at == size;
+    Some(shape)
+}
+
+pub fn is_qoi(b: &[u8]) -> bool {
+    b.starts_with(b"qoif")
+        && b.len() >= 32
+        && be32(b, 4) > 0
+        && be32(b, 8) > 0
+        && be32(b, 4) as u64 * be32(b, 8) as u64 <= 400_000_000
+        && matches!(b[12], 3 | 4)
+        && b[13] <= 1
+}
+
+/// Counts the pixels that a QOI's codes stand for. Behind the last one are seven zeros and a 1.
+pub fn qoi(read: Read, size: u64) -> Option<Shape> {
+    let head = bytes(read, 0, 14);
+    let want = be32(&head, 4) as u64 * be32(&head, 8) as u64;
+    let mut s = Stream::new(read, size, 14);
+    let mut seen = 0u64;
+    while seen < want {
+        let code = match s.byte() {
+            Some(c) => c,
+            None => break,
+        };
+        let more = match code {
+            0xFE => 3,
+            0xFF => 4,
+            0x80..=0xBF => 1,
+            _ => 0,
+        };
+        seen += if (0xC0..0xFE).contains(&code) { (code & 63) as u64 + 1 } else { 1 };
+        if more > 0 && !s.skip(more) {
+            break;
+        }
+    }
+    let end = s.place() + 8;
+    let mut shape = Shape::new("qoi", end.min(size));
+    shape.fits = seen == want && bytes(read, s.place(), 8) == [0, 0, 0, 0, 0, 0, 0, 1];
+    shape.proved = shape.fits;
+    Some(shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiff::tests::reader;
+
+    fn padded(b: &[u8]) -> Vec<u8> {
+        let mut b = b.to_vec();
+        b.resize(b.len().max(4096) + 500, 0xC3);
+        b
+    }
+
+    #[test]
+    fn bmp_needs_a_header_that_adds_up() {
+        let mut b = b"BM".to_vec();
+        for x in [54u32 + 20 * 12, 0, 54, 40, 5, 12, 1 | 24 << 16, 0, 0, 0, 0, 0, 0] {
+            b.extend(x.to_le_bytes());
+        }
+        // Five pixels of three bytes take 16 bytes.
+        b[2..6].copy_from_slice(&(54u32 + 16 * 12).to_le_bytes());
+        let len = 54 + 16 * 12;
+        b.resize(len, 9);
+        let mut disk = padded(&b);
+        assert!(is_bmp(&disk));
+        assert_eq!(bmp(&reader(&disk), disk.len() as u64).unwrap().size, len as u64);
+        disk[26] = 2;
+        assert!(!is_bmp(&disk));
+        assert!(!is_bmp(&[b"BM".to_vec(), vec![0x20; 100]].concat()));
+    }
+
+    #[test]
+    fn webp_chunks_fill_the_file() {
+        let mut b = b"RIFF\0\0\0\0WEBPVP8L\x15\0\0\0\x2F".to_vec();
+        b.resize(20 + 22, 7);
+        let len = b.len() as u32;
+        b[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+        let mut disk = padded(&b);
+        assert!(is_webp(&disk));
+        let s = webp(&reader(&disk), disk.len() as u64).unwrap();
+        assert_eq!((s.size, s.fits), (len as u64, true));
+        disk[4] += 40;
+        assert!(!webp(&reader(&disk), disk.len() as u64).unwrap().fits);
+    }
+
+    #[test]
+    fn icons_and_qoi() {
+        let mut b = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 100, 0, 0, 0, 22, 0, 0, 0, 40, 0, 0, 0];
+        b.resize(122, 5);
+        let disk = padded(&b);
+        assert!(is_ico(&disk));
+        let s = ico(&reader(&disk), disk.len() as u64).unwrap();
+        assert_eq!((s.size, s.fits), (122, true));
+        let b = b"icns\0\0\0\x24ic07\0\0\0\x0C1234TOC \0\0\0\x10abcdefgh".to_vec();
+        let disk = padded(&b);
+        let s = icns(&reader(&disk), disk.len() as u64).unwrap();
+        assert!(is_icns(&disk) && s.fits && s.size == 36);
+        // A run of 62, an RGB pixel, and a pixel from the table: 64 pixels.
+        let mut b = b"qoif\0\0\0\x10\0\0\0\x04\x03\0".to_vec();
+        b.extend([0xFD, 0xFE, 1, 2, 3, 0x05, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let disk = padded(&b);
+        let s = qoi(&reader(&disk), disk.len() as u64).unwrap();
+        assert!(is_qoi(&disk) && s.proved && s.size == b.len() as u64);
+    }
+}
