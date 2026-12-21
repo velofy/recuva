@@ -103,7 +103,8 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
 mod tests {
     use super::*;
     use crate::disk::Memory;
-    use crate::ext_sb::tests::{put16, small};
+    use crate::ext_make::{Catch, Journal, Maker};
+    use crate::ext_sb::tests::{put16, put32, small};
 
     #[test]
     fn recognizes_a_volume() {
@@ -148,5 +149,78 @@ mod tests {
         data[..boot.len()].copy_from_slice(&boot);
         data[510..512].copy_from_slice(&[0x55, 0xAA]);
         assert!(probe(&Memory { data }, 0, 4096).is_none());
+    }
+
+    /// A volume with folders, a journal, deleted files and most kinds of map.
+    fn busy() -> Maker {
+        let mut m = Maker::new(256);
+        let mut j = Journal::new(&mut m, 1000, 60, 2);
+        j.save_inode(&mut m);
+        m.folder(2, 2, 100, &[(12, 2, "docs"), (14, 1, "b.txt"), (15, 1, "large"), (16, 1, "tree")]);
+        m.folder(12, 2, 101, &[(13, 1, "a.txt"), (12, 2, "loop")]);
+        m.file(13, 200, &[7u8; 5000]);
+        m.file(14, 210, b"b");
+        let mut map: Vec<u32> = (300..312).collect();
+        map.extend([400, 401]);
+        m.inode(15, 0o100644, 1, 300 * 1024, &map);
+        for i in 0..256usize {
+            m.word(400, i, 312 + i as u32);
+        }
+        m.word(401, 0, 402);
+        for i in 0..32usize {
+            m.word(402, i, 568 + i as u32);
+        }
+        m.inode(16, 0o100644, 1, 9 * 1024, &[0x1_F30A, 0x1_0004, 0, 0, 403, 0]);
+        let at = m.place(16);
+        put32(&mut m.data, at + 32, 0x8_0000);
+        for (i, x) in [0x2_F30Au32, 84, 0, 0, 4, 700, 4, 5, 800].iter().enumerate() {
+            m.word(403, i, *x);
+        }
+        for ino in [14u32, 13] {
+            let all = [m.copy(1), m.copy(2), m.copy(m.table(13)), m.copy(100), m.copy(101), m.copy(400), m.copy(403)];
+            j.commit(&mut m, &all);
+            m.wipe(ino);
+        }
+        m.inode_bitmap(1, &[]);
+        m
+    }
+
+    #[test]
+    fn survives_damage() {
+        let sound = busy();
+        assert_eq!(Catch::scan(&sound.data).len(), 4);
+        // Metadata is in these blocks. A small generator picks what to change.
+        let places: Vec<usize> = [1..14usize, 100..102, 400..404, 1000..1024, 8193..8206].into_iter().flatten().collect();
+        let mut x = 0x1234_5678_9ABCu64;
+        let mut next = |n: u64| -> u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for round in 0..80u32 {
+            let mut data = sound.data.clone();
+            for _ in 0..1 + round % 40 {
+                let at = places[next(places.len() as u64) as usize] * 1024 + next(256) as usize * 4;
+                let value = match next(5) {
+                    0 => 0,
+                    1 => u32::MAX,
+                    2 => next(1 << 32) as u32,
+                    3 => next(30000) as u32,
+                    _ => next(65536) as u32 | 0x8000_0000,
+                };
+                put32(&mut data, at, value);
+            }
+            let len = data.len() as u64;
+            let lost = round % 2 == 0;
+            let vol = Volume { fs: FsKind::Ext, base: 0, len, label: String::new(), block: 1024, lost };
+            let src = Memory { data: data.clone() };
+            let mut sink = Catch { files: Vec::new() };
+            scan(&src, &vol, &mut sink);
+            let known: &[Volume] = if round % 3 == 0 { &[] } else { std::slice::from_ref(&vol) };
+            for f in sink.files.iter().chain(Catch::harvest(&data, known).iter()) {
+                assert!(f.runs.iter().all(|r| r.is_hole() || r.off < 1 << 50));
+            }
+        }
     }
 }
