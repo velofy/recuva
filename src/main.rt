@@ -17,6 +17,7 @@ mod crc32;
 mod disk;
 mod exfat;
 mod ext;
+mod ext_sb;
 mod fat;
 mod fat_boot;
 mod fat_dir;

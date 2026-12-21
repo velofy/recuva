@@ -30,6 +30,8 @@ mod disk;
 mod exfat;
 #[path = "../src/ext.rt"]
 mod ext;
+#[path = "../src/ext_sb.rt"]
+mod ext_sb;
 #[path = "../src/fat.rt"]
 mod fat;
 #[path = "../src/fat_boot.rt"]

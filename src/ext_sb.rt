@@ -1,0 +1,279 @@
+//! The superblock of ext2, ext3 and ext4: what it says about the volume, and where its
+//! copies are.
+
+use crate::kernel::{le16, le32, u8_at};
+use crate::text;
+
+pub const COMPAT_JOURNAL: u32 = 0x4;
+pub const COMPAT_SPARSE2: u32 = 0x200;
+pub const INCOMPAT_FILETYPE: u32 = 0x2;
+pub const INCOMPAT_RECOVER: u32 = 0x4;
+pub const INCOMPAT_JOURNAL_DEV: u32 = 0x8;
+pub const INCOMPAT_META_BG: u32 = 0x10;
+pub const INCOMPAT_64BIT: u32 = 0x80;
+pub const INCOMPAT_CSUM_SEED: u32 = 0x2000;
+pub const RO_SPARSE: u32 = 0x1;
+pub const RO_GDT_CSUM: u32 = 0x10;
+pub const RO_BIGALLOC: u32 = 0x200;
+pub const RO_METADATA_CSUM: u32 = 0x400;
+
+/// Every incompatible feature that the format's documentation lists.
+const INCOMPAT_KNOWN: u32 = 0x3_F7DF;
+
+/// The fields of a superblock that recovery needs. `parse` has checked them against each
+/// other, so sizes are never zero and counts never pass the volume.
+#[derive(Clone, Debug)]
+pub struct Super {
+    /// Bytes in a block.
+    pub block: u64,
+    /// Blocks in the volume, and the first one that belongs to a group.
+    pub blocks: u64,
+    pub first_data: u64,
+    pub blocks_per_group: u64,
+    /// Blocks in a cluster: 1 unless the volume has bigalloc.
+    pub cluster: u64,
+    pub inodes: u32,
+    pub inodes_per_group: u32,
+    pub inode_size: u64,
+    pub desc_size: u64,
+    /// The block group that this copy of the superblock is in.
+    pub group: u32,
+    pub compat: u32,
+    pub incompat: u32,
+    pub ro_compat: u32,
+    pub first_meta_bg: u64,
+    pub uuid: [u8; 16],
+    pub label: String,
+    /// The inode of the journal, or 0.
+    pub journal: u32,
+    /// The superblock's own copy of the journal inode's block map, if it has one.
+    pub journal_map: Vec<u8>,
+    /// The two groups with backups, for a volume with `sparse_super2`.
+    pub backups: [u32; 2],
+    /// When the volume was made, and when this copy was written.
+    pub made: u32,
+    pub written: u32,
+}
+
+impl Super {
+    /// Reads a superblock. Checks enough that no other data passes for one.
+    pub fn parse(b: &[u8]) -> Option<Super> {
+        if b.len() < 1024 || le16(b, 56) != 0xEF53 {
+            return None;
+        }
+        let log = le32(b, 24);
+        let log_cluster = le32(b, 28);
+        let compat = le32(b, 92);
+        let incompat = le32(b, 96);
+        let ro_compat = le32(b, 100);
+        if log > 6 || le32(b, 76) > 1 || le16(b, 58) > 7 || le16(b, 60) > 3 || le32(b, 72) > 4 {
+            return None;
+        }
+        if incompat & !INCOMPAT_KNOWN != 0 || incompat & INCOMPAT_JOURNAL_DEV != 0 {
+            return None;
+        }
+        let block = 1024u64 << log;
+        let bigalloc = ro_compat & RO_BIGALLOC != 0;
+        if bigalloc && (log_cluster < log || log_cluster > log + 16) {
+            return None;
+        }
+        let cluster = if bigalloc { 1u64 << (log_cluster - log) } else { 1 };
+        let wide = incompat & INCOMPAT_64BIT != 0;
+        let mut blocks = le32(b, 4) as u64;
+        let mut free = le32(b, 12) as u64;
+        if wide {
+            blocks |= (le32(b, 336) as u64) << 32;
+            free |= (le32(b, 344) as u64) << 32;
+        }
+        let inodes = le32(b, 0);
+        let first_data = le32(b, 20) as u64;
+        let first_fits = first_data == if block == 1024 { 1 } else { 0 } || (first_data == 0 && cluster > 1);
+        if !first_fits || blocks <= first_data || blocks > 1 << 48 || free > blocks || le32(b, 16) > inodes {
+            return None;
+        }
+        let blocks_per_group = le32(b, 32) as u64;
+        let inodes_per_group = le32(b, 40);
+        let bits = block * 8;
+        if blocks_per_group < 256 || blocks_per_group % 8 != 0 || blocks_per_group > bits * cluster {
+            return None;
+        }
+        if inodes_per_group == 0 || inodes_per_group as u64 > bits {
+            return None;
+        }
+        let groups = (blocks - first_data).div_ceil(blocks_per_group);
+        if groups.saturating_mul(inodes_per_group as u64) != inodes as u64 {
+            return None;
+        }
+        let inode_size = if le32(b, 76) == 0 { 128 } else { le16(b, 88) as u64 };
+        if !inode_size.is_power_of_two() || inode_size < 128 || inode_size > block {
+            return None;
+        }
+        let desc_size = if wide { le16(b, 254) as u64 } else { 32 };
+        if wide && (!desc_size.is_power_of_two() || !(64..=1024).contains(&desc_size)) {
+            return None;
+        }
+        let group = le16(b, 90) as u32;
+        if group as u64 >= groups {
+            return None;
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&b[104..120]);
+        let name = &b[120..136];
+        let end = name.iter().position(|x| *x == 0).unwrap_or(16);
+        // Type 1 says that the copy of the journal's inode is there: 15 words of its map.
+        let journal_map = if u8_at(b, 253) == 1 { b[268..328].to_vec() } else { Vec::new() };
+        Some(Super {
+            block,
+            blocks,
+            first_data,
+            blocks_per_group,
+            cluster,
+            inodes,
+            inodes_per_group,
+            inode_size,
+            desc_size,
+            group,
+            compat,
+            incompat,
+            ro_compat,
+            first_meta_bg: le32(b, 260) as u64,
+            uuid,
+            label: text::utf8(&name[..end]),
+            journal: if compat & COMPAT_JOURNAL != 0 { le32(b, 224) } else { 0 },
+            journal_map,
+            backups: [le32(b, 588), le32(b, 592)],
+            made: le32(b, 264),
+            written: le32(b, 48),
+        })
+    }
+
+    /// The size of the volume in bytes.
+    pub fn len(&self) -> u64 {
+        self.blocks.saturating_mul(self.block)
+    }
+
+    pub fn groups(&self) -> u64 {
+        (self.blocks - self.first_data).div_ceil(self.blocks_per_group)
+    }
+
+    /// The first block of a group.
+    pub fn group_start(&self, group: u64) -> u64 {
+        self.first_data.saturating_add(group.saturating_mul(self.blocks_per_group))
+    }
+
+    /// Whether a group starts with a copy of the superblock and the group descriptors.
+    pub fn has_super(&self, group: u64) -> bool {
+        if group == 0 {
+            return true;
+        }
+        if self.compat & COMPAT_SPARSE2 != 0 {
+            return self.backups[0] as u64 == group || self.backups[1] as u64 == group;
+        }
+        if self.ro_compat & RO_SPARSE == 0 || group == 1 {
+            return true;
+        }
+        power_of(group, 3) || power_of(group, 5) || power_of(group, 7)
+    }
+
+    /// Where the copy of the superblock in a group is, in bytes from the volume's start.
+    pub fn super_at(&self, group: u64) -> u64 {
+        if group == 0 { 1024 } else { self.group_start(group).saturating_mul(self.block) }
+    }
+
+    /// Where the volume starts, if this copy of its superblock is at `off`.
+    pub fn base(&self, off: u64) -> Option<u64> {
+        if !self.has_super(self.group as u64) {
+            return None;
+        }
+        off.checked_sub(self.super_at(self.group as u64))
+    }
+
+    /// Whether another superblock describes the same volume.
+    pub fn same(&self, other: &Super) -> bool {
+        self.uuid == other.uuid
+            && self.block == other.block
+            && self.blocks_per_group == other.blocks_per_group
+            && self.inodes_per_group == other.inodes_per_group
+            && self.inode_size == other.inode_size
+    }
+}
+
+fn power_of(mut n: u64, base: u64) -> bool {
+    while n > 1 {
+        if n % base != 0 {
+            return false;
+        }
+        n /= base;
+    }
+    n == 1
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn put16(b: &mut [u8], at: usize, x: u16) {
+        b[at..at + 2].copy_from_slice(&x.to_le_bytes());
+    }
+    pub fn put32(b: &mut [u8], at: usize, x: u32) {
+        b[at..at + 4].copy_from_slice(&x.to_le_bytes());
+    }
+
+    /// The superblock of a small volume: 3 groups of 8192 blocks of 1024 bytes.
+    pub fn small() -> Vec<u8> {
+        let mut b = vec![0u8; 1024];
+        put32(&mut b, 0, 3 * 64);
+        put32(&mut b, 4, 1 + 3 * 8192);
+        put32(&mut b, 20, 1);
+        put32(&mut b, 32, 8192);
+        put32(&mut b, 36, 8192);
+        put32(&mut b, 40, 64);
+        put16(&mut b, 56, 0xEF53);
+        put16(&mut b, 58, 1);
+        put16(&mut b, 60, 1);
+        put32(&mut b, 76, 1);
+        put16(&mut b, 88, 128);
+        put32(&mut b, 96, INCOMPAT_FILETYPE);
+        put32(&mut b, 100, RO_SPARSE);
+        b[104..120].copy_from_slice(b"0123456789abcdef");
+        b[120..125].copy_from_slice(b"Stick");
+        b
+    }
+
+    #[test]
+    fn reads_a_superblock() {
+        let s = Super::parse(&small()).unwrap();
+        assert_eq!((s.block, s.groups(), s.inode_size, s.desc_size), (1024, 3, 128, 32));
+        assert_eq!(s.label, "Stick");
+        assert_eq!(s.len(), 1024 * (1 + 3 * 8192));
+        assert_eq!(s.super_at(0), 1024);
+        assert_eq!(s.super_at(1), 8193 * 1024);
+    }
+
+    #[test]
+    fn refuses_what_does_not_add_up() {
+        // Each change breaks one relation between fields.
+        for (at, x) in [(0usize, 100u32), (4, 0), (20, 0), (24, 9), (32, 8191), (40, 65), (76, 7), (96, 1 << 30)] {
+            let mut b = small();
+            put32(&mut b, at, x);
+            assert!(Super::parse(&b).is_none(), "field at {}", at);
+        }
+        let mut b = small();
+        put16(&mut b, 88, 200);
+        assert!(Super::parse(&b).is_none());
+        assert!(Super::parse(&vec![0xFFu8; 1024]).is_none());
+        assert!(Super::parse(&small()[..512]).is_none());
+    }
+
+    #[test]
+    fn knows_which_groups_have_copies() {
+        let mut s = Super::parse(&small()).unwrap();
+        let has: Vec<u64> = (0..30).filter(|g| s.has_super(*g)).collect();
+        assert_eq!(has, vec![0, 1, 3, 5, 7, 9, 25, 27]);
+        s.ro_compat = 0;
+        assert!(s.has_super(2) && s.has_super(6));
+        s.compat = COMPAT_SPARSE2;
+        s.backups = [1, 29];
+        assert!(s.has_super(29) && !s.has_super(3));
+    }
+}
