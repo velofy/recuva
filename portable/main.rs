@@ -132,6 +132,8 @@ mod movie;
 mod mpeg;
 #[path = "../src/ntfs.rt"]
 mod ntfs;
+#[path = "../src/ntfs_folders.rt"]
+mod ntfs_folders;
 #[path = "../src/ntfs_lost.rt"]
 mod ntfs_lost;
 #[cfg(test)]

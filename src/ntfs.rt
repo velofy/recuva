@@ -74,6 +74,18 @@ fn reopen(src: &dyn Source, vol: &Volume) -> Option<Mft> {
     from_copy(src, vol.base, vol.len).map(|found| found.1)
 }
 
+/// The file tables of the volumes that were scanned.
+fn tables(src: &dyn Source, vols: &[Volume]) -> Vec<Mft> {
+    let mut out: Vec<Mft> = Vec::new();
+    for vol in vols.iter().filter(|v| v.fs == FsKind::Ntfs) {
+        if let Some(mut table) = reopen(src, vol) {
+            table.old = vol.lost;
+            out.push(table);
+        }
+    }
+    out
+}
+
 /// The volume's name, from the record of `$Volume`.
 fn label(src: &dyn Source, table: &Mft) -> String {
     let mirror = table.boot.place(table.boot.mirror).saturating_add(3 * table.boot.record as u64);
@@ -119,7 +131,7 @@ pub fn sniff(b: &[u8]) -> Option<Hint> {
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
 pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
-    let tables: Vec<Mft> = vols.iter().filter(|v| v.fs == FsKind::Ntfs).filter_map(|v| reopen(src, v)).collect();
+    let tables = tables(src, vols);
     let places = |kind: Hint| -> Vec<u64> { hints.iter().filter(|h| h.0 == kind).map(|h| h.1).collect() };
     let mut starts: Vec<u64> = vols.iter().map(|v| v.base).collect();
     for at in places(Hint::Boot).iter().take(64) {

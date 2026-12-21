@@ -1,7 +1,7 @@
 //! Builds NTFS structures for tests.
 
 use crate::disk::Memory;
-use crate::model::{Found, Run, Sink};
+use crate::model::{Found, Hints, Run, Sink, Volume};
 use crate::ntfs_mft::Boot;
 use crate::ntfs_record::{reference, DATA, ROOT};
 
@@ -272,6 +272,21 @@ impl Disk {
         let mut bag = Bag::default();
         let vol = crate::ntfs::probe(&src, self.boot.base, self.boot.bytes() + 512).expect("a volume");
         crate::ntfs::scan(&src, &vol, &mut bag);
+        bag
+    }
+
+    /// Looks for lost records as a deep scan does after the volumes are scanned.
+    pub fn sweep(&self) -> Bag {
+        let src = self.source();
+        let mut hints: Hints = Vec::new();
+        for at in (0..self.data.len() - 4096).step_by(512) {
+            if let Some(hint) = crate::ntfs::sniff(&self.data[at..at + 4096]) {
+                hints.push((hint, at as u64));
+            }
+        }
+        let vols: Vec<Volume> = crate::ntfs::probe(&src, self.boot.base, self.boot.bytes() + 512).into_iter().collect();
+        let mut bag = Bag::default();
+        crate::ntfs::harvest(&src, &hints, &vols, &mut bag);
         bag
     }
 

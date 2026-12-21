@@ -5,7 +5,7 @@ use crate::model::{ext_of, push_run, Codec, Found, FsKind, Health, Origin, Run, 
 use crate::ntfs_mft::{place_runs, Boot};
 use crate::ntfs_parts::{gather, join};
 use crate::ntfs_record::{number_of, reference, Name, Record, Stream, COMPRESSED, DATA, ENCRYPTED, ROOT};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The first records are the volume's own files, such as `$MFT` and `$Bitmap`.
 const FIRST_USER: u64 = 24;
@@ -69,6 +69,29 @@ impl Tree {
     /// Adds what is known of a directory, unless its record already said it.
     pub fn add_name(&mut self, reference: u64, name: &Name) {
         self.dirs.entry(reference).or_insert_with(|| Dir { parent: name.parent, name: name.text.clone() });
+    }
+
+    /// Asks for the name of each directory that a record needs and that has no record itself.
+    /// Returns how many are still unknown.
+    pub fn mend(&mut self, records: &[Record], ask: &mut dyn FnMut(u64) -> Option<Name>) -> usize {
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut gaps = 0usize;
+        for name in records.iter().flat_map(|r| r.names.iter()) {
+            let mut at = name.parent;
+            while !matches!(number_of(at), ROOT | EXTEND) && seen.insert(at) {
+                if !self.dirs.contains_key(&at) {
+                    match ask(at) {
+                        Some(found) => self.add_name(at, &found),
+                        None => gaps += 1,
+                    }
+                }
+                match self.dirs.get(&at) {
+                    Some(dir) => at = dir.parent,
+                    None => break,
+                }
+            }
+        }
+        gaps
     }
 
     /// The path of a directory. If it or one above it is gone, the path starts with
