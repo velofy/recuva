@@ -1,0 +1,163 @@
+//! Windows Media: WMV and WMA (Advanced Systems Format). Objects, each with an id of 16 bytes and
+//! a size. The data object holds packets of one size.
+
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, title, Path, Rules, Step, Walk};
+use crate::kernel::{be32, le16, le32, le64};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::{filetime, utf16le};
+
+const HEADER: [u8; 16] = [0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0, 0xAA, 0, 0x62, 0xCE, 0x6C];
+const DATA: u32 = 0x3626_B275;
+const FILE: u32 = 0xA1DC_AB8C;
+const STREAM: u32 = 0x9107_DCB7;
+const CONTENT: u32 = 0x3326_B275;
+const VIDEO: u32 = 0xC0EF_19BC;
+
+pub fn starts(b: &[u8]) -> bool {
+    b.starts_with(&HEADER) && le64(b, 16) > 100 && le64(b, 16) < 1 << 24 && b[28..30] == [1, 2]
+}
+
+#[derive(Default)]
+struct Facts {
+    size: u64,
+    packet: u64,
+    created: i64,
+    video: bool,
+    name: String,
+}
+
+/// Reads the objects inside the header.
+fn facts(b: &[u8]) -> Facts {
+    let mut out = Facts::default();
+    let mut at = 30usize;
+    while at + 24 <= b.len() {
+        let size = le64(b, at + 16);
+        if size < 24 || size > (b.len() - at) as u64 {
+            break;
+        }
+        match be32(b, at) {
+            FILE => {
+                out.size = le64(b, at + 40);
+                out.created = filetime(le64(b, at + 48).min(1 << 62)).max(0);
+                if le32(b, at + 92) == le32(b, at + 96) {
+                    out.packet = le32(b, at + 92) as u64;
+                }
+            }
+            STREAM => out.video |= be32(b, at + 24) == VIDEO,
+            CONTENT => {
+                let n = le16(b, at + 24) as usize;
+                out.name = title(&utf16le(b.get(at + 34..at + 34 + n).unwrap_or(&[])));
+            }
+            _ => {}
+        }
+        at += size as usize;
+    }
+    out
+}
+
+#[derive(Clone)]
+struct Packets {
+    at: u64,
+    end: u64,
+    /// Where the data object ends, and its packets' size.
+    data: u64,
+    packet: u64,
+    /// Whether packets start with the usual three bytes.
+    mark: bool,
+}
+
+impl Walk for Packets {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        if self.at == self.end {
+            return Step::End;
+        }
+        let b = w.at(self.at, 56).to_vec();
+        if self.at + self.packet <= self.data {
+            let fits = !self.mark || b[..3] == [0x82, 0, 0];
+            self.at += if fits { self.packet } else { 0 };
+            return if fits { Step::More } else { Step::Bad };
+        }
+        let size = le64(&b, 16);
+        // An object's id ends with its maker's number, which is never all the same.
+        if size < 24 || size > self.end - self.at || b[8] < 0x80 || b[8] > 0xBF {
+            return Step::Bad;
+        }
+        if be32(&b, 0) == DATA {
+            self.data = self.at + size;
+            self.mark = b[50..53] == [0x82, 0, 0];
+            self.at += 50;
+        } else {
+            self.at += size;
+        }
+        Step::More
+    }
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let size = w.le64(16) as usize;
+    let head = w.tape.vec(0, size);
+    let f = facts(&head);
+    if f.size <= head.len() as u64 || f.size > w.len() || f.packet < 64 {
+        return None;
+    }
+    let mut walk = Packets { at: head.len() as u64, end: f.size, data: 0, packet: f.packet, mark: false };
+    let reach = f.size.saturating_mul(4).clamp(64 << 20, 1 << 30);
+    let path = follow(&mut w, &mut walk, &Rules { used, reach, steps: 6 });
+    let ext = if f.video { "wmv" } else { "wma" };
+    made(&w, f.size, Path { torn: 0, ..path }, used, ext, f.name, f.created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    fn object(id: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_be_bytes().to_vec();
+        out.extend_from_slice(&HEADER[4..]);
+        out.extend_from_slice(&(body.len() as u64 + 24).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn packets_after_a_gap() {
+        let mut data = vec![0u8; 26];
+        for i in 0..40u8 {
+            data.extend_from_slice(&[0x82, 0, 0, 9, i]);
+            data.resize(data.len() + 1595, 0x71);
+        }
+        let data = object(DATA, &data);
+        let mut about = vec![0u8; 80];
+        about[24..32].copy_from_slice(&132_223_104_000_000_000u64.to_le_bytes());
+        about[68..72].copy_from_slice(&1600u32.to_le_bytes());
+        about[72..76].copy_from_slice(&1600u32.to_le_bytes());
+        let mut text = vec![6, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        text.extend_from_slice(&[b'S', 0, b'e', 0, b'a', 0]);
+        let mut inner = vec![3, 0, 0, 0, 1, 2];
+        about[16..24].copy_from_slice(&(24 + 6 + 104 + 40 + 24 + data.len() as u64).to_le_bytes());
+        inner.extend(object(FILE, &about));
+        inner.extend(object(CONTENT, &text));
+        let mut file = object(0x3026_B275, &inner);
+        file.extend(&data);
+        file.extend(object(0x9000_0833, &[]));
+        assert!(starts(&file));
+        let mut disk = file[..40960].to_vec();
+        disk.resize(53248, 0x20);
+        disk.extend_from_slice(&file[40960..]);
+        disk.resize(98304, 0);
+        let src = Memory { data: disk };
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!(c.runs, vec![Run::new(0, 40960), Run::new(53248, file.len() as u64 - 40960)]);
+        assert_eq!((c.ext, c.name.as_str(), c.created), ("wma", "Sea", 1_577_836_800));
+        assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+    }
+}
