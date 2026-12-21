@@ -382,10 +382,17 @@ impl Stream {
     }
 }
 
+/// How many bytes the search for one gap may read.
+const PATIENCE: u64 = 1 << 30;
+
 /// Finds the gap in a stream that starts at `from` and breaks, or ends with data that `check`
 /// refuses. Garbage passes for symbols until its block ends, so the gap can start well before the
 /// break: tries each block's edge there, last one first. `known` is the gap's size, if it is known.
+/// Gives up after reading `PATIENCE` bytes, which takes a few seconds.
 pub fn mend(w: &Window, from: u64, known: Option<u64>, rules: &Rules, check: &dyn Fn(&Stream, &mut Window) -> bool) -> Option<(u64, u64)> {
+    if w.tape.settled() {
+        return None;
+    }
     let mut whole = Window::new(w.tape.clone());
     let mut stream = Stream::new(from);
     while stream.run(&mut whole, stream.at + (1 << 20), &mut None) == State::Open {}
@@ -404,7 +411,8 @@ pub fn mend(w: &Window, from: u64, known: Option<u64>, rules: &Rules, check: &dy
         edge += 4096;
     }
     // How far the stream goes on over a gap: how many blocks open, or `None` at once if all of it fits.
-    let goes_on = |copy: &(u64, Stream), gap: u64| -> Option<u32> {
+    // Also says how many bytes that took.
+    let goes_on = |copy: &(u64, Stream), gap: u64| -> (Option<u32>, u64) {
         let mut w = Window::narrow(w.tape.cut(copy.0, gap));
         let mut stream = copy.1.clone();
         let blocks = stream.blocks;
@@ -412,21 +420,28 @@ pub fn mend(w: &Window, from: u64, known: Option<u64>, rules: &Rules, check: &dy
         while stream.run(&mut w, stream.at + step, &mut None) == State::Open {
             step = (step * 2).min(1 << 20);
         }
-        if stream.state == State::Done && check(&stream, &mut w) { None } else { Some(stream.blocks - blocks) }
+        let read = stream.at.saturating_sub(copy.1.at);
+        if stream.state == State::Done && check(&stream, &mut w) { (None, read) } else { (Some(stream.blocks - blocks), read) }
     };
     if let Some(gap) = known {
-        return copies.iter().rev().find(|c| goes_on(c, gap).is_none()).map(|c| (c.0, gap));
+        return copies.iter().rev().find(|c| goes_on(c, gap).0.is_none()).map(|c| (c.0, gap));
     }
     let last = copies.last()?.0;
     let mut close: Vec<(u32, u64, u64)> = Vec::new();
     // The more there is to win, the further the search goes.
     let reach = rules.reach.min((64 * (end - from)).max(4 << 20));
     let mut gaps = Gaps::new(&w.tape, last, last, 4096, reach, rules.used);
+    let mut patience = PATIENCE;
     while let Some(gap) = gaps.next(rules.used) {
+        if patience == 0 {
+            break;
+        }
         // Most gaps are small, so try more edges for those.
         let edges = if gap < 8 << 20 { EDGES as usize } else { 4 };
         for copy in copies.iter().rev().take(edges) {
-            match goes_on(copy, gap) {
+            let (more, read) = goes_on(copy, gap);
+            patience = patience.saturating_sub(read + 4096);
+            match more {
                 None => return Some((copy.0, gap)),
                 Some(n) if n > 2 => close.push((n, copy.0, gap)),
                 _ => {}
