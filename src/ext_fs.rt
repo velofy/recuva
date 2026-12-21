@@ -2,6 +2,7 @@
 
 use crate::disk::{read_vec, Source};
 use crate::ext_crc::{crc16, Crc};
+use crate::ext_inode::Inode;
 use crate::ext_sb::{self, Super};
 use crate::kernel::{le16, le32};
 
@@ -78,6 +79,19 @@ impl<'a> Fs<'a> {
     /// Blocks in a group's inode table.
     pub fn table_blocks(&self) -> u64 {
         (self.sb.inodes_per_group as u64 * self.sb.inode_size).div_ceil(self.sb.block)
+    }
+
+    /// Reads an inode by its number.
+    pub fn inode(&self, ino: u32) -> Option<Inode> {
+        let index = ino.checked_sub(1)?;
+        let group = self.groups.get((index / self.sb.inodes_per_group) as usize)?;
+        if group.inode_table == 0 {
+            return None;
+        }
+        let at = (index % self.sb.inodes_per_group) as u64 * self.sb.inode_size;
+        let data = self.block(group.inode_table + at / self.sb.block);
+        let from = (at % self.sb.block) as usize;
+        Some(Inode::parse(ino, data.get(from..from + self.sb.inode_size as usize)?))
     }
 
     fn load_groups(&mut self) {

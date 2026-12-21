@@ -38,6 +38,8 @@ mod ext_dir;
 mod ext_fs;
 #[path = "../src/ext_inode.rt"]
 mod ext_inode;
+#[path = "../src/ext_jbd.rt"]
+mod ext_jbd;
 #[cfg(test)]
 #[path = "../src/ext_make.rt"]
 mod ext_make;
