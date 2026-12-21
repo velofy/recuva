@@ -223,7 +223,7 @@ export async function results() {
 
   const side = h('aside', { id: 'side', 'aria-label': 'Filters' },
     h('div', { class: 'scroll' }, h('h3', null, 'Type'), groups, h('h3', null, 'Folders'), folders),
-    h('div', { class: 'fixed' }, section('health', 'Health', healths, true), section('origin', 'Found as', origins, innerHeight >= 860)));
+    h('div', { class: 'fixed' }, section('health', 'Health', healths, innerHeight >= 660), section('origin', 'Found as', origins, innerHeight >= 860)));
 
   // The list, in the middle
 
@@ -263,6 +263,8 @@ export async function results() {
       b.dataset.view = key;
       return b;
     }));
+
+  const panes = tool('panel', 'Show the chosen file beside the list', { onclick() { keep({ pane: !settings.pane }); drawPane(); } });
 
   const header = h('div', { class: 'columns', role: 'group', 'aria-label': 'Order' }, h('span', { class: 'gap' }), COLUMNS.map(([key, name]) => {
     const b = h('button', { type: 'button', class: `plain c-${key}`, onclick: () => sort(key, settings.sort === key ? !settings.down : key === 'size' || key === 'modified') }, h('span', null, name), icon('up'));
@@ -356,7 +358,7 @@ export async function results() {
     input.checked = total > 0 && n >= total && loaded.every(x => x.picked);
     input.indeterminate = n > 0 && !input.checked;
     input.disabled = !total;
-    allName.textContent = total ? `Select all ${files(total)}, ${size(answer.bytes)}` : 'Nothing to select';
+    allName.textContent = total ? `Select ${total > 1 ? 'all ' : ''}${files(total)}, ${size(answer.bytes)}` : 'Nothing to select';
     picked.textContent = n ? `${files(n)} selected, ${size(status.pickedBytes)}` : '';
     drop.hidden = !n;
     go.disabled = !n;
@@ -366,9 +368,15 @@ export async function results() {
   // Putting it together
 
   const middle = h('section', { id: 'middle', 'aria-label': 'Files' },
-    h('div', { class: 'tools' }, h('div', { class: 'search' }, icon('search'), search), filters, h('div', { class: 'grow' }), order, slider, views),
+    h('div', { class: 'tools' }, h('div', { class: 'search' }, icon('search'), search), filters, h('div', { class: 'grow' }), order, slider, views, panes),
     chips, header, h('div', { class: 'stage' }, list.el, empty));
-  const root = h('div', { id: 'results' }, scan, h('div', { class: 'panes' }, side, handle(side, 'side', 1, 180, 400), middle, handle(inspector.el, 'inspector', -1, 280, 900), inspector.el), foot);
+  const edge = handle(inspector.el, 'inspector', -1, 280, 900);
+  const drawPane = () => {
+    edge.hidden = inspector.el.hidden = !settings.pane;
+    panes.setAttribute('aria-pressed', String(settings.pane));
+  };
+  drawPane();
+  const root = h('div', { id: 'results' }, scan, h('div', { class: 'panes' }, side, handle(side, 'side', 1, 180, 400), middle, edge, inspector.el), foot);
   show(root, [['Sources', () => { running(); sources(); }], [status.name]]);
   new ResizeObserver(drawMap).observe(map);
   addEventListener('repaint', drawMap);
