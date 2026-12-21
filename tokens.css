@@ -1,0 +1,78 @@
+/* Recuva by Velofy. Colours, type and measures for the page and the paper.
+   Cool greys carry everything. Cobalt has one meaning: Recuva is reading this, or has found it.
+   The two dark blocks are the same: edit them together. Contrast against the ground is in brackets. */
+@font-face { font-family: 'Special Gothic Display'; src: url('fonts/special-gothic-display.woff2') format('woff2'); font-weight: 600; font-display: swap }
+@font-face { font-family: 'Special Gothic'; src: url('fonts/special-gothic-text.woff2') format('woff2'); font-weight: 400 650; font-display: swap }
+@font-face { font-family: 'Commit Mono'; src: url('fonts/commit-mono.woff2') format('woff2'); font-weight: 400; font-display: swap }
+/* Local stand-ins with the same proportions, so the swap doesn't move the page. */
+@font-face { font-family: 'Display Stand-in'; src: local('Arial Bold'), local('Arial-BoldMT'); size-adjust: 107%; ascent-override: 94%; descent-override: 27.6%; line-gap-override: 0% }
+@font-face { font-family: 'Text Stand-in'; src: local('Arial'), local('ArialMT'); size-adjust: 97%; ascent-override: 103.6%; descent-override: 30.4%; line-gap-override: 0% }
+
+:root {
+  color-scheme: light;
+  --ground: #eef1f6;
+  --raised: #f7f9fd;
+  --inset: #e2e7ef;
+  --line: #cdd5e1;
+  --line-strong: #7f8b9e;       /* 3.1 */
+  --ink: #141922;               /* 15.6 */
+  --muted: #4c5768;             /* 6.5 */
+  --accent: #1f5eff;            /* 4.5 on the ground, 5.1 under white */
+  --accent-text: #1a4fd8;       /* 6.0 */
+  --on-accent: #ffffff;
+  --band: #1f5eff;              /* the one flooded section */
+  --band-ink: #ffffff;
+  --code: #141922;
+  --code-ink: #dfe5ef;
+  --code-soft: #97a3b6;
+  --code-accent: #8fb0ff;
+
+  --disk-ground: #eef1f6;
+  --disk-free: #e0e5ed;
+  --disk-live-1: #c9d0dc;
+  --disk-live-2: #b7c0ce;
+  --disk-live-3: #a4afc0;
+  --disk-record: #8490a4;
+  --disk-new: #3d4757;
+  --disk-accent: #1f5eff;
+
+  --display: 'Special Gothic Display', 'Display Stand-in', sans-serif;
+  --text: 'Special Gothic', 'Text Stand-in', sans-serif;
+  --mono: 'Commit Mono', ui-monospace, Menlo, Consolas, monospace;
+
+  --fs-hero: clamp(2.5rem, 1.35rem + 4.6vw, 5rem);
+  --fs-h2: clamp(2rem, 1.35rem + 2.7vw, 3.5rem);
+  --fs-h3: clamp(1.375rem, 1.2rem + .7vw, 1.75rem);
+  --fs-lead: clamp(1.125rem, 1.05rem + .35vw, 1.375rem);
+  --fs-body: 1.0625rem;
+  --fs-small: .9375rem;
+  --fs-code: .875rem;
+
+  --gutter: clamp(1.25rem, 4.6vw, 4rem);
+  --wide: 85rem;
+  --radius: 6px;
+  --out: cubic-bezier(.2, .7, .2, 1);
+}
+@media screen and (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --ground: #11151c; --raised: #181d26; --inset: #1f2530; --line: #2d3543; --line-strong: #6d7a90;
+    --ink: #e9edf4; --muted: #a3aec0; --accent: #7aa2ff; --accent-text: #94b4ff; --on-accent: #0d1422;
+    --band: #1b49c4; --band-ink: #ffffff;
+    --code: #0b0e13; --code-ink: #dfe5ef; --code-soft: #97a3b6; --code-accent: #8fb0ff;
+    --disk-ground: #11151c; --disk-free: #1c222c; --disk-live-1: #2f3846; --disk-live-2: #3d4858; --disk-live-3: #4c586b; --disk-record: #718098; --disk-new: #c3ccda; --disk-accent: #7aa2ff;
+  }
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --ground: #11151c; --raised: #181d26; --inset: #1f2530; --line: #2d3543; --line-strong: #6d7a90;
+  --ink: #e9edf4; --muted: #a3aec0; --accent: #7aa2ff; --accent-text: #94b4ff; --on-accent: #0d1422;
+  --band: #1b49c4; --band-ink: #ffffff;
+  --code: #0b0e13; --code-ink: #dfe5ef; --code-soft: #97a3b6; --code-accent: #8fb0ff;
+  --disk-ground: #11151c; --disk-free: #1c222c; --disk-live-1: #2f3846; --disk-live-2: #3d4858; --disk-live-3: #4c586b; --disk-record: #718098; --disk-new: #c3ccda; --disk-accent: #7aa2ff;
+}
+
+/* The same disk on the cobalt band. */
+.limits { --disk-ground: #1f5eff; --disk-free: #3a72ff; --disk-live-1: #5b89ff; --disk-live-2: #779dff; --disk-live-3: #93b2ff; --disk-record: #b3c9ff; --disk-new: #0c2a80; --disk-accent: #ffffff }
+@media screen and (prefers-color-scheme: dark) { :root:not([data-theme='light']) .limits { --disk-ground: #1b49c4; --disk-free: #2c59d2; --disk-live-1: #436de0; --disk-live-2: #5b82ec; --disk-live-3: #7797f3; --disk-record: #9ab3fa; --disk-new: #0a1f5e } }
+:root[data-theme='dark'] .limits { --disk-ground: #1b49c4; --disk-free: #2c59d2; --disk-live-1: #436de0; --disk-live-2: #5b82ec; --disk-live-3: #7797f3; --disk-record: #9ab3fa; --disk-new: #0a1f5e }
