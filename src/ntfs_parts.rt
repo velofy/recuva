@@ -1,0 +1,196 @@
+//! Joins the records of a file that needs more than one.
+//!
+//! A file with many runs, names or streams spreads its attributes over extension records.
+//! Each has the reference of the file's first record, and that one lists them all.
+
+use crate::disk::Source;
+use crate::model::{push_run, Run};
+use crate::ntfs_mft::{list_of, Boot};
+use crate::ntfs_record::{number_of, reference, Record, Stream, DATA, LIST};
+use crate::ntfs_tree::known_as;
+use std::collections::{HashMap, HashSet};
+
+/// Moves the attributes of extension records to the files that they belong to.
+pub fn gather(src: &dyn Source, boot: &Boot, records: Vec<Record>) -> Vec<Record> {
+    let mut parts: HashMap<u64, Vec<Record>> = HashMap::new();
+    let mut out: Vec<Record> = Vec::with_capacity(records.len());
+    for r in records {
+        if r.base == 0 {
+            out.push(r);
+        } else {
+            parts.entry(r.base).or_default().push(r);
+        }
+    }
+    if parts.is_empty() {
+        return out;
+    }
+    for r in out.iter_mut() {
+        if r.streams.iter().any(|s| s.kind == LIST) {
+            let mut mine = parts.remove(&known_as(r)).unwrap_or_default();
+            mine.append(&mut parts.remove(&reference(r.number, r.seq)).unwrap_or_default());
+            adopt(src, boot, r, mine);
+        }
+    }
+    // A file whose first record is gone has no name any more, but its content can be whole.
+    let mut rest: Vec<(u64, Vec<Record>)> = parts.into_iter().collect();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    for (base, mut group) in rest {
+        group.retain(|r| !r.live);
+        if group.iter().any(|r| r.streams.iter().any(|s| s.kind == DATA && s.vcn == 0)) {
+            let mut one = group.remove(0);
+            one.number = number_of(base);
+            one.base = 0;
+            for r in group {
+                take(&mut one, r);
+            }
+            out.push(one);
+        }
+    }
+    out
+}
+
+/// Adds the extension records in `mine` to their file.
+fn adopt(src: &dyn Source, boot: &Boot, file: &mut Record, mut mine: Vec<Record>) {
+    // A record that the file gave back when it shrank still points to it.
+    mine.retain(|r| r.live == file.live);
+    if mine.is_empty() {
+        return;
+    }
+    // The clusters of a deleted file's list can have been used again.
+    let list: HashSet<u64> = list_of(src, boot, file).iter().map(|e| number_of(e.holder)).collect();
+    let listed = list.contains(&file.number);
+    for r in mine {
+        if !listed || list.contains(&r.number) {
+            take(file, r);
+        }
+    }
+}
+
+fn take(file: &mut Record, mut part: Record) {
+    file.streams.append(&mut part.streams);
+    file.names.append(&mut part.names);
+    if file.names.iter().any(|n| n.space != 2) {
+        file.names.retain(|n| n.space != 2);
+    }
+}
+
+/// Joins the parts of each stream. A part that is missing becomes a hole, and the stream is
+/// marked as not sound.
+pub fn join(mut parts: Vec<Stream>) -> Vec<Stream> {
+    if parts.len() < 2 {
+        return parts;
+    }
+    parts.sort_by(|a, b| (a.kind, &a.name, a.vcn).cmp(&(b.kind, &b.name, b.vcn)));
+    let mut out: Vec<Stream> = Vec::with_capacity(parts.len());
+    for part in parts {
+        if let Some(last) = out.last_mut() {
+            if last.kind == part.kind && last.name == part.name && last.vcn == 0 {
+                let next = last.clusters;
+                if part.vcn < next || part.vcn == 0 {
+                    // It was read before, or it is an old copy.
+                    continue;
+                }
+                last.sound = last.sound && part.sound && part.vcn == next;
+                push_run(&mut last.runs, Run::hole(part.vcn - next));
+                for run in part.runs {
+                    push_run(&mut last.runs, run);
+                }
+                last.clusters = part.vcn + part.clusters;
+                continue;
+            }
+        }
+        out.push(part);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Health, Origin};
+    use crate::ntfs_make::{self as make, Disk};
+    use crate::ntfs_record::{COMPRESSED, ROOT};
+
+    const CS: u64 = 1024;
+
+    /// A file in records 40, 41 and 42, with a stream that is only in 42.
+    fn spread(v: &mut Disk, live: bool, data: &[u8]) {
+        let (seq, flags) = if live { (3, 1) } else { (4, 0) };
+        let own = reference(40, 3);
+        v.put(200, &data[..3 * 1024]);
+        v.put(150, &data[3 * 1024..5 * 1024]);
+        v.put(300, &data[5 * 1024..]);
+        let size = data.len() as u64;
+        let list = [
+            make::entry(0x10, "", 0, own),
+            make::entry(0x30, "", 0, own),
+            make::entry(DATA, "", 0, own),
+            make::entry(DATA, "", 3, reference(42, 3)),
+            make::entry(DATA, "", 5, reference(41, 3)),
+            make::entry(DATA, "s", 0, reference(42, 3)),
+        ]
+        .concat();
+        let first = make::stored(DATA, "", 0, 0, 0, &[Run::new(200, 3)], size, size, CS);
+        v.file(40, seq, flags, reference(ROOT, 5), "big.bin", &[make::resident(LIST, "", &list), first]);
+        let second = make::stored(DATA, "", 0, 0, 3, &[Run::new(150, 2)], 0, 0, CS);
+        let third = make::stored(DATA, "", 0, 0, 5, &[Run::new(300, 4)], 0, 0, CS);
+        let named = make::resident(DATA, "s", b"stream");
+        v.record(41, &make::record(1024, 41, seq, flags, own, &[third]));
+        v.record(42, &make::record(1024, 42, seq, flags, own, &[second, named]));
+    }
+
+    #[test]
+    fn a_file_in_three_records() {
+        let data = crate::lznt1::tests::noise(8 * 1024 + 100, 4);
+        for live in [true, false] {
+            let mut v = Disk::small();
+            v.system("");
+            spread(&mut v, live, &data);
+            // Record 43 was the file's once too.
+            let old = make::stored(DATA, "", 0, 0, 3, &[Run::new(900, 9)], 0, 0, CS);
+            v.record(43, &make::record(1024, 43, 9, if live { 0 } else { 1 }, reference(40, 3), &[old]));
+            let bag = v.scan();
+            assert_eq!(bag.paths(), ["big.bin", "big.bin:s"]);
+            assert!(bag.content(&v.source(), "big.bin") == data);
+            assert_eq!(bag.content(&v.source(), "big.bin:s"), b"stream");
+            assert_eq!(bag.get("big.bin").origin, if live { Origin::Live } else { Origin::Deleted });
+        }
+    }
+
+    #[test]
+    fn a_part_is_gone() {
+        let data = crate::lznt1::tests::noise(8 * 1024 + 100, 4);
+        let mut v = Disk::small();
+        v.system("");
+        spread(&mut v, false, &data);
+        v.record(42, &[0u8; 1024]);
+        let bag = v.scan();
+        assert_eq!(bag.get("big.bin").health, Health::Partial);
+        let got = bag.content(&v.source(), "big.bin");
+        assert!(got[..3072] == data[..3072] && got[3072..5120] == [0u8; 2048] && got[5120..] == data[5120..]);
+    }
+
+    #[test]
+    fn the_first_record_is_gone() {
+        let mut v = Disk::small();
+        v.system("");
+        let data = crate::lznt1::tests::noise(2048, 8);
+        v.put(200, &data);
+        let own = make::stored(DATA, "", 0, 0, 0, &[Run::new(200, 2)], 2000, 2000, CS);
+        v.record(41, &make::record(1024, 41, 4, 0, reference(40, 3), &[own]));
+        let bag = v.scan();
+        assert!(bag.content(&v.source(), "File 40") == data[..2000]);
+    }
+
+    #[test]
+    fn parts_that_overlap() {
+        let mut b = make::record(1024, 1, 1, 1, 0, &[
+            make::stored(DATA, "", COMPRESSED, 4, 16, &[Run::new(5, 16)], 0, 0, CS),
+            make::stored(DATA, "", COMPRESSED, 4, 0, &[Run::new(50, 16)], 30_000, 30_000, CS),
+            make::stored(DATA, "", COMPRESSED, 4, 8, &[Run::new(90, 16)], 0, 0, CS),
+        ]);
+        let all = join(crate::ntfs_record::parse(&mut b, 0).unwrap().streams);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].runs.clone(), all[0].sound), (vec![Run::new(50, 16), Run::new(5, 16)], true));
+    }
+}

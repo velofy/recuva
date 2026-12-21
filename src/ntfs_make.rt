@@ -263,6 +263,15 @@ impl Disk {
         self.record(ROOT, &b);
     }
 
+    /// Scans the volume as the engine does.
+    pub fn scan(&self) -> Bag {
+        let src = self.source();
+        let mut bag = Bag::default();
+        let vol = crate::ntfs::probe(&src, self.boot.base, self.boot.bytes() + 512).expect("a volume");
+        crate::ntfs::scan(&src, &vol, &mut bag);
+        bag
+    }
+
     pub fn source(&self) -> Memory {
         Memory { data: self.data.clone() }
     }
