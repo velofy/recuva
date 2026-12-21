@@ -295,6 +295,23 @@ pub fn infer(
     out
 }
 
+/// The clusters that macOS gives a new file on exFAT: it takes the gaps from `from` on
+/// until they are enough, and then fills the largest first.
+pub fn largest_first(from: u32, want: u32, used: &Bits) -> Option<Pieces> {
+    let mut gaps: Pieces = Vec::new();
+    let mut left = want;
+    let mut at = from;
+    while left > 0 && gaps.len() < 1024 {
+        let start = used.next_free(at)?;
+        let len = used.free_run(start, left);
+        gaps.push((start, len));
+        left -= len;
+        at = start.saturating_add(len);
+    }
+    gaps.sort_by_key(|g| std::cmp::Reverse(g.1));
+    if left == 0 { Some(gaps) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +422,20 @@ mod tests {
         let same = Bits::from_ranges(&to, &Ranges::build(ranges));
         let found: Vec<u32> = (2..27).filter(|c| same.get(*c)).collect();
         assert_eq!(found, [3, 24, 25, 26]);
+    }
+
+    #[test]
+    fn macos_fills_the_largest_gaps_first() {
+        // What it did on a volume whose gaps were 306-311, 323-324, 339-341, 355-356 and
+        // 363 on: a file of 18 clusters had them in this order.
+        let mut used = Bits::new(1000);
+        used.set_all(2, 304);
+        used.set_all(312, 11);
+        used.set_all(325, 14);
+        used.set_all(342, 13);
+        used.set_all(357, 6);
+        let found = largest_first(300, 18, &used).unwrap();
+        assert_eq!(found, vec![(306, 6), (363, 5), (339, 3), (323, 2), (355, 2)]);
+        assert_eq!(largest_first(300, 5000, &used), None);
     }
 }

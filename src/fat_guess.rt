@@ -7,7 +7,7 @@
 use crate::carve;
 use crate::content;
 use crate::disk::{read_vec, Source};
-use crate::fat_space::{infer, Bits, Claim, Claims, Grid, Layout};
+use crate::fat_space::{infer, largest_first, Bits, Claim, Claims, Grid, Layout};
 use crate::fat_table::Pieces;
 use crate::kernel::fit;
 use crate::model::{push_run, Found, Health, Run, Sink};
@@ -20,6 +20,9 @@ use std::collections::HashMap;
 const TRIES: u32 = 256;
 const NEXT_TO: u32 = 64;
 const ALL_TRIES: u32 = 20_000;
+/// How many places `by_size` tries as the first in line, and how far back they can be.
+const GAPS: usize = 256;
+const GAP_REACH: u32 = 1 << 12;
 
 /// A deleted file that waits for its clusters, or one that was live before a format.
 pub struct Lost {
@@ -32,6 +35,8 @@ pub struct Lost {
     pub firm: bool,
     /// How many of its bytes were written. The rest reads as zeros.
     pub stored: u64,
+    /// Whether the system may have filled the largest gaps first, as macOS does on exFAT.
+    pub by_size: bool,
     /// Its clusters, if the volume still says which they were.
     pub known: Option<Pieces>,
     /// When it was made and when it was written last, in hundredths of a second.
@@ -179,7 +184,7 @@ impl<'a> Guess<'a> {
                 return Placed { file, pieces: first.pieces, guessed: false };
             }
         }
-        if ways.is_empty() {
+        if ways.is_empty() && !(x.by_size && first.jumped) {
             return Placed { file, pieces: first.pieces, guessed: !x.sure };
         }
         // Where the last of them parts from the others.
@@ -200,6 +205,9 @@ impl<'a> Guess<'a> {
             }
         }
         if shown == Some(false) {
+            if let Some(placed) = self.by_size(x, want) {
+                return placed;
+            }
             if let Some(placed) = self.climb(x, want) {
                 return placed;
             }
@@ -209,6 +217,53 @@ impl<'a> Guess<'a> {
             file.health = Health::Partial;
         }
         Placed { file, pieces: first.pieces, guessed: first.jumped || !x.sure }
+    }
+
+    /// Tries what macOS does on exFAT: it takes the next gaps until they are enough, and
+    /// then fills the largest first. So the file starts in the largest, and the line of
+    /// gaps can begin before it: where a gap does, or behind the file that was written last.
+    fn by_size(&self, x: &Lost, want: u32) -> Option<Placed> {
+        if !x.by_size {
+            return None;
+        }
+        let from = x.start.saturating_sub(GAP_REACH).max(2);
+        let mut begins: Vec<u32> = vec![x.start];
+        for c in self.old.starts(from, x.start) {
+            begins.push(c.start.saturating_add(c.len));
+        }
+        let mut at = from;
+        while let Some(gap) = self.used.next_free(at) {
+            if gap >= x.start {
+                break;
+            }
+            begins.push(gap);
+            at = gap.saturating_add(self.used.free_run(gap, x.start - gap));
+        }
+        begins.retain(|c| *c <= x.start && !self.used.get(*c));
+        begins.sort_by_key(|c| std::cmp::Reverse(*c));
+        begins.dedup();
+        let mut likely: Option<Placed> = None;
+        for begin in begins.into_iter().take(GAPS) {
+            let Some(gaps) = largest_first(begin, want, self.used) else { continue };
+            if gaps.first().map(|g| g.0) != Some(x.start) || self.tries.get() == 0 {
+                continue;
+            }
+            self.tries.set(self.tries.get() - 1);
+            let mut file = self.with(x, &gaps);
+            match proof(self.src, &file, self.last_part(&gaps)) {
+                Some(true) => {
+                    file.health = Health::Good;
+                    return Some(Placed { file, pieces: gaps, guessed: false });
+                }
+                // The format is whole, but there is more behind it.
+                None if likely.is_none() => {
+                    file.health = Health::Partial;
+                    likely = Some(Placed { file, pieces: gaps, guessed: true });
+                }
+                _ => {}
+            }
+        }
+        likely
     }
 
     /// Finds a way around older files when only some of them were still there.

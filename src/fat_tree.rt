@@ -426,7 +426,7 @@ impl<'a> Tree<'a> {
             file.created = e.created;
             file.modified = e.modified;
             let stored = e.size as u64;
-            lost.push(Lost { file, start: e.cluster, sure: e.sure, firm: old.firm, stored, known, born, written });
+            lost.push(Lost { file, start: e.cluster, sure: e.sure, firm: old.firm, by_size: false, stored, known, born, written });
         }
         let claims = std::mem::take(&mut self.claims);
         settle(self.src, self.g.grid, &self.used, claims, lost, sink);
