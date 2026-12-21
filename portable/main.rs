@@ -187,7 +187,10 @@ mod join;
 mod seam;
 #[path = "../src/sha256.rt"]
 mod sha256;
-mod space;
+#[path = "../src/sqlite.rt"]
+mod sqlite;
+#[path = "../src/tape.rt"]
+mod tape;
 #[path = "../src/text.rt"]
 mod text;
 #[path = "../src/view.rt"]
