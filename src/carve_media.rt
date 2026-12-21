@@ -6,6 +6,7 @@ use crate::disk::Source;
 use crate::ebml;
 use crate::kernel::be32;
 use crate::movie;
+use crate::mpeg;
 use crate::ranges::Ranges;
 use crate::riff;
 
@@ -17,6 +18,8 @@ pub enum Kind {
     Riff,
     /// MKV and WebM.
     Matroska,
+    /// MPEG-TS, with packets of this many bytes.
+    Packets(u16),
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -28,7 +31,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         0 if bmff::starts(sector) => Some(Kind::Movie),
         b'R' | b'B' if riff::starts(sector) => Some(Kind::Riff),
         0x1A if ebml::starts(sector) => Some(Kind::Matroska),
-        _ => None,
+        _ => mpeg::packets(sector).map(|size| Kind::Packets(size as u16)),
     }
 }
 
@@ -37,6 +40,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Movie => movie::carve(src, off, end, used),
         Kind::Riff => riff::carve(src, off, end, used),
         Kind::Matroska => ebml::carve(src, off, end, used),
+        Kind::Packets(size) => mpeg::carve_packets(src, size as usize, off, end, used),
     }
 }
 
@@ -51,6 +55,9 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
             Some(form && head.get(8..12) == Some(b"WAVE"))
         }
         "mkv" | "webm" => Some(be32(head, 0) == 0x1A45_DFA3),
+        "mts" | "m2ts" => Some(head.first() == Some(&0x47) || head.get(4) == Some(&0x47)),
+        // It could be TypeScript, which is text.
+        "ts" if mpeg::packets(head).is_some() => Some(true),
         _ => None,
     }
 }

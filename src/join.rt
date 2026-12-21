@@ -16,6 +16,8 @@ pub enum Step {
     More,
     /// The file ends where the walk is now.
     End,
+    /// There is no element here, and the file could end here: this is a sector's end.
+    Maybe,
     /// There is no element here. The one before may have been cut short.
     Bad,
     /// The element's header fits, but its content fails its own check. The walk is after it.
@@ -27,6 +29,10 @@ pub trait Walk: Clone {
     /// Where the next element starts.
     fn at(&self) -> u64;
     fn step(&mut self, w: &mut Window) -> Step;
+    /// Whether what comes next, after a gap, belongs to this file and not to one like it.
+    fn same(&self, _w: &mut Window) -> bool {
+        true
+    }
     /// About how many bytes it takes to check the elements up to `to`.
     fn cost(&self, to: u64) -> u64 {
         to - self.at()
@@ -73,6 +79,8 @@ pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
             return path;
         }
         let torn = step == Step::Torn;
+        let near = Rules { used: rules.used, reach: rules.reach.min(64 << 20), steps: rules.steps };
+        let rules = if step == Step::Maybe { &near } else { rules };
         let from = if torn { here.clone() } else { last.clone() };
         let to = if torn { walk.clone() } else { here.clone() };
         if path.joins < MAX_JOINS {
@@ -88,9 +96,19 @@ pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
         if torn {
             path.torn = walk.at();
         }
+        path.whole = step == Step::Maybe;
         *walk = here;
         return path;
     }
+}
+
+/// What it means that a format without an end mark has no element at `at`. Systems fill a file's
+/// last sector with zeros.
+pub fn over(w: &mut Window, at: u64) -> Step {
+    if !w.ends_at(at) {
+        return Step::Bad;
+    }
+    if at % 512 != 0 || w.at(at, 512).iter().all(|x| *x == 0) { Step::End } else { Step::Maybe }
 }
 
 /// Finds where the file goes on, when it stops somewhere from `from` to `to`.
@@ -127,6 +145,9 @@ pub fn next_piece<W: Walk>(w: &Window, from: &W, to: &W, torn: bool, rules: &Rul
                 Some(false) if torn => {}
                 _ => continue,
             }
+            if !to.same(&mut probe) {
+                continue;
+            }
             let mut places: Vec<u64> = Vec::new();
             let mut at = whole_blocks(a.max(unit), 0, unit);
             while at <= last {
@@ -154,7 +175,7 @@ fn steady<W: Walk>(w: &mut Window, walk: &W, steps: u32) -> Option<bool> {
     for i in 0..steps {
         match walk.step(w) {
             Step::More => {}
-            Step::End => return Some(i > 0),
+            Step::End | Step::Maybe => return Some(i > 0),
             _ => return None,
         }
     }
