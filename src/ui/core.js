@@ -46,6 +46,9 @@ export function box(type, props) {
 
 // Requests
 
+/** The engine writes plain apostrophes. A page has better ones. */
+export const typeset = t => t.replace(/(\w)'(\w)/g, '$1\u2019$2');
+
 export class Refused extends Error {}
 let gone = null;
 /** Calls `f` once if the engine stops answering. */
@@ -61,7 +64,7 @@ async function ask(path, options) {
   }
   if (!r.ok) {
     const said = await r.json().catch(() => ({}));
-    throw new Refused(said.error || `The engine answered with ${r.status}.`);
+    throw new Refused(typeset(said.error || `The engine answered with ${r.status}.`));
   }
   return r;
 }

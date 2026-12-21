@@ -1,5 +1,5 @@
 // The pane on the right: a large view of one file, and what is known about it.
-import { box, count, get, h, health, icon, ORIGIN, size, tool, when } from './core.js';
+import { box, count, get, h, health, icon, ORIGIN, size, tool, typeset, when } from './core.js';
 import { camera } from './exif.js';
 import { clock } from './list.js';
 import { bytes, view } from './viewer.js';
@@ -77,7 +77,7 @@ export class Inspector {
       h('div', { class: 'under' }, tabs, h('div', { class: 'grow' }), h('label', { class: 'also' }, this.check, 'Select'), tool('expand', 'See it in the whole window (Space)', { onclick: () => this.list.onopen(this.list.at) })),
       h('div', { class: 'about' },
         h('h2', null, file.name),
-        h('div', { class: 'why' }, health(file), h('p', null, d.why)),
+        h('div', { class: 'why' }, health(file), h('p', null, typeset(d.why))),
         h('dl', { class: 'facts' },
           h('dt', null, 'Size'), h('dd', null, size(file.size), file.size > 999 && h('span', { class: 'muted' }, `  ${count(file.size)} bytes`)),
           file.origin !== 'carved' && [h('dt', null, 'Folder'), h('dd', null, [d.volume, file.path].filter(Boolean).join('/'))],

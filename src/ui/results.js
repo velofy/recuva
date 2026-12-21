@@ -1,6 +1,6 @@
 // The results, which can be used while the scan runs: folders and filters on the left, the
 // files in the middle, and the one that is looked at on the right.
-import { box, button, count, day, files, get, GROUP, h, icon, keep, later, ORIGIN, post, say, settings, size, span, tool, took } from './core.js';
+import { box, button, count, day, files, get, GROUP, h, icon, keep, later, ORIGIN, post, say, settings, size, span, tool, took, typeset } from './core.js';
 import { Inspector } from './inspector.js';
 import { COLUMNS, List } from './list.js';
 import { menu } from './menu.js';
@@ -89,7 +89,7 @@ export async function results() {
     drawMap();
   }
 
-  const notes = all => menu(button(all.length === 1 ? '1 note' : `${all.length} notes`, { class: 'plain' }, 'info'), () => h('ul', { class: 'notes' }, all.map(n => h('li', null, n))));
+  const notes = all => menu(button(all.length === 1 ? '1 note' : `${all.length} notes`, { class: 'plain' }, 'info'), () => h('ul', { class: 'notes' }, all.map(n => h('li', null, typeset(n)))));
 
   async function steer(what) {
     status = await post(`scan/${what}`);
