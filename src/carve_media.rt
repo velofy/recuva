@@ -1,5 +1,6 @@
 //! Recognizing and rebuilding video and audio. See `carve.rt`.
 
+use crate::asf;
 use crate::bmff;
 use crate::carve::Carved;
 use crate::disk::Source;
@@ -25,6 +26,8 @@ pub enum Kind {
     Program,
     /// FLV.
     Flash,
+    /// WMV and WMA.
+    Windows,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -38,6 +41,7 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         b'R' | b'B' if riff::starts(sector) => Some(Kind::Riff),
         0x1A if ebml::starts(sector) => Some(Kind::Matroska),
         b'F' if flv::starts(sector) => Some(Kind::Flash),
+        0x30 if asf::starts(sector) => Some(Kind::Windows),
         _ => mpeg::packets(sector).map(|size| Kind::Packets(size as u16)),
     }
 }
@@ -50,6 +54,7 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
         Kind::Packets(size) => mpeg::carve_packets(src, size as usize, off, end, used),
         Kind::Program => mpeg::carve_program(src, off, end, used),
         Kind::Flash => flv::carve(src, off, end, used),
+        Kind::Windows => asf::carve(src, off, end, used),
     }
 }
 
@@ -69,6 +74,7 @@ pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
         "ts" if mpeg::packets(head).is_some() => Some(true),
         "mpg" | "mpeg" | "vob" => Some(matches!(be32(head, 0), 0x1BA | 0x1B3) || head.first() == Some(&0x47)),
         "flv" => Some(head.starts_with(b"FLV")),
+        "wmv" | "wma" | "asf" => Some(be32(head, 0) == 0x3026_B275),
         _ => None,
     }
 }
