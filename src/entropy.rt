@@ -6,15 +6,18 @@
 //! to find the byte where the data stops making sense.
 
 const ROOT: u32 = 10;
+const WIDE: u32 = 12;
 
 /// A Huffman table from a DHT segment, ready to look codes up.
 #[derive(Clone)]
 pub struct Huffman {
     /// By the next 10 bits: the bits of the code, and the symbol from bit 8 on.
-    code: Vec<u16>,
+    code: [u16; 1024],
     /// By the next 10 bits: the bits of an AC code and of its value, and from bit 8 on how
     /// many coefficients it passes.
-    skip: Vec<u16>,
+    skip: [u16; 1024],
+    /// The same for the next 12 bits, with as many as two codes at once.
+    pair: Vec<u16>,
     /// The first 16-bit value above the codes of each length.
     limit: [u32; 17],
     first: [i32; 17],
@@ -30,8 +33,9 @@ impl Huffman {
         let mut total = 0usize;
         let mut code = 0u32;
         let mut table = Huffman {
-            code: vec![0u16; 1 << ROOT],
-            skip: vec![0u16; 1 << ROOT],
+            code: [0u16; 1024],
+            skip: [0u16; 1024],
+            pair: vec![0u16; 1 << WIDE],
             limit: [0u32; 17],
             first: [0i32; 17],
             symbols: Vec::new(),
@@ -66,6 +70,21 @@ impl Huffman {
             return None;
         }
         table.symbols = symbols[..total].to_vec();
+        for at in 0..1usize << WIDE {
+            let one = table.skip[at >> (WIDE - ROOT)];
+            let used = (one & 0xFF) as u32;
+            let mut both = one;
+            if one != 0 && (one >> 8) < BLOCK_END && used < WIDE {
+                // The bits behind the first code, with zeros below them that no code can use.
+                let rest = (at << used) & ((1 << WIDE) - 1);
+                let two = table.code[rest >> (WIDE - ROOT)];
+                let more = table.skip[rest >> (WIDE - ROOT)];
+                if two != 0 && (two & 0xFF) as u32 <= WIDE - used && more >> 8 <= BLOCK_END {
+                    both = one + more;
+                }
+            }
+            table.pair[at] = both;
+        }
         Some(table)
     }
 
@@ -186,6 +205,12 @@ impl Bits {
         self.fake > self.count
     }
 
+    /// Whether every bit that it holds came from the buffer.
+    #[inline(always)]
+    pub fn real(&self) -> bool {
+        self.fake == 0
+    }
+
     /// Ends a scan or a restart interval. Returns the offset of the marker behind the last
     /// used byte, or `None` if there are more bytes than the last bits need.
     pub fn finish(&mut self, buf: &[u8]) -> Option<usize> {
@@ -201,7 +226,7 @@ impl Bits {
 #[inline(always)]
 fn symbol(bits: &mut Bits, buf: &[u8], table: &Huffman) -> u32 {
     bits.fill(buf);
-    let mut e = table.code[(bits.acc >> (64 - ROOT)) as usize];
+    let mut e = table.code[(bits.acc >> (64 - ROOT)) as usize & 1023];
     if e == 0 {
         e = table.long(bits.acc);
         if e == 0 {
@@ -230,9 +255,22 @@ pub fn difference(bits: &mut Bits, buf: &[u8], table: &Huffman) -> Option<i32> {
 #[inline(always)]
 pub fn pass_block(bits: &mut Bits, buf: &[u8], table: &Huffman) -> bool {
     let mut k = 1u32;
+    // While a code can't pass the end of the block, the one behind it is of this block too.
+    while k < 48 {
+        bits.fill(buf);
+        let e = match table.pair.get((bits.acc >> (64 - WIDE)) as usize) {
+            Some(e) => *e,
+            None => 0,
+        };
+        if e == 0 {
+            break;
+        }
+        bits.drop((e & 0xFF) as u32);
+        k += (e >> 8) as u32;
+    }
     while k < 64 {
         bits.fill(buf);
-        let mut e = table.skip[(bits.acc >> (64 - ROOT)) as usize];
+        let mut e = table.skip[(bits.acc >> (64 - ROOT)) as usize & 1023];
         if e == 0 {
             let code = table.long(bits.acc);
             if code == 0 {
@@ -248,7 +286,7 @@ pub fn pass_block(bits: &mut Bits, buf: &[u8], table: &Huffman) -> bool {
 }
 
 /// The bits from `from` to `to` in a mask of coefficients, with both ends.
-fn band(from: u32, to: u32) -> u64 {
+pub fn band(from: u32, to: u32) -> u64 {
     if from > to { 0 } else { (u64::MAX >> (63 - (to & 63))) & (u64::MAX << (from & 63)) }
 }
 
