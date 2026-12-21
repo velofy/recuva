@@ -1,11 +1,245 @@
 //! LZNT1, which compresses files on NTFS.
+//!
+//! The stream is a row of chunks, and each decodes to 4096 bytes on its own. A chunk's
+//! header has its size in the low 12 bits, less 3, and says in the top bit whether it is
+//! compressed. A compressed chunk is groups of a flag byte and eight tokens: a literal, or
+//! two bytes with a distance and a length. How many of their bits are the distance depends
+//! on how much of the chunk is already out.
 
 use crate::disk::Source;
+use crate::kernel::le16;
 use crate::model::Found;
+
+/// What a chunk decodes to.
+const CHUNK: usize = 4096;
+
+/// Decodes a whole stream into `out`. A damaged chunk leaves zeros in its own 4096 bytes and
+/// no others. Returns whether every chunk was sound.
+pub fn decode(from: &[u8], out: &mut [u8]) -> bool {
+    let mut at = 0usize;
+    let mut sound = true;
+    for part in out.chunks_mut(CHUNK) {
+        let header = le16(from, at) as usize;
+        if header == 0 {
+            for x in part.iter_mut() {
+                *x = 0;
+            }
+            continue;
+        }
+        let start = (at + 2).min(from.len());
+        let end = (at + (header & 0xFFF) + 3).min(from.len());
+        if header & 0x7000 != 0x3000 || start >= end {
+            // Without this chunk's size, the next one can't be found.
+            for x in part.iter_mut() {
+                *x = 0;
+            }
+            sound = false;
+            at = from.len();
+            continue;
+        }
+        let body = &from[start..end];
+        let done = if header & 0x8000 != 0 {
+            chunk(body, part)
+        } else {
+            let n = body.len().min(part.len());
+            part[..n].copy_from_slice(&body[..n]);
+            Some(n)
+        };
+        let n = match done {
+            Some(n) => n,
+            None => {
+                sound = false;
+                0
+            }
+        };
+        for x in part[n..].iter_mut() {
+            *x = 0;
+        }
+        at = end;
+    }
+    sound
+}
+
+/// Decodes one compressed chunk. Returns how many bytes it gave, or `None` if a token points
+/// before the chunk's start or is cut off.
+fn chunk(from: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < from.len() && n < out.len() {
+        let flags = from[i];
+        i += 1;
+        if flags == 0 && i + 8 <= from.len() && n + 8 <= out.len() {
+            out[n..n + 8].copy_from_slice(&from[i..i + 8]);
+            i += 8;
+            n += 8;
+            continue;
+        }
+        for bit in 0..8u32 {
+            if i >= from.len() || n >= out.len() {
+                break;
+            }
+            if (flags >> bit) & 1 == 0 {
+                out[n] = from[i];
+                n += 1;
+                i += 1;
+                continue;
+            }
+            if i + 2 > from.len() {
+                return None;
+            }
+            let token = le16(from, i) as usize;
+            i += 2;
+            let mut bits = 4usize;
+            while bits < 12 && (1usize << bits) < n {
+                bits += 1;
+            }
+            let back = (token >> (16 - bits)) + 1;
+            let len = ((token & (0xFFFF >> bits)) + 3).min(out.len() - n);
+            if back > n {
+                return None;
+            }
+            if back >= len {
+                out.copy_within(n - back..n - back + len, n);
+            } else {
+                for k in n..n + len {
+                    out[k] = out[k - back];
+                }
+            }
+            n += len;
+        }
+    }
+    Some(n)
+}
 
 /// Reads a compressed file. `unit` is the size of a compression unit in bytes.
 pub fn read(_src: &dyn Source, _file: &Found, _unit: u32, _off: u64, buf: &mut [u8]) {
     for x in buf.iter_mut() {
         *x = 0;
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A plain greedy encoder, to test the decoder with.
+    pub fn encode(from: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for part in from.chunks(CHUNK) {
+            let mut body: Vec<u8> = Vec::new();
+            let mut n = 0usize;
+            while n < part.len() {
+                let flag_at = body.len();
+                body.push(0);
+                for bit in 0..8 {
+                    if n >= part.len() {
+                        break;
+                    }
+                    let mut bits = 4usize;
+                    while bits < 12 && (1usize << bits) < n {
+                        bits += 1;
+                    }
+                    let most = ((0xFFFFusize >> bits) + 3).min(part.len() - n);
+                    let mut best = (0usize, 0usize);
+                    for back in 1..=n.min(1 << bits) {
+                        let mut len = 0usize;
+                        while len < most && part[n + len] == part[n + len - back] {
+                            len += 1;
+                        }
+                        if len > best.1 {
+                            best = (back, len);
+                        }
+                    }
+                    if best.1 >= 3 {
+                        body[flag_at] |= 1 << bit;
+                        let token = ((best.0 - 1) << (16 - bits)) | (best.1 - 3);
+                        body.extend_from_slice(&(token as u16).to_le_bytes());
+                        n += best.1;
+                    } else {
+                        body.push(part[n]);
+                        n += 1;
+                    }
+                }
+            }
+            if body.len() >= CHUNK {
+                out.extend_from_slice(&0x3FFFu16.to_le_bytes());
+                out.extend_from_slice(part);
+                out.resize(out.len() + CHUNK - part.len(), 0);
+            } else {
+                out.extend_from_slice(&(0xB000 | (body.len() - 1) as u16).to_le_bytes());
+                out.extend_from_slice(&body);
+            }
+        }
+        out
+    }
+
+    /// Bytes that don't compress.
+    pub fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            out.push((seed >> 32) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn published_example() {
+        // The example of [MS-XCA], section 3.3.
+        let packed: [u8; 59] = [
+            0x38, 0xb0, 0x88, 0x46, 0x23, 0x20, 0x00, 0x20, 0x47, 0x20, 0x41, 0x00, 0x10, 0xa2, 0x47, 0x01, 0xa0, 0x45,
+            0x20, 0x44, 0x00, 0x08, 0x45, 0x01, 0x50, 0x79, 0x00, 0xc0, 0x45, 0x20, 0x05, 0x24, 0x13, 0x88, 0x05, 0xb4,
+            0x02, 0x4a, 0x44, 0xef, 0x03, 0x58, 0x02, 0x8c, 0x09, 0x16, 0x01, 0x48, 0x45, 0x00, 0xbe, 0x00, 0x9e, 0x00,
+            0x04, 0x01, 0x18, 0x90, 0x00,
+        ];
+        let want = "F# F# G A A G F# E D D E F# F# E E F# F# G A A G F# E D D E F# E D D E E F# D E F# G F# D E \
+                    F# G F# E D E A F# F# G A A G F# E D D E F# E D D\0";
+        let mut out = vec![1u8; 200];
+        assert!(decode(&packed, &mut out));
+        assert_eq!(String::from_utf8_lossy(&out[..want.len()]), want);
+        assert!(out[want.len()..].iter().all(|x| *x == 0));
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut data = noise(5000, 9);
+        data.extend_from_slice(&b"abcabcabcabd".repeat(900));
+        data.extend_from_slice(&[7u8; 9000]);
+        let packed = encode(&data);
+        assert!(packed.len() < data.len());
+        let mut out = vec![0u8; data.len()];
+        assert!(decode(&packed, &mut out));
+        assert!(out == data);
+    }
+
+    #[test]
+    fn damage_stays_in_its_chunk() {
+        let data = b"The same words again. ".repeat(700);
+        let mut packed = encode(&data);
+        let second = (le16(&packed, 0) as usize & 0xFFF) + 3;
+        // The chunk's first token is now a copy, with nothing before it.
+        packed[second + 2] = 0xFF;
+        let mut out = vec![0u8; data.len()];
+        assert!(!decode(&packed, &mut out));
+        assert!(out[..4096] == data[..4096]);
+        assert!(out[8192..] == data[8192..]);
+    }
+
+    #[test]
+    fn noise_never_panics() {
+        let mut out = vec![0u8; 65536];
+        for seed in 1..400u64 {
+            let mut junk = noise(3000, seed);
+            decode(&junk, &mut out);
+            // A header that is right leads into the tokens.
+            junk[0] = 0xFF;
+            junk[1] = 0xB7;
+            decode(&junk, &mut out);
+        }
+        decode(&[], &mut out);
+        decode(&[0xFF], &mut out);
+        assert!(out.iter().all(|x| *x == 0));
     }
 }
