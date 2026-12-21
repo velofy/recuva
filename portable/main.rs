@@ -97,10 +97,14 @@ mod ext_scan;
 mod fat;
 #[path = "../src/flac.rt"]
 mod flac;
+#[path = "../src/flate.rt"]
+mod flate;
 #[path = "../src/flv.rt"]
 mod flv;
 #[path = "../src/frames.rt"]
 mod frames;
+#[path = "../src/gzip.rt"]
+mod gzip;
 #[path = "../src/hfs.rt"]
 mod hfs;
 #[path = "../src/hfs_files.rt"]

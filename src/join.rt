@@ -316,6 +316,21 @@ fn strange(block: &[u8], place: u64, own: &[[i64; 16]], used: &Ranges) -> i64 {
     if best < 200 { 0 } else { best }
 }
 
+/// How little each block from `from` to `to` looks like the ones before `own`.
+pub fn strangeness(tape: &Tape, from: u64, to: u64, own: u64, used: &Ranges) -> Vec<i64> {
+    let mut buf = vec![0u8; 4096];
+    tape.read(own.saturating_sub(4096), &mut buf);
+    let own = [spread(&buf)];
+    let mut out: Vec<i64> = Vec::new();
+    let mut at = from;
+    while at < to {
+        tape.read(at, &mut buf);
+        out.push(strange(&buf, tape.place(at), &own, used));
+        at += 4096;
+    }
+    out
+}
+
 /// Picks one of several places where the file could stop, when its structure fits all of them:
 /// the one that leaves the least strange blocks in the file. Says whether a live file proves it.
 pub fn choose(tape: &Tape, splits: &[u64], gap: u64, unit: u64, used: &Ranges) -> (u64, bool) {
