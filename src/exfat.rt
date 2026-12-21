@@ -1,15 +1,29 @@
 //! exFAT.
+//!
+//! - `exfat_boot` reads the boot region, and `exfat_dir` directory entries.
+//! - `exfat_tree` walks the folders.
+//! - What the volume has in common with FAT32 is in the modules of that: the table in
+//!   `fat_table`, and the clusters of deleted files in `fat_space` and `fat_guess`.
 
 use crate::disk::Source;
-use crate::model::{Hint, Hints, Sink, Volume};
+use crate::exfat_boot;
+use crate::exfat_tree::Tree;
+use crate::model::{FsKind, Hint, Hints, Sink, Volume};
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
-pub fn probe(_src: &dyn Source, _base: u64, _len: u64) -> Option<Volume> {
-    None
+pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
+    let boot = exfat_boot::open(src, base, len)?;
+    let label = Tree::new(src, &boot).label().unwrap_or_default();
+    Some(Volume { fs: FsKind::ExFat, base: boot.base, len: boot.len, label, block: boot.grid.cluster as u32, lost: false })
 }
 
 /// Reports every live and deleted file that the volume's own records describe.
-pub fn scan(_src: &dyn Source, _vol: &Volume, _sink: &mut dyn Sink) {}
+pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
+    if let Some(boot) = exfat_boot::open(src, vol.base, u64::MAX) {
+        let mut tree = Tree::new(src, &boot);
+        tree.live(sink);
+    }
+}
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
@@ -19,3 +33,100 @@ pub fn sniff(_sector: &[u8]) -> Option<Hint> {
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
 pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::exfat_boot::tests::format;
+    use crate::exfat_dir::tests::file;
+    use crate::fat::tests::{noise, read, Kept};
+    use crate::fat_boot::tests::put32;
+    use crate::fat_space::Grid;
+    use crate::model::{Found, Origin};
+
+    /// A volume with 4096-byte clusters to put files on by hand. The bitmap is in cluster
+    /// 2 and the root directory in cluster 5.
+    pub struct Card {
+        pub disk: Vec<u8>,
+        pub grid: Grid,
+        pub root: Vec<u8>,
+    }
+
+    impl Card {
+        pub fn new(clusters: usize) -> Card {
+            let mut disk = vec![0u8; (clusters + 40) * 4096];
+            format(&mut disk, 0, 3, clusters);
+            let grid = exfat_boot::open(&Memory { data: disk.clone() }, 0, u64::MAX).unwrap().grid;
+            let mut card = Card { disk, grid, root: Vec::new() };
+            card.root = vec![0u8; 64];
+            card.root[..10].copy_from_slice(&[0x83, 4, b'C', 0, b'A', 0, b'R', 0, b'D', 0]);
+            card.root[32] = 0x81;
+            card.root[52] = 2;
+            card.root[56..64].copy_from_slice(&(clusters.div_ceil(8) as u64).to_le_bytes());
+            card.mark(2, 1);
+            card.mark(5, 1);
+            card
+        }
+        pub fn at(&self, cluster: u32) -> usize {
+            self.grid.offset(cluster) as usize
+        }
+        /// Says in the bitmap that clusters are in use.
+        pub fn mark(&mut self, start: u32, len: u32) {
+            let at = self.at(2);
+            for c in start - 2..start - 2 + len {
+                self.disk[at + c as usize / 8] |= 1 << (c % 8);
+            }
+        }
+        /// Writes a chain in the table.
+        pub fn link(&mut self, chain: &[u32]) {
+            for (i, c) in chain.iter().enumerate() {
+                let next = chain.get(i + 1).copied().unwrap_or(0xFFFF_FFFF);
+                put32(&mut self.disk, 128 * 512 + *c as usize * 4, next);
+            }
+        }
+        pub fn fill(&mut self, chain: &[u32], content: &[u8]) {
+            for (c, part) in chain.iter().zip(content.chunks(4096)) {
+                let at = self.at(*c);
+                self.disk[at..at + part.len()].copy_from_slice(part);
+            }
+        }
+        pub fn scan(&mut self) -> (Volume, Vec<Found>, Memory) {
+            let at = self.at(5);
+            self.disk[at..at + self.root.len()].copy_from_slice(&self.root);
+            let src = Memory { data: self.disk.clone() };
+            let vol = probe(&src, 0, src.size()).unwrap();
+            let mut sink = Kept { files: Vec::new() };
+            scan(&src, &vol, &mut sink);
+            (vol, sink.files, src)
+        }
+    }
+
+    #[test]
+    fn walks_the_live_tree() {
+        let mut card = Card::new(3000);
+        card.root.extend(file("Ein schöner Text.data", false, 20, 9000, 9000, true));
+        card.root.extend(file("DCIM", true, 30, 4096, 4096, true));
+        card.root.extend(file("half written.bin", false, 50, 20_000, 5000, true));
+        card.fill(&[20, 21, 22], &noise(1, 9000));
+        let mut sub = file("IMG_0001.BIN", false, 40, 10_000, 10_000, false);
+        // A folder that contains itself.
+        sub.extend(file("LOOP", true, 30, 4096, 4096, true));
+        card.fill(&[30], &sub);
+        card.fill(&[40, 45, 41], &noise(2, 10_000));
+        card.link(&[40, 45, 41]);
+        card.fill(&[50, 51, 52, 53, 54], &noise(3, 20_000));
+        let (vol, files, src) = card.scan();
+        assert_eq!((vol.fs, vol.label.as_str(), vol.block), (FsKind::ExFat, "CARD", 4096));
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().all(|f| f.origin == Origin::Live));
+        let get = |name: &str| files.iter().find(|f| f.name == name).unwrap();
+        assert!(read(&src, get("Ein schöner Text.data")) == noise(1, 9000));
+        assert!(read(&src, get("IMG_0001.BIN")) == noise(2, 10_000));
+        assert_eq!(get("IMG_0001.BIN").path, "DCIM");
+        // What wasn't written reads as zeros, whatever is on the disk.
+        let mut half = noise(3, 5000);
+        half.resize(20_000, 0);
+        assert!(read(&src, get("half written.bin")) == half);
+    }
+}
