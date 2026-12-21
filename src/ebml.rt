@@ -1,0 +1,324 @@
+//! Matroska and WebM (RFC 8794 and RFC 9559): elements inside elements, each with its size.
+
+use crate::bmff::{self, Codec, Sample};
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{follow, made, title, Path, Rules, Step, Walk};
+use crate::kernel::{be32, be64, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::utf8;
+
+const HEADER: u32 = 0x1A45_DFA3;
+const SEGMENT: u32 = 0x1853_8067;
+const INFO: u32 = 0x1549_A966;
+const TRACKS: u32 = 0x1654_AE6B;
+const CLUSTER: u32 = 0x1F43_B675;
+
+/// Whether a Matroska or WebM file starts here.
+pub fn starts(b: &[u8]) -> bool {
+    if be32(b, 0) != HEADER {
+        return false;
+    }
+    match element(b, 0) {
+        Some(e) if e.size < 200 => {
+            let head = &b[..(e.head + e.size) as usize];
+            head.windows(4).any(|x| x == b"webm" || x == b"matr") && be32(b, head.len()) == SEGMENT
+        }
+        _ => false,
+    }
+}
+
+struct Element {
+    id: u32,
+    /// The bytes of its id and its size.
+    head: u64,
+    /// `u64::MAX` if it isn't known.
+    size: u64,
+}
+
+/// Reads an element's id and size. Their first bits say how long they are.
+fn element(b: &[u8], at: usize) -> Option<Element> {
+    let n = u8_at(b, at).leading_zeros() as usize + 1;
+    if n > 4 {
+        return None;
+    }
+    let id = be32(b, at) >> (8 * (4 - n));
+    let first = u8_at(b, at + n);
+    let m = first.leading_zeros() as usize + 1;
+    if m > 8 {
+        return None;
+    }
+    let all = be64(b, at + n) >> (8 * (8 - m));
+    let mask = (1u64 << (7 * m)) - 1;
+    let size = if all & mask == mask { u64::MAX } else { all & mask };
+    Some(Element { id, head: (n + m) as u64, size })
+}
+
+/// A track whose frames are H.264 or HEVC, which can be checked.
+#[derive(Clone, Copy, Default)]
+struct Track {
+    number: u8,
+    bytes: u8,
+    /// A frame passed, so the next ones have to.
+    sure: bool,
+}
+
+#[derive(Clone)]
+struct Elements {
+    at: u64,
+    /// Where the segment and the cluster end, or `u64::MAX`.
+    segment: u64,
+    cluster: u64,
+    clusters: u32,
+    tracks: [Track; 4],
+}
+
+impl Elements {
+    fn read_tracks(&mut self, b: &[u8]) {
+        let mut n = 0usize;
+        for (id, from, to) in children(b, 0, b.len()) {
+            if id != 0xAE || n >= 4 {
+                continue;
+            }
+            let mut track = Track { number: 0, bytes: 0, sure: false };
+            let mut nal = false;
+            for (id, from, to) in children(b, from, to) {
+                match id {
+                    0xD7 if to - from == 1 => track.number = u8_at(b, from),
+                    0x86 => nal = b[from..to].starts_with(b"V_MPEG4/ISO/AVC") || b[from..to].starts_with(b"V_MPEGH/ISO/HEVC"),
+                    // The length size is in a different place in each codec's record.
+                    0x63A2 if to - from > 22 => {
+                        let of_hevc = u8_at(b, from + 1) & 0x1F < 5 && u8_at(b, from + 4) & 0xFC != 0xFC;
+                        track.bytes = (u8_at(b, from + if of_hevc { 21 } else { 4 }) & 3) + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if nal && track.bytes > 0 {
+                self.tracks[n] = track;
+                n += 1;
+            }
+        }
+    }
+
+    /// Checks a block's frame. `false` if it can't be what the track holds.
+    fn block(&mut self, w: &mut Window, at: u64, size: u64) -> bool {
+        let b = w.at(at, 4);
+        let (number, flags) = (b[0] & 0x7F, b[3]);
+        for i in 0..4 {
+            let t = self.tracks[i];
+            if t.bytes == 0 || t.number != number || flags & 6 != 0 || size < 8 || size > u32::MAX as u64 {
+                continue;
+            }
+            let s = Sample { at: at + 4, size: (size - 4) as u32, track: 0 };
+            let yes = bmff::fits(w, &s, Codec::Nal(t.bytes)) == Some(true) && bmff::clean(w, &s, Codec::Nal(t.bytes));
+            if !yes && t.sure {
+                return false;
+            }
+            self.tracks[i].sure |= yes;
+        }
+        true
+    }
+}
+
+impl Walk for Elements {
+    fn at(&self) -> u64 {
+        self.at
+    }
+
+    fn step(&mut self, w: &mut Window) -> Step {
+        if self.at > 0 && self.at == self.segment {
+            return Step::End;
+        }
+        if self.at >= self.cluster {
+            self.cluster = 0;
+        }
+        let b = w.at(self.at, 16).to_vec();
+        let e = match element(&b, 0) {
+            Some(e) => e,
+            None => return self.over(w),
+        };
+        let from = self.at + e.head;
+        let end = if e.size == u64::MAX { u64::MAX } else { from.saturating_add(e.size) };
+        if self.at == 0 {
+            self.at = end;
+            return Step::More;
+        }
+        if self.segment == 0 {
+            if e.id != SEGMENT || end != u64::MAX && end > w.len() {
+                return Step::Bad;
+            }
+            self.segment = end;
+            self.at = from;
+            return Step::More;
+        }
+        let limit = self.segment.min(w.len());
+        let in_cluster = matches!(e.id, 0xE7 | 0xA3 | 0xA0 | 0xAB | 0xA7 | 0xAF | 0x5854);
+        if self.cluster > 0 && in_cluster && end <= self.cluster.min(limit) {
+            if e.id == 0xA3 && (!(0x81..0xFF).contains(&b[e.head as usize]) || e.size < 5) {
+                return Step::Bad;
+            }
+            self.at = end;
+            let whole = e.id != 0xA3 || self.block(w, from, e.size);
+            return if whole { Step::More } else { Step::Torn };
+        }
+        let known = matches!(
+            e.id,
+            0x114D_9B74 | INFO | TRACKS | CLUSTER | 0x1C53_BB6B | 0x1941_A469 | 0x1043_A770 | 0x1254_C367 | 0xEC | 0xBF
+        );
+        let whole_cluster = self.cluster > 0 && self.cluster != u64::MAX && self.at < self.cluster;
+        if !known || whole_cluster && e.id != 0xEC && e.id != 0xBF {
+            return self.over(w);
+        }
+        if e.id == CLUSTER {
+            if end != u64::MAX && end > limit {
+                return Step::Bad;
+            }
+            self.cluster = end;
+            self.clusters += 1;
+            self.at = from;
+            return Step::More;
+        }
+        if end > limit {
+            return Step::Bad;
+        }
+        if e.id == TRACKS && e.size < 1 << 24 {
+            let b = w.tape.vec(from, e.size as usize);
+            self.read_tracks(&b);
+        }
+        self.at = end;
+        Step::More
+    }
+}
+
+impl Elements {
+    /// There is no element here. That is the end, if the segment's size isn't known.
+    fn over(&self, w: &mut Window) -> Step {
+        if self.segment == u64::MAX && self.clusters > 0 && w.ends_at(self.at) { Step::End } else { Step::Bad }
+    }
+}
+
+/// The elements in `b`, as their id and where their content starts and ends.
+fn children(b: &[u8], from: usize, to: usize) -> Vec<(u32, usize, usize)> {
+    let mut out: Vec<(u32, usize, usize)> = Vec::new();
+    let mut at = from;
+    while at < to {
+        match element(b, at) {
+            Some(e) if e.size <= (to - at) as u64 && at + (e.head + e.size) as usize <= to => {
+                let start = at + e.head as usize;
+                at = start + e.size as usize;
+                out.push((e.id, start, at));
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let webm = w.at(0, 64).windows(4).any(|x| x == b"webm");
+    let mut walk = Elements { at: 0, segment: 0, cluster: 0, clusters: 0, tracks: [Track::default(); 4] };
+    let rules = Rules { used, reach: 512 << 20, steps: 3 };
+    let path = follow(&mut w, &mut walk, &rules);
+    if walk.clusters == 0 {
+        return None;
+    }
+    let (name, created) = facts(&mut w);
+    let ext = if webm { "webm" } else { "mkv" };
+    if !path.whole && walk.segment != u64::MAX {
+        // The size is known, though the rest couldn't be found.
+        return made(&w, walk.segment, Path { torn: 0, ..path }, used, ext, name, created);
+    }
+    made(&w, walk.at, path, used, ext, name, created)
+}
+
+/// The title and the date in the `Info` element, which is near the start.
+fn facts(w: &mut Window) -> (String, i64) {
+    let mut at = 0u64;
+    for _ in 0..16 {
+        let e = match element(w.at(at, 16), 0) {
+            Some(e) => e,
+            None => break,
+        };
+        if e.id == INFO && e.size < 1 << 20 {
+            let b = w.tape.vec(at + e.head, e.size as usize);
+            let (mut name, mut created) = (String::new(), 0i64);
+            for (id, from, to) in children(&b, 0, b.len()) {
+                match id {
+                    0x7BA9 => name = title(&utf8(&b[from..to])),
+                    // Nanoseconds since 2001.
+                    0x4461 if to - from == 8 => created = (be64(&b, from) as i64 / 1_000_000_000).saturating_add(978_307_200),
+                    _ => {}
+                }
+            }
+            return (name, created);
+        }
+        at += if e.id == SEGMENT { e.head } else { e.head.saturating_add(e.size) };
+        if e.id == CLUSTER || at >= w.len() {
+            break;
+        }
+    }
+    (String::new(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    /// An element with a size of four bytes.
+    fn put(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&(body.len() as u32 | 0x1000_0000).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn file(clusters: usize, known: bool) -> Vec<u8> {
+        let mut info = put(&[0x7B, 0xA9], b"A walk");
+        info.extend(put(&[0x44, 0x61], &700_000_000_000_000_000u64.to_be_bytes()));
+        let mut body = put(&[0x15, 0x49, 0xA9, 0x66], &info);
+        for i in 0..clusters {
+            let mut blocks = put(&[0xE7], &[i as u8]);
+            for k in 0..20u8 {
+                let mut block = vec![0x81, 0, k, 0];
+                block.resize(500, 0x60 + k);
+                blocks.extend(put(&[0xA3], &block));
+            }
+            if known {
+                body.extend(put(&[0x1F, 0x43, 0xB6, 0x75], &blocks));
+            } else {
+                body.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 255, 255, 255, 255, 255, 255, 255]);
+                body.extend(blocks);
+            }
+        }
+        let mut out = put(&[0x1A, 0x45, 0xDF, 0xA3], &put(&[0x42, 0x82], b"webm"));
+        if known {
+            out.extend(put(&[0x18, 0x53, 0x80, 0x67], &body));
+        } else {
+            out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 255, 255, 255, 255, 255, 255, 255]);
+            out.extend(body);
+        }
+        out
+    }
+
+    #[test]
+    fn sizes_that_are_known_and_not() {
+        for known in [true, false] {
+            let file = file(8, known);
+            assert!(starts(&file));
+            let mut data = file[..24576].to_vec();
+            data.resize(24576 + 8192, 0x20);
+            data.extend_from_slice(&file[24576..]);
+            data.resize(131_072, 0);
+            let src = Memory { data };
+            let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+            assert_eq!(c.runs, vec![Run::new(0, 24576), Run::new(32768, file.len() as u64 - 24576)]);
+            assert_eq!((c.ext, c.size, c.health), ("webm", file.len() as u64, Health::Good));
+            assert_eq!((c.name.as_str(), c.created), ("A walk", 1_678_307_200));
+        }
+    }
+}

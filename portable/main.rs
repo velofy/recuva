@@ -46,6 +46,8 @@ mod crc32;
 mod decmpfs;
 #[path = "../src/disk.rt"]
 mod disk;
+#[path = "../src/ebml.rt"]
+mod ebml;
 #[path = "../src/exfat.rt"]
 mod exfat;
 #[path = "../src/ext.rt"]

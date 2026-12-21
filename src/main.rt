@@ -25,6 +25,7 @@ mod content;
 mod crc32;
 mod decmpfs;
 mod disk;
+mod ebml;
 mod exfat;
 mod ext;
 mod ext_crc;
