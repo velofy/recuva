@@ -227,6 +227,7 @@ def main():
     ap.add_argument("--modes", default="quick,deep")
     ap.add_argument("--json", type=Path, help="write the results here (default: WORK/score.json)")
     ap.add_argument("--keep", action="store_true", help="keep what was recovered, in WORK/recovered")
+    ap.add_argument("--limit", type=int, default=300, help="seconds before a run is stopped, which counts as an error")
     ap.add_argument("--least", type=float, default=-1, help="fail if a smaller share of the intact files comes back, in percent")
     a = ap.parse_args()
     tool, work = a.recuva.resolve(), a.work.resolve()
@@ -242,7 +243,7 @@ def main():
             shutil.rmtree(to, ignore_errors=True)
             to.parent.mkdir(exist_ok=True)
             warm(image)
-            code, seconds, peak, said = timed([tool, "recover", image, f"--{mode}", "--to", to])
+            code, seconds, peak, said = timed([tool, "recover", image, f"--{mode}", "--to", to], limit=a.limit)
             r = {"image": name, "tool": mode, "code": code, "seconds": round(seconds, 3), "speed": round(manifest["size"] / 1e6 / seconds, 1), "peak_mb": peak}
             to.mkdir(exist_ok=True)
             r.update(judge(manifest, to, work / "corpus" / "files", ["recuva-manifest*.json"]))
