@@ -3,6 +3,7 @@
 use crate::apfs_container::{self as container, Container, Omap, Super};
 use crate::apfs_files::{self as files, Folders};
 use crate::apfs_node::{self as node, header, Place};
+use crate::apfs_old::{self as old, Known};
 use crate::apfs_records::Records;
 use crate::disk::Source;
 use crate::kernel::{le16, le32, le64};
@@ -116,25 +117,64 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
             vol.label
         ));
     }
-    let (_, vols) = current(src, &c);
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut known = gather(src, &c, &mut seen, sink);
+    let many = known.len() > 1;
+    for k in known.iter_mut() {
+        let top = if many { k.name.clone() } else { String::new() };
+        report_live(&c.place, &k.live, &top, sink);
+        old::report(&c, k, &top, Origin::Deleted, sink);
+    }
+}
+
+/// Reads the volumes of a container: their current trees, and what older checkpoints and
+/// snapshots still lead to. `seen` gets every block that was read as metadata.
+fn gather(src: &dyn Source, c: &Container, seen: &mut HashSet<u64>, sink: &mut dyn Sink) -> Vec<Known> {
+    let (newest, vols) = current(src, c);
+    let mut out: Vec<Known> = Vec::new();
+    let mut maps: Vec<(usize, Omap)> = Vec::new();
     for v in vols.iter() {
-        if sink.stopped() {
-            return;
-        }
         if v.encrypted {
             sink.note(locked(v));
             continue;
         }
-        let top = if vols.len() > 1 { v.name.clone() } else { String::new() };
-        if let Some(live) = read_live(src, &c.place, v, sink) {
-            report_live(&c.place, &live, &top, sink);
+        let mut k = Known::new(&v.name, v.uuid);
+        if let Some((live, map)) = read_live(src, &c.place, v, seen, sink) {
+            k.set_live(live);
+            maps.push((out.len(), map));
+        }
+        out.push(k);
+    }
+    for at in c.checkpoints.iter().skip(newest + 1) {
+        if sink.stopped() {
+            return out;
+        }
+        for v in volumes(src, &c.place, at).iter() {
+            if v.encrypted {
+                continue;
+            }
+            let i = match out.iter().position(|k| k.uuid == v.uuid) {
+                Some(i) => i,
+                None => {
+                    out.push(Known::new(&v.name, v.uuid));
+                    out.len() - 1
+                }
+            };
+            // Only the nodes that a later map doesn't share are read again.
+            if let Some(map) = Omap::load(src, &c.place, v.omap, seen) {
+                maps.push((i, map));
+            }
         }
     }
+    for (i, map) in maps.iter() {
+        old::follow(src, c, &mut out[*i], map, seen, sink);
+    }
+    out
 }
 
-/// Reads the current file system tree of a volume.
-fn read_live(src: &dyn Source, place: &Place, v: &Vol, sink: &mut dyn Sink) -> Option<Records> {
-    let map = match Omap::load(src, place, v.omap, &mut HashSet::new()) {
+/// Reads the current file system tree of a volume, and its object map.
+fn read_live(src: &dyn Source, place: &Place, v: &Vol, seen: &mut HashSet<u64>, sink: &mut dyn Sink) -> Option<(Records, Omap)> {
+    let map = match Omap::load(src, place, v.omap, seen) {
         Some(m) => m,
         None => {
             sink.note(format!("The object map of the APFS volume \"{}\" is damaged.", v.name));
@@ -145,7 +185,7 @@ fn read_live(src: &dyn Source, place: &Place, v: &Vol, sink: &mut dyn Sink) -> O
     let root = find(v.root)?;
     let mut records = Records::new();
     let mut leaves = 0u64;
-    let done = node::walk(src, place, root, node::FS_TREE, &find, &mut HashSet::new(), &mut |_, leaf: &[u8]| {
+    let done = node::walk(src, place, root, node::FS_TREE, &find, seen, &mut |_, leaf: &[u8]| {
         records.add(leaf);
         leaves += 1;
         if leaves % 4096 == 0 {
@@ -158,7 +198,7 @@ fn read_live(src: &dyn Source, place: &Place, v: &Vol, sink: &mut dyn Sink) -> O
         sink.note(format!("{} blocks of the APFS volume \"{}\" are damaged, so some of its files are missing.", broken, v.name));
     }
     records.sort();
-    Some(records)
+    Some((records, map))
 }
 
 fn report_live(place: &Place, live: &Records, top: &str, sink: &mut dyn Sink) {
@@ -167,10 +207,9 @@ fn report_live(place: &Place, live: &Records, top: &str, sink: &mut dyn Sink) {
         if !i.is_file() {
             continue;
         }
+        let at = files::layout(place, live.extents_of(i.stream), i.size, i.xid);
         for (parent, name) in files::names(live, i) {
-            let path = folders.path(parent);
-            let (file, _) = files::build(place, live, i, &name, path, Origin::Live);
-            sink.emit(file);
+            sink.emit(files::build(i, &at, &name, folders.path(parent), Origin::Live));
         }
     }
 }
@@ -418,5 +457,46 @@ mod tests {
         let (_, bag) = scanned(&image);
         assert_eq!(bag.list(), vec!["live One/a.txt", "live Two/a.txt"]);
         assert_eq!(bag.notes.len(), 1);
+    }
+
+    fn tree(files: &[(u64, &str, u64)]) -> Vec<Vec<Entry>> {
+        let mut names = vec![inode(20, 2, 20, 0x41ED, 0, "Trip")];
+        let mut rest: Vec<Entry> = vec![name(2, "Trip", 20, true, true)];
+        for (id, file, block) in files.iter() {
+            names.push(name(20, file, *id, false, true));
+            rest.push(inode(*id, 20, *id, 0x81A4, 5000, file));
+            rest.push(extent(*id, 0, 8192, *block));
+        }
+        vec![names, rest]
+    }
+
+    #[test]
+    fn older_checkpoints_have_deleted_files() {
+        let mut image = Image::new(256, 1);
+        let a = image.content(1, 5000);
+        let b = image.content(2, 5000);
+        let c = image.content(3, 5000);
+        let state = |leaves: Vec<Vec<Entry>>| State { name: "Main", flags: 1, leaves };
+        image.checkpoint(3, &[state(tree(&[(30, "a.jpg", a), (31, "b.jpg", b)]))]);
+        image.checkpoint(4, &[state(tree(&[(30, "a.jpg", a), (31, "b.jpg", c)]))]);
+        image.checkpoint(5, &[state(vec![vec![inode(31, 2, 31, 0x81A4, 5000, "b.jpg"), extent(31, 0, 8192, c)]])]);
+        let (src, bag) = scanned(&image);
+        // b.jpg is still there. What was deleted: a.jpg, and what b.jpg had at first.
+        assert_eq!(bag.list(), vec!["live /b.jpg", "deleted Trip/a.jpg", "deleted Trip/b.jpg"]);
+        assert_eq!(bytes(&src, &bag.files[1]), vec![1u8; 5000]);
+        assert_eq!(bytes(&src, &bag.files[2]), vec![2u8; 5000]);
+    }
+
+    #[test]
+    fn a_volume_that_was_removed_is_still_in_older_checkpoints() {
+        let mut image = Image::new(256, 1);
+        let a = image.content(1, 5000);
+        let two = [
+            State { name: "Main", flags: 1, leaves: tree(&[]) },
+            State { name: "Old", flags: 1, leaves: tree(&[(30, "a.jpg", a)]) },
+        ];
+        image.checkpoint(3, &two);
+        image.checkpoint(4, &two[..1]);
+        assert_eq!(scanned(&image).1.list(), vec!["deleted Old/Trip/a.jpg"]);
     }
 }
