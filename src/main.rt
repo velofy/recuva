@@ -68,6 +68,7 @@ mod moof;
 mod movie;
 mod mpeg;
 mod ntfs;
+mod ntfs_claims;
 mod ntfs_folders;
 mod ntfs_lost;
 #[cfg(test)]

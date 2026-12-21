@@ -2,6 +2,7 @@
 
 use crate::disk::Source;
 use crate::model::{ext_of, push_run, Codec, Found, FsKind, Health, Origin, Run, Sink};
+use crate::ntfs_claims::overtaken;
 use crate::ntfs_mft::{place_runs, Boot};
 use crate::ntfs_parts::{gather, join};
 use crate::ntfs_record::{number_of, reference, Name, Record, Stream, COMPRESSED, DATA, ENCRYPTED, ROOT};
@@ -151,8 +152,9 @@ pub fn report(
     for r in records.iter() {
         tree.add(r);
     }
+    let grades = overtaken(boot, &records, old);
     let mut sealed = 0u64;
-    for r in records {
+    for (i, r) in records.into_iter().enumerate() {
         if sink.stopped() {
             return;
         }
@@ -171,7 +173,7 @@ pub fn report(
         if !r.live && r.streams.iter().any(|s| s.kind == DATA && s.flags & ENCRYPTED != 0) {
             sealed += 1;
         }
-        file(boot, r, tree, origin, sink);
+        file(boot, r, tree, origin, grades.get(&i).copied(), sink);
     }
     if sealed > 0 {
         sink.note(format!(
@@ -228,8 +230,9 @@ fn is_note(name: &str) -> bool {
     known.iter().any(|k| k.eq_ignore_ascii_case(name)) || name.starts_with("com.") || name.starts_with("user.")
 }
 
-/// Reports a file's main content and its other streams.
-fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, sink: &mut dyn Sink) {
+/// Reports a file's main content and its other streams. `grade` is for the main content, if a
+/// later file took clusters from it.
+fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, grade: Option<Health>, sink: &mut dyn Sink) {
     let (name, folder) = choose(&r, tree);
     for s in join(r.streams) {
         // Without its first part, a stream has no size and no start.
@@ -247,12 +250,18 @@ fn file(boot: &Boot, r: Record, tree: &mut Tree, origin: Origin, sink: &mut dyn 
         found.created = r.created;
         found.modified = r.modified;
         let (init, plain) = (s.init, s.flags & COMPRESSED == 0);
+        let main = s.name.is_empty();
         fill(boot, s, &mut found);
         if plain && init < found.size && !found.runs.is_empty() {
             if origin == Origin::Live {
                 sink.reserve(&found.runs);
             }
             unwritten(&mut found.runs, init);
+        }
+        if let Some(health) = grade {
+            if main {
+                found.health = health;
+            }
         }
         sink.emit(found);
     }
@@ -438,7 +447,8 @@ mod tests {
         let runs = [Run::new(100, 2), Run::new(90, 3)];
         v.file(40, 1, 0, reference(ROOT, 5), "x.bin", &[make::stored(DATA, "", 0, 0, 0, &runs, 5000, 5000, 1024)]);
         // Past the end of the volume.
-        let far = [Run::new(100, 2), Run::new(5000, 3)];
+        v.put(110, &data[..2048]);
+        let far = [Run::new(110, 2), Run::new(5000, 3)];
         v.file(41, 1, 0, reference(ROOT, 5), "y.bin", &[make::stored(DATA, "", 0, 0, 0, &far, 5000, 5000, 1024)]);
         let bag = v.scan();
         assert!(bag.content(&v.source(), "x.bin") == data);
