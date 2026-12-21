@@ -1,0 +1,276 @@
+//! An APFS container: its checkpoints and its object maps.
+
+use crate::apfs_node::{self as node, header, intact, Node, Place};
+use crate::disk::{read_vec, Source};
+use crate::kernel::{le32, le64};
+use std::collections::HashSet;
+
+const MAX_RING: u32 = 1 << 16;
+/// The tier-2 disk of a Fusion drive has a part of the blocks.
+pub const FUSION: u64 = 0x100;
+
+/// A container superblock (`nx_superblock_t`).
+#[derive(Clone, Debug)]
+pub struct Super {
+    pub xid: u64,
+    pub block: u64,
+    pub blocks: u64,
+    pub incompatible: u64,
+    pub uuid: [u8; 16],
+    pub omap: u64,
+    /// The ids of the volumes' superblocks.
+    pub volumes: Vec<u64>,
+    ring: u64,
+    ring_blocks: u32,
+    ring_at: u32,
+    ring_len: u32,
+}
+
+impl Super {
+    pub fn parse(b: &[u8]) -> Option<Super> {
+        let block = le32(b, 36) as u64;
+        let sizes = node::MIN_BLOCK as u64..=node::MAX_BLOCK as u64;
+        if b.len() < node::MIN_BLOCK || &b[32..36] != b"NXSB" || !block.is_power_of_two() || !sizes.contains(&block) {
+            return None;
+        }
+        let blocks = le64(b, 40);
+        if header(b).kind != node::NX_SUPER || blocks < 8 || blocks.checked_mul(block).is_none() {
+            return None;
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&b[72..88]);
+        let mut volumes: Vec<u64> = Vec::new();
+        for i in 0..(le32(b, 180) as usize).min(100) {
+            let id = le64(b, 184 + i * 8);
+            if id != 0 {
+                volumes.push(id);
+            }
+        }
+        Some(Super {
+            xid: header(b).xid,
+            block,
+            blocks,
+            incompatible: le64(b, 64),
+            uuid,
+            omap: le64(b, 160),
+            volumes,
+            ring: le64(b, 112),
+            ring_blocks: le32(b, 104),
+            ring_at: le32(b, 136),
+            ring_len: le32(b, 140),
+        })
+    }
+
+    /// The block address of this superblock, if it is the one in the ring of checkpoints:
+    /// a checkpoint's superblock is the last of its blocks.
+    pub fn address(&self) -> Option<u64> {
+        if self.ring_blocks == 0 || self.ring_blocks > MAX_RING || self.ring_len == 0 || self.ring == 0 {
+            return None;
+        }
+        let last = self.ring_at as u64 + self.ring_len as u64 - 1;
+        self.ring.checked_add(last % self.ring_blocks as u64)
+    }
+}
+
+/// A container and every checkpoint that is still in its ring.
+#[derive(Clone, Debug)]
+pub struct Container {
+    pub place: Place,
+    pub uuid: [u8; 16],
+    /// Newest first.
+    pub checkpoints: Vec<Super>,
+    /// Superblocks of a container that was here before this one.
+    pub foreign: Vec<Super>,
+}
+
+impl Container {
+    /// Reads the container that starts at `base`. Block 0 has a copy of a superblock. It
+    /// may be old or damaged, but it says where the ring is, and the ring decides.
+    pub fn open(src: &dyn Source, base: u64) -> Option<Container> {
+        let first = read_vec(src, base, node::MIN_BLOCK);
+        let first = Super::parse(&first)?;
+        Container::with(src, base, &first)
+    }
+
+    /// Reads the ring that a superblock describes, in the container that starts at `base`.
+    pub fn with(src: &dyn Source, base: u64, first: &Super) -> Option<Container> {
+        first.address()?;
+        let place = Place { base, block: first.block, blocks: first.blocks };
+        let mut mine: Vec<Super> = Vec::new();
+        let mut foreign: Vec<Super> = Vec::new();
+        for i in 0..first.ring_blocks as u64 {
+            let address = first.ring.saturating_add(i);
+            let at = match place.offset(address) {
+                Some(at) if at < src.size() => at,
+                _ => break,
+            };
+            let mut magic = [0u8; 4];
+            src.read_at(at.saturating_add(32), &mut magic);
+            if &magic != b"NXSB" {
+                continue;
+            }
+            let b = read_vec(src, at, first.block as usize);
+            let found = match Super::parse(&b) {
+                Some(s) if intact(&b) => s,
+                _ => continue,
+            };
+            if found.uuid != first.uuid {
+                foreign.push(found);
+            } else if found.address() == Some(address) {
+                mine.push(found);
+            }
+        }
+        if mine.is_empty() {
+            return None;
+        }
+        mine.sort_by(|a, b| b.xid.cmp(&a.xid));
+        foreign.sort_by(|a, b| b.xid.cmp(&a.xid));
+        let blocks = mine[0].blocks;
+        Some(Container { place: Place { blocks, ..place }, uuid: first.uuid, checkpoints: mine, foreign })
+    }
+}
+
+/// Where a version of an object is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mapping {
+    pub oid: u64,
+    pub xid: u64,
+    pub address: u64,
+    pub encrypted: bool,
+    gone: bool,
+}
+
+/// An object map: which block has which version of an object.
+#[derive(Clone, Debug, Default)]
+pub struct Omap {
+    /// Sorted by id, then by transaction.
+    pub all: Vec<Mapping>,
+    /// How many of the map's nodes can't be read.
+    pub broken: u64,
+}
+
+impl Omap {
+    /// Reads the map at a block address. Nodes in `seen` are skipped, so a second map that
+    /// shares nodes with the first costs only what differs.
+    pub fn load(src: &dyn Source, place: &Place, address: u64, seen: &mut HashSet<u64>) -> Option<Omap> {
+        let block = place.object(src, address)?;
+        if header(&block).kind != node::OMAP {
+            return None;
+        }
+        let mut all: Vec<Mapping> = Vec::new();
+        let root = le64(&block, 48);
+        let same = |oid: u64| -> Option<u64> { Some(oid) };
+        let done = node::walk(src, place, root, node::OMAP, &same, seen, &mut |_, leaf: &[u8]| {
+            Omap::add(&mut all, leaf);
+            true
+        });
+        all.sort_by(|a, b| (a.oid, a.xid).cmp(&(b.oid, b.xid)));
+        Some(Omap { all, broken: done.broken })
+    }
+
+    /// Adds the mappings of a leaf.
+    pub fn add(all: &mut Vec<Mapping>, leaf: &[u8]) {
+        if let Some(n) = Node::open(leaf) {
+            for i in 0..n.count {
+                if let Some((key, value)) = n.entry(i, 16) {
+                    let flags = le32(value, 0);
+                    all.push(Mapping {
+                        oid: le64(key, 0),
+                        xid: le64(key, 8),
+                        address: le64(value, 8),
+                        encrypted: flags & 4 != 0,
+                        gone: flags & 1 != 0,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The newest version of an object that is no newer than `xid`.
+    pub fn find(&self, oid: u64, xid: u64) -> Option<Mapping> {
+        let mut lo = 0usize;
+        let mut hi = self.all.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (self.all[mid].oid, self.all[mid].xid) <= (oid, xid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let m = self.all[lo - 1];
+        if m.oid == oid && !m.gone { Some(m) } else { None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apfs_node::forge::*;
+    use crate::disk::Memory;
+
+    pub fn superblock(xid: u64, at: u32, uuid: u8) -> Vec<u8> {
+        let mut b = vec![0u8; B];
+        put(&mut b, 32, b"NXSB");
+        put(&mut b, 36, &4096u32.to_le_bytes());
+        put(&mut b, 40, &64u64.to_le_bytes());
+        put(&mut b, 72, &[uuid; 16]);
+        put(&mut b, 104, &8u32.to_le_bytes());
+        put(&mut b, 112, &1u64.to_le_bytes());
+        put(&mut b, 136, &at.to_le_bytes());
+        put(&mut b, 140, &2u32.to_le_bytes());
+        put(&mut b, 160, &20u64.to_le_bytes());
+        put(&mut b, 180, &100u32.to_le_bytes());
+        put(&mut b, 184, &1026u64.to_le_bytes());
+        seal(&mut b, 1, xid, 0x8000_0001, 0);
+        b
+    }
+
+    #[test]
+    fn takes_the_newest_checkpoint_of_its_own() {
+        let mut disk = vec![0u8; 64 * B];
+        put(&mut disk, 0, &superblock(5, 0, 1));
+        put(&mut disk, 2 * B, &superblock(5, 0, 1));
+        put(&mut disk, 4 * B, &superblock(6, 2, 1));
+        put(&mut disk, 6 * B, &superblock(90, 4, 2));
+        // The newest one was torn while it was written.
+        put(&mut disk, 8 * B, &superblock(7, 6, 1));
+        disk[8 * B + 3000] = 1;
+        let c = Container::open(&Memory { data: disk.clone() }, 0).unwrap();
+        let xids: Vec<u64> = c.checkpoints.iter().map(|s| s.xid).collect();
+        assert_eq!(xids, vec![6, 5]);
+        assert_eq!(c.foreign.len(), 1);
+        // A superblock in the ring isn't the start of a container.
+        assert!(Container::open(&Memory { data: disk }, 2 * B as u64).is_none());
+    }
+
+    #[test]
+    fn maps_objects_to_their_version() {
+        let mut disk = vec![0u8; 64 * B];
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (oid, xid, flags, at) in [(7u64, 2u64, 0u32, 30u64), (7, 5, 0, 31), (8, 3, 0, 32), (8, 6, 1, 0)] {
+            let mut k = oid.to_le_bytes().to_vec();
+            k.extend_from_slice(&xid.to_le_bytes());
+            let mut v = flags.to_le_bytes().to_vec();
+            v.extend_from_slice(&4096u32.to_le_bytes());
+            v.extend_from_slice(&at.to_le_bytes());
+            entries.push((k, v));
+        }
+        let mut tree = node(&entries, 0, true, true);
+        seal(&mut tree, 21, 6, node::PHYSICAL | node::BTREE_ROOT, node::OMAP);
+        put(&mut disk, 21 * B, &tree);
+        let mut map = vec![0u8; B];
+        put(&mut map, 48, &21u64.to_le_bytes());
+        seal(&mut map, 20, 6, node::PHYSICAL | node::OMAP, 0);
+        put(&mut disk, 20 * B, &map);
+        let place = Place { base: 0, block: B as u64, blocks: 64 };
+        let map = Omap::load(&Memory { data: disk }, &place, 20, &mut HashSet::new()).unwrap();
+        assert_eq!(map.find(7, 9).unwrap().address, 31);
+        assert_eq!(map.find(7, 4).unwrap().address, 30);
+        assert_eq!(map.find(8, 5).unwrap().address, 32);
+        assert!(map.find(8, 9).is_none() && map.find(7, 1).is_none() && map.find(9, 9).is_none());
+    }
+}
