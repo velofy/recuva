@@ -24,6 +24,8 @@ mod apfs_records;
 mod apfs_sweep;
 #[path = "../src/api.rt"]
 mod api;
+#[path = "../src/bmff.rt"]
+mod bmff;
 #[path = "../src/carve.rt"]
 mod carve;
 #[path = "../src/carve_doc.rt"]

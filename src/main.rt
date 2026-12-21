@@ -14,6 +14,7 @@ mod apfs_old;
 mod apfs_records;
 mod apfs_sweep;
 mod api;
+mod bmff;
 mod carve;
 mod carve_doc;
 mod carve_image;
