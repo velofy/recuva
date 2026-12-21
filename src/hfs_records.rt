@@ -1,0 +1,267 @@
+//! What HFS+ leaves say about files, gathered from the trees or from stray copies.
+
+use crate::content::stored;
+use crate::decmpfs;
+use crate::disk::Source;
+use crate::hfs_node::{self as node, extents, File, Fork, Node, Record};
+use crate::kernel::{be16, be32, u8_at};
+use crate::model::{Found, FsKind, Origin, Run};
+use crate::text;
+use std::collections::{BTreeMap, HashMap};
+
+const STEP: usize = 1 << 20;
+/// The forks of a key in the extents tree.
+pub const DATA: u8 = 0;
+pub const RESOURCE: u8 = 0xFF;
+
+/// A B-tree file.
+pub struct Tree {
+    /// Its runs, in the form that the content functions take.
+    file: Found,
+    pub node: usize,
+    pub total: u32,
+    /// A bit for each node, set if the node is in use.
+    map: Vec<u8>,
+}
+
+impl Tree {
+    pub fn open(src: &dyn Source, runs: Vec<Run>) -> Option<Tree> {
+        let mut file = Found::new(String::new(), String::new(), 0, FsKind::HfsPlus, Origin::Live);
+        file.size = runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
+        file.runs = runs;
+        let mut b = vec![0u8; 512];
+        stored(src, &file, 0, &mut b);
+        let size = be16(&b, 32) as usize;
+        if u8_at(&b, 8) != node::TREE_HEADER || !size.is_power_of_two() || !(512..=32768).contains(&size) {
+            return None;
+        }
+        b.resize(size, 0);
+        stored(src, &file, 0, &mut b);
+        let head = Node::open(&b, node::TREE_HEADER)?;
+        let mut map = head.record(2).to_vec();
+        let mut next = head.next;
+        let total = be32(&b, 36).min((file.size / size as u64).min(u32::MAX as u64) as u32);
+        // More of the map is in a chain of nodes.
+        while next != 0 && next < total && map.len() < total as usize / 8 + 1 {
+            stored(src, &file, next as u64 * size as u64, &mut b);
+            let part = Node::open(&b, node::TREE_MAP)?;
+            map.extend_from_slice(part.record(0));
+            next = part.next;
+        }
+        Some(Tree { file, node: size, total, map })
+    }
+
+    fn used(&self, i: u32) -> bool {
+        u8_at(&self.map, i as usize / 8) & (0x80 >> (i % 8)) != 0
+    }
+
+    /// Reads the whole tree in order, and passes each node with
+    /// whether it is in use. A walk along the links would stop at the first bad node, and
+    /// would jump over the disk.
+    pub fn each(&self, src: &dyn Source, f: &mut dyn FnMut(&[u8], bool) -> bool) {
+        let per = (STEP / self.node) as u32;
+        let mut buf = vec![0u8; STEP];
+        let mut at = 0u32;
+        while at < self.total {
+            stored(src, &self.file, at as u64 * self.node as u64, &mut buf);
+            for (i, b) in buf.chunks_exact(self.node).enumerate() {
+                let index = at.saturating_add(i as u32);
+                if index >= self.total || !f(b, self.used(index)) {
+                    return;
+                }
+            }
+            at = at.saturating_add(per);
+        }
+    }
+
+    pub fn runs(&self) -> &[Run] {
+        &self.file.runs
+    }
+}
+
+/// An attribute: its value, or the fork that has it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Attr {
+    pub packed: bool,
+    pub value: Vec<u8>,
+    pub fork: Fork,
+}
+
+/// The kind of tree that a leaf is from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Catalog,
+    Extents,
+    Attributes,
+}
+
+/// Tells what kind of leaf a node is, by its first record.
+pub fn kind(n: &Node) -> Option<Kind> {
+    let r = n.record(0);
+    let key = be16(r, 0) as usize;
+    if key == 10 && r.len() == 76 && (u8_at(r, 2) == DATA || u8_at(r, 2) == RESOURCE) && u8_at(r, 3) == 0 {
+        return Some(Kind::Extents);
+    }
+    let named = key == 12 + 2 * be16(r, 12) as usize;
+    if named && be16(r, 2) == 0 && matches!(be32(r, key + 2), 0x10 | 0x20 | 0x30) {
+        return Some(Kind::Attributes);
+    }
+    if node::record(r).is_some() { Some(Kind::Catalog) } else { None }
+}
+
+/// Everything that some leaves say. If two disagree, the one that was added first wins.
+#[derive(Default)]
+pub struct Records {
+    /// Each with a rank: the higher, the longer ago it was current.
+    pub files: Vec<(u64, File)>,
+    /// The folder and the name of each folder.
+    pub folders: HashMap<u32, (u32, String)>,
+    /// Extents after the first eight, by file, fork and place in the fork.
+    more: HashMap<(u32, u8), BTreeMap<u32, Vec<(u32, u32)>>>,
+    pub attrs: HashMap<u32, Vec<Attr>>,
+}
+
+impl Records {
+    pub fn new() -> Records {
+        Records::default()
+    }
+
+    pub fn add(&mut self, n: &Node, kind: Kind, rank: u64) {
+        for i in 0..n.count {
+            let r = n.record(i);
+            match kind {
+                Kind::Catalog => {
+                    if let Some((found, _)) = node::record(r) {
+                        self.catalog(found, rank);
+                    }
+                }
+                Kind::Extents => {
+                    let id = (be32(r, 4), u8_at(r, 2));
+                    let part = extents(r.get(12..).unwrap_or(&[]));
+                    self.more.entry(id).or_default().entry(be32(r, 8)).or_insert(part);
+                }
+                Kind::Attributes => self.attr(r),
+            }
+        }
+    }
+
+    pub fn catalog(&mut self, found: Record, rank: u64) {
+        match found {
+            Record::File(f) => self.files.push((rank, f)),
+            Record::Folder { id, parent, name, .. } | Record::Thread { id, parent, name, folder: true } => {
+                self.folders.entry(id).or_insert((parent, name));
+            }
+            Record::Thread { .. } => {}
+        }
+    }
+
+    fn attr(&mut self, r: &[u8]) {
+        let key = be16(r, 0) as usize;
+        let len = be16(r, 12) as usize;
+        let name = text::utf16be(r.get(14..14 + len * 2).unwrap_or(&[]));
+        let data = r.get(key + 2..).unwrap_or(&[]);
+        let packed = name == decmpfs::ATTRIBUTE;
+        let mut out = Attr { packed, value: Vec::new(), fork: Fork::default() };
+        match be32(data, 0) {
+            0x10 if packed => {
+                let size = be32(data, 12) as usize;
+                out.value = data.get(16..).unwrap_or(&[]).to_vec();
+                out.value.truncate(size);
+            }
+            0x20 => out.fork = Fork::parse(data.get(8..).unwrap_or(&[])),
+            0x30 => {
+                out.fork.extents = extents(data.get(8..).unwrap_or(&[]));
+                out.fork.blocks = out.fork.extents.iter().fold(0u32, |sum, e| sum.saturating_add(e.1));
+            }
+            _ => return,
+        }
+        self.attrs.entry(be32(r, 4)).or_default().push(out);
+    }
+
+    /// The extents of a fork that start at one of its blocks.
+    pub fn more(&self, id: u32, fork: u8, at: u32) -> Option<Vec<(u32, u32)>> {
+        self.more.get(&(id, fork)).and_then(|m| m.get(&at)).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hfs_node::forge;
+
+    pub fn extent_record(id: u32, fork: u8, at: u32, list: &[(u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8, 10, fork, 0];
+        b.extend_from_slice(&id.to_be_bytes());
+        b.extend_from_slice(&at.to_be_bytes());
+        b.extend_from_slice(&forge::fork(0, list)[16..]);
+        b
+    }
+
+    pub fn attr_record(id: u32, name: &str, value: &[u8]) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut b = (12 + units.len() as u16 * 2).to_be_bytes().to_vec();
+        b.extend_from_slice(&[0, 0]);
+        b.extend_from_slice(&id.to_be_bytes());
+        b.extend_from_slice(&[0, 0, 0, 0]);
+        b.extend_from_slice(&(units.len() as u16).to_be_bytes());
+        for u in units {
+            b.extend_from_slice(&u.to_be_bytes());
+        }
+        b.extend_from_slice(&[0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0]);
+        b.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        b.extend_from_slice(value);
+        b.resize(b.len().div_ceil(2) * 2, 0);
+        b
+    }
+
+    #[test]
+    fn tells_the_trees_apart() {
+        let none = forge::fork(0, &[]);
+        let leaves = [
+            // A name of two letters makes a key as long as one of the extents tree.
+            (Kind::Catalog, vec![forge::file(5, "ab", 20, &none, &none)]),
+            (Kind::Catalog, vec![forge::thread(20, 5, "ab")]),
+            (Kind::Extents, vec![extent_record(2, RESOURCE, 8, &[(5, 1)])]),
+            (Kind::Attributes, vec![attr_record(20, "com.apple.decmpfs", b"fpmc")]),
+        ];
+        for (want, records) in leaves.iter() {
+            let b = forge::node(4096, node::LEAF, 0, records);
+            let n = Node::open(&b, node::LEAF).unwrap();
+            assert_eq!(kind(&n), Some(*want));
+            let mut r = Records::new();
+            r.add(&n, *want, 0);
+            match want {
+                Kind::Extents => assert_eq!(r.more(2, RESOURCE, 8), Some(vec![(5, 1)])),
+                Kind::Attributes => assert_eq!(r.attrs[&20][0].value, b"fpmc"),
+                Kind::Catalog => assert!(r.files.len() < 2),
+            }
+        }
+    }
+
+    #[test]
+    fn reads_a_tree_whose_map_goes_on() {
+        // A header node of 512 bytes has a map for 2000 nodes. This tree has 2100.
+        let mut head = forge::node(512, node::TREE_HEADER, 9, &[vec![0u8; 106], vec![0u8; 128], vec![0u8; 256]]);
+        forge::put(&mut head, 32, &512u16.to_be_bytes());
+        forge::put(&mut head, 36, &2100u32.to_be_bytes());
+        head[248] = 0xC0;
+        let mut part = forge::node(512, node::TREE_MAP, 0, &[vec![0u8; 494]]);
+        part[14 + 5] = 0x80;
+        let mut disk = vec![0u8; 2100 * 512];
+        forge::put(&mut disk, 0, &head);
+        forge::put(&mut disk, 9 * 512, &part);
+        let size = disk.len() as u64;
+        let src = crate::disk::Memory { data: disk };
+        let t = Tree::open(&src, vec![Run::new(0, size)]).unwrap();
+        let mut used: Vec<u32> = Vec::new();
+        let mut i = 0u32;
+        t.each(&src, &mut |_: &[u8], on: bool| {
+            if on {
+                used.push(i);
+            }
+            i += 1;
+            true
+        });
+        assert_eq!((i, used), (2100, vec![0, 1, 256 * 8 + 40]));
+    }
+}

@@ -1,12 +1,86 @@
 //! HFS+ and HFSX: the catalog, its orphaned nodes, and the journal.
 
 use crate::decmpfs;
-use crate::disk::Source;
-use crate::model::{Found, Hint, Hints, Sink, Volume};
+use crate::disk::{read_vec, Source};
+use crate::hfs_node::{layout, record, Fork, Header, Node, Record, HEADER_AT, LEAF, ROOT};
+use crate::hfs_records::{Records, Tree, DATA};
+use crate::kernel::{be16, be32};
+use crate::model::{Found, FsKind, Hint, Hints, Sink, Volume};
+
+/// The ids of the trees' own files.
+const CATALOG_FILE: u32 = 4;
+
+/// Finds the header of the volume that starts at `base`: the one after the boot blocks, or
+/// else its copy near the end.
+fn open(src: &dyn Source, base: u64, len: u64) -> Option<Header> {
+    if len < 4096 {
+        return None;
+    }
+    let first = read_vec(src, base, 2048);
+    let main = &first[HEADER_AT as usize..];
+    let last = read_vec(src, base.saturating_add(len).saturating_sub(HEADER_AT), 512);
+    let has_catalog = |h: &Header| tree(src, h, &h.catalog, CATALOG_FILE, &Records::new()).is_some();
+    if let Some(h) = Header::parse(main, base) {
+        // The copy looks the same, but the catalog isn't where it says from there.
+        let twin = Header::parse(&last, base).is_some_and(|x| x.catalog == h.catalog);
+        return if has_catalog(&h) || twin { Some(h) } else { None };
+    }
+    if &main[..2] == b"BD" && &main[124..126] == b"H+" {
+        // An HFS volume that only wraps this one, for systems from before 1998.
+        let unit = be32(main, 20) as u64;
+        let start = base + be16(main, 28) as u64 * 512 + be16(main, 126) as u64 * unit;
+        let size = be16(main, 128) as u64 * unit;
+        if start < base.saturating_add(len) && size > 4096 {
+            return Header::parse(&read_vec(src, start.saturating_add(HEADER_AT), 512), start);
+        }
+        return None;
+    }
+    // After a format with another file system the copy is still there. So the volume only
+    // counts if its header is damaged, and not if something else has taken its place.
+    let taken = be16(&first, 510) == 0x55AA || be16(main, 56) == 0x53EF || &first[32..36] == b"NXSB";
+    Header::parse(&last, base).filter(|h| !taken && has_catalog(h))
+}
+
+/// Opens one of the volume's trees.
+fn tree(src: &dyn Source, h: &Header, fork: &Fork, id: u32, records: &Records) -> Option<Tree> {
+    let at = layout(&h.space, fork, &|n| records.more(id, DATA, n));
+    Tree::open(src, at.runs)
+}
+
+/// The volume's name: its root folder's, which is the first record of the catalog.
+fn label(src: &dyn Source, h: &Header) -> String {
+    let mut out = String::new();
+    if let Some(t) = tree(src, h, &h.catalog, CATALOG_FILE, &Records::new()) {
+        t.each(src, &mut |b: &[u8], used: bool| {
+            if let Some(n) = Node::open(b, LEAF).filter(|_| used) {
+                for i in 0..n.count {
+                    if let Some((Record::Folder { id: ROOT, name, .. }, _)) = record(n.record(i)) {
+                        out = name;
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+    }
+    out
+}
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
-pub fn probe(_src: &dyn Source, _base: u64, _len: u64) -> Option<Volume> {
-    None
+pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
+    let h = open(src, base, len)?;
+    let first = read_vec(src, h.space.base.saturating_add(HEADER_AT), 512);
+    let size = h.space.blocks as u64 * h.space.block;
+    let room = base.saturating_add(len).saturating_sub(h.space.base);
+    Some(Volume {
+        fs: FsKind::HfsPlus,
+        base: h.space.base,
+        // The copy of the header is counted from the end of the partition.
+        len: if Header::parse(&first, base).is_some() { size.min(room) } else { room },
+        label: label(src, &h),
+        block: h.space.block as u32,
+        lost: false,
+    })
 }
 
 /// Reports every live and deleted file that the volume's own records describe.
@@ -24,4 +98,117 @@ pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut 
 /// Reads a file that HFS+ or APFS compressed (`Codec::Decmpfs`).
 pub fn read_compressed(src: &dyn Source, file: &Found, kind: u32, off: u64, buf: &mut [u8]) {
     decmpfs::read(src, file, kind, off, buf);
+}
+
+#[cfg(test)]
+pub mod forge {
+    //! Builds small HFS+ volumes for tests.
+    use crate::disk::Memory;
+    use crate::hfs_node::forge::*;
+    use crate::hfs_node::{LEAF, TREE_HEADER};
+
+    pub const B: usize = 4096;
+
+    /// A volume of 400 blocks. Its catalog has blocks 10 to 29, its extents tree 30 and 31,
+    /// and its attributes tree 32 to 35.
+    pub struct Image {
+        pub data: Vec<u8>,
+        /// The next free block for content.
+        pub next: usize,
+    }
+
+    impl Image {
+        pub fn new() -> Image {
+            Image { data: vec![0u8; 400 * B], next: 100 }
+        }
+
+        /// Writes content at a block of its own, and returns that.
+        pub fn content(&mut self, byte: u8, len: usize) -> u32 {
+            let at = self.next;
+            self.next += len.div_ceil(B);
+            self.data[at * B..at * B + len].fill(byte);
+            at as u32
+        }
+
+        /// Writes a tree with one leaf in each node after the first.
+        pub fn tree(&mut self, block: usize, blocks: usize, leaves: &[Vec<Vec<u8>>]) {
+            let mut head = node(B, TREE_HEADER, 0, &[vec![0u8; 106], vec![0u8; 128], vec![0u8; B - 256]]);
+            put(&mut head, 32, &(B as u16).to_be_bytes());
+            put(&mut head, 36, &(blocks as u32).to_be_bytes());
+            for i in 0..=leaves.len() {
+                head[248 + i / 8] |= 0x80 >> (i % 8);
+            }
+            put(&mut self.data, block * B, &head);
+            for (i, leaf) in leaves.iter().enumerate() {
+                let b = node(B, LEAF, 0, leaf);
+                put(&mut self.data, (block + 1 + i) * B, &b);
+            }
+        }
+
+        /// Writes the header and its copy.
+        pub fn finish(&mut self) {
+            let mut h = vec![0u8; 512];
+            put(&mut h, 0, b"H+\0\x04");
+            put(&mut h, 40, &(B as u32).to_be_bytes());
+            put(&mut h, 44, &400u32.to_be_bytes());
+            put(&mut h, 112, &fork(B as u64, &[(5, 1)]));
+            put(&mut h, 192, &fork(2 * B as u64, &[(30, 2)]));
+            put(&mut h, 272, &fork(20 * B as u64, &[(10, 20)]));
+            put(&mut h, 352, &fork(4 * B as u64, &[(32, 4)]));
+            put(&mut self.data, 1024, &h);
+            let end = self.data.len() - 1024;
+            put(&mut self.data, end, &h);
+        }
+
+        pub fn source(&self) -> Memory {
+            Memory { data: self.data.clone() }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forge::*;
+    use super::*;
+    use crate::disk::Memory;
+    use crate::hfs_node::forge::{folder, put, thread};
+
+    fn small() -> Image {
+        let mut image = Image::new();
+        image.tree(10, 20, &[vec![folder(1, "Holiday", 2), thread(2, 1, "Holiday")]]);
+        image.finish();
+        image
+    }
+
+    #[test]
+    fn recognizes_a_volume_by_either_header() {
+        let mut image = small();
+        let v = probe(&image.source(), 0, 400 * 4096).unwrap();
+        assert_eq!((v.label.as_str(), v.block, v.len), ("Holiday", 4096, 400 * 4096));
+        image.data[1024] = 0;
+        assert_eq!(probe(&image.source(), 0, 400 * 4096).unwrap().label, "Holiday");
+        // The copy alone would be the header of a volume that starts near the end.
+        let from = 399 * 4096 + 2048;
+        assert!(probe(&image.source(), from, 2048).is_none());
+        // A FAT volume is there now.
+        image.data[510] = 0x55;
+        image.data[511] = 0xAA;
+        assert!(probe(&image.source(), 0, 400 * 4096).is_none());
+    }
+
+    #[test]
+    fn finds_a_volume_in_an_hfs_wrapper() {
+        let mut data = vec![0u8; 8192];
+        put(&mut data, 1024, b"BD");
+        put(&mut data, 1024 + 20, &4096u32.to_be_bytes());
+        put(&mut data, 1024 + 28, &8u16.to_be_bytes());
+        put(&mut data, 1024 + 124, b"H+");
+        put(&mut data, 1024 + 126, &1u16.to_be_bytes());
+        put(&mut data, 1024 + 128, &400u16.to_be_bytes());
+        data.resize(8 * 512 + 4096, 0);
+        data.extend_from_slice(&small().data);
+        let src = Memory { data };
+        let v = probe(&src, 0, src.size()).unwrap();
+        assert_eq!((v.base, v.label.as_str()), (8192, "Holiday"));
+    }
 }

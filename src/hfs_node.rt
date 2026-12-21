@@ -234,7 +234,7 @@ pub enum Record {
     File(File),
     Folder { id: u32, parent: u32, name: String, created: u32, changed: u32 },
     /// The name and the folder of a file or a folder, by its id.
-    Thread { id: u32, parent: u32, name: String },
+    Thread { id: u32, parent: u32, name: String, folder: bool },
 }
 
 /// Decodes a name. The disk keeps `/`, which macOS shows as `:` outside the Finder.
@@ -283,7 +283,8 @@ pub fn record(b: &[u8]) -> Option<(Record, usize)> {
                 return None;
             }
             let of = name(data.get(10..)?, len)?;
-            Some((Record::Thread { id: parent, parent: be32(data, 4), name: of }, key + 2 + 10 + len * 2))
+            let folder = be16(data, 0) == 3;
+            Some((Record::Thread { id: parent, parent: be32(data, 4), name: of, folder }, key + 2 + 10 + len * 2))
         }
         _ => None,
     }
@@ -404,7 +405,7 @@ mod tests {
             }
             other => panic!("{:?}", other),
         }
-        assert_eq!(record(n.record(1)).unwrap().0, Record::Thread { id: 2, parent: 1, name: "Disk".to_string() });
+        assert_eq!(record(n.record(1)).unwrap().0, Record::Thread { id: 2, parent: 1, name: "Disk".to_string(), folder: true });
         assert!(n.free().iter().all(|x| *x == 0));
         assert!(Node::open(&b[..2048], LEAF).is_none());
     }
