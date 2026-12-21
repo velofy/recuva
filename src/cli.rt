@@ -43,6 +43,7 @@ options for scan and recover:
 options for ui:
   --port <n>        listen on this port of 127.0.0.1
   --no-open         do not open a browser
+  --print-url       print the address alone, and end when standard input does
 
 exit codes: 0 done, 1 something failed, 2 wrong usage";
 
@@ -53,6 +54,7 @@ struct Args {
     everywhere: bool,
     json: bool,
     no_open: bool,
+    print_url: bool,
     types: Vec<String>,
     text: String,
     to: String,
@@ -68,6 +70,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         everywhere: false,
         json: false,
         no_open: false,
+        print_url: false,
         types: Vec::new(),
         text: String::new(),
         to: String::new(),
@@ -93,6 +96,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             "--everywhere" => a.everywhere = true,
             "--json" => a.json = true,
             "--no-open" => a.no_open = true,
+            "--print-url" => a.print_url = true,
             "--type" => {
                 for t in value()?.split(',') {
                     a.types.push(t.trim().trim_start_matches('.').to_ascii_lowercase());
@@ -183,7 +187,8 @@ fn dispatch(args: Vec<String>) -> Result<(), (i32, String)> {
         "ui" => {
             let a = parse(rest).map_err(usage)?;
             let source = a.words.first().cloned().unwrap_or_default();
-            api::serve(a.port, !a.no_open, &source).map_err(failed)
+            let options = api::Options { port: a.port, open: !a.no_open, child: a.print_url, source };
+            api::serve(&options).map_err(failed)
         }
         other => Err((2, format!("unknown command {}. Try: recuva help", other))),
     }
