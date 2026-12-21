@@ -172,6 +172,13 @@ fn time(stamp: u32, hundredths: u8, zone: u8) -> i64 {
     (t - quarters * 900) * 100 + (hundredths.min(199)) as i64
 }
 
+/// Whether a cluster goes on with a folder's entries: what is in it, up to the end mark,
+/// are entries, and one set is whole.
+pub fn continues(raw: &[u8]) -> bool {
+    let fine = |e: &[u8]| matches!(e[0] | LIVE, 0x81..=0x83 | FILE | 0xA0..=0xA2 | STREAM | NAME | 0xE0 | 0xE1);
+    raw.chunks_exact(ENTRY).take_while(|e| e[0] != 0).all(fine) && !parse(raw).is_empty()
+}
+
 /// The volume's label, which is an entry of the root directory.
 pub fn label(raw: &[u8]) -> Option<String> {
     let e = raw.chunks_exact(ENTRY).find(|e| e[0] == LABEL)?;
@@ -278,6 +285,17 @@ pub mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!((all[0].name.as_str(), all[0].cluster, all[0].size), ("Ärger im Büro.jpg", 77, 100));
         assert!(parse(&good[..64]).is_empty());
+    }
+
+    #[test]
+    fn folders_are_told_from_other_content() {
+        let mut raw = file("a name that takes more than one entry.txt", false, 9, 9, 9, true);
+        raw.extend(file("b.txt", false, 9, 9, 9, true));
+        raw.extend([0u8; 64]);
+        // A cluster can start in the middle of a set.
+        assert!(continues(&raw) && continues(&raw[64..]) && !continues(&raw[64..200]));
+        delete(&mut raw);
+        assert!(continues(&raw) && !continues(&[0u8; 512]) && !continues(&[0x41u8; 512]));
     }
 
     #[test]

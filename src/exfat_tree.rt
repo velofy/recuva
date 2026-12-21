@@ -5,7 +5,7 @@ use crate::exfat_boot::Boot;
 use crate::exfat_dir::{self, Entry};
 use crate::fat_guess::{settle, tick, Lost};
 use crate::fat_space::{Bits, Claim};
-use crate::fat_table::{Pieces, Table};
+use crate::fat_table::{add_piece, Pieces, Table};
 use crate::fat_tree::join;
 use crate::model::{push_run, Found, FsKind, Origin, Run, Sink};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -140,6 +140,108 @@ impl<'a> Tree<'a> {
                 }
             }
         }
+    }
+
+    /// The clusters that the volume still gives for a deleted entry: all in a row, or in a
+    /// chain that has the right length. The table isn't cleared at deletion.
+    fn known(&mut self, e: &Entry) -> Option<Pieces> {
+        let want = self.boot.grid.clusters(e.size);
+        if !self.boot.grid.has(e.cluster) || want == 0 {
+            return None;
+        }
+        if e.straight || want == 1 {
+            return Some(vec![(e.cluster, want.min(self.used.room(e.cluster)))]);
+        }
+        let (pieces, whole) = self.table.chain(e.cluster, want.saturating_add(1));
+        let len = pieces.iter().fold(0u32, |sum, p| sum.saturating_add(p.1));
+        if whole && len == want { Some(pieces) } else { None }
+    }
+
+    /// Reads a deleted folder. If nothing says where it goes on, that is behind it or
+    /// behind the file that was the last one to fit, as on FAT.
+    fn deleted_folder(&mut self, e: &Entry) -> Vec<u8> {
+        let mut e = e.clone();
+        e.size = e.size.min(FOLDER);
+        let size = self.boot.grid.cluster;
+        let mut pieces = self.known(&e).unwrap_or(vec![(e.cluster, 1)]);
+        let mut raw = self.bytes(&pieces, FOLDER);
+        while (raw.len() as u64) < e.size && raw[raw.len() - exfat_dir::ENTRY] != 0 {
+            let last = pieces.last().map_or(e.cluster, |p| p.0.saturating_add(p.1 - 1));
+            let mut places = vec![last.saturating_add(1)];
+            for f in exfat_dir::parse(&raw).iter().rev().filter(|f| !f.dir && f.straight).take(8) {
+                places.push(f.cluster.saturating_add(self.boot.grid.clusters(f.size)));
+            }
+            let next = places.into_iter().filter_map(|p| self.used.next_free(p)).find(|c| {
+                *c != last && exfat_dir::continues(&read_vec(self.src, self.boot.grid.offset(*c), size as usize))
+            });
+            let Some(next) = next else { break };
+            add_piece(&mut pieces, next, 1);
+            raw.extend(read_vec(self.src, self.boot.grid.offset(next), size as usize));
+        }
+        self.claim(&pieces, e.born);
+        for (start, len) in pieces {
+            self.used.set_all(start, len);
+        }
+        raw
+    }
+
+    /// Reads the deleted folders, and collects the files that are in them.
+    pub fn collect(&mut self, sink: &mut dyn Sink) {
+        let mut todo: VecDeque<Item> = std::mem::take(&mut self.gone).into();
+        // Two deleted folders can have had the same clusters. The younger one is there.
+        let mut last: HashMap<u32, i64> = HashMap::new();
+        for e in todo.iter().map(|i| &i.entry).filter(|e| e.dir) {
+            let at = last.entry(e.cluster).or_insert(e.born);
+            *at = e.born.max(*at);
+        }
+        let mut done = 0usize;
+        while let Some(old) = todo.pop_front() {
+            if sink.stopped() {
+                return;
+            }
+            let e = &old.entry;
+            if !e.dir {
+                self.files.push(old);
+                continue;
+            }
+            let younger = last.get(&e.cluster).is_some_and(|at| *at > e.born);
+            if !self.boot.grid.has(e.cluster) || younger || old.path.len() >= DEEP || !self.seen.insert(e.cluster) {
+                continue;
+            }
+            tick(sink, done, done + todo.len());
+            done += 1;
+            let raw = self.deleted_folder(e);
+            let path = join(&old.path, &e.name);
+            for entry in exfat_dir::parse(&raw) {
+                todo.push_back(Item { entry, path: path.clone() });
+            }
+        }
+    }
+
+    /// Reports the deleted files.
+    pub fn deleted(&mut self, sink: &mut dyn Sink) {
+        self.collect(sink);
+        self.settle(Origin::Deleted, sink);
+    }
+
+    fn settle(&mut self, origin: Origin, sink: &mut dyn Sink) {
+        let mut lost: Vec<Lost> = Vec::new();
+        for old in std::mem::take(&mut self.files) {
+            let e = old.entry;
+            let known = self.known(&e);
+            lost.push(Lost {
+                file: Tree::found(&e, &old.path, origin),
+                start: e.cluster,
+                sure: true,
+                firm: false,
+                stored: e.valid,
+                known,
+                born: e.born,
+                written: e.written,
+            });
+        }
+        let claims = std::mem::take(&mut self.claims);
+        settle(self.src, self.boot.grid, &self.used, claims, lost, sink);
     }
 
     fn found(e: &Entry, path: &str, origin: Origin) -> Found {
