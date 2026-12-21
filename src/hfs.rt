@@ -2,13 +2,16 @@
 
 use crate::decmpfs;
 use crate::disk::{read_vec, Source};
+use crate::hfs_files as files;
 use crate::hfs_node::{layout, record, Fork, Header, Node, Record, HEADER_AT, LEAF, ROOT};
-use crate::hfs_records::{Records, Tree, DATA};
+use crate::hfs_records::{Kind, Records, Tree, DATA};
 use crate::kernel::{be16, be32};
 use crate::model::{Found, FsKind, Hint, Hints, Sink, Volume};
 
 /// The ids of the trees' own files.
+const EXTENTS_FILE: u32 = 3;
 const CATALOG_FILE: u32 = 4;
+const ATTRIBUTES_FILE: u32 = 8;
 
 /// Finds the header of the volume that starts at `base`: the one after the boot blocks, or
 /// else its copy near the end.
@@ -83,8 +86,45 @@ pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
     })
 }
 
+/// Reads the trees of a volume into records.
+fn read(src: &dyn Source, h: &Header, sink: &mut dyn Sink) -> Records {
+    let mut out = Records::new();
+    let trees = [
+        (&h.extents, EXTENTS_FILE, Kind::Extents),
+        (&h.catalog, CATALOG_FILE, Kind::Catalog),
+        (&h.attributes, ATTRIBUTES_FILE, Kind::Attributes),
+    ];
+    for (fork, id, kind) in trees {
+        let t = match tree(src, h, fork, id, &out) {
+            Some(t) => t,
+            None if fork.blocks == 0 => continue,
+            None => {
+                sink.note("One of the trees of an HFS+ volume is damaged. Files can be missing.".to_string());
+                continue;
+            }
+        };
+        let mut nodes = 0u64;
+        t.each(src, &mut |b: &[u8], used: bool| {
+            if let Some(n) = Node::open(b, LEAF).filter(|_| used) {
+                out.add(&n, kind, 0);
+            }
+            nodes += 1;
+            if nodes % 65536 == 0 {
+                sink.progress(nodes, t.total as u64);
+            }
+            !sink.stopped()
+        });
+    }
+    out
+}
+
 /// Reports every live and deleted file that the volume's own records describe.
-pub fn scan(_src: &dyn Source, _vol: &Volume, _sink: &mut dyn Sink) {}
+pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
+    if let Some(h) = open(src, vol.base, vol.len) {
+        let live = read(src, &h, sink);
+        files::report_live(&h, &live, sink);
+    }
+}
 
 /// Recognizes a structure of this file system at the start of a sector.
 /// The sweep calls it for every sector that isn't zero, so its first test has to be cheap.
@@ -170,8 +210,94 @@ pub mod forge {
 mod tests {
     use super::forge::*;
     use super::*;
+    use crate::content;
     use crate::disk::Memory;
-    use crate::hfs_node::forge::{folder, put, thread};
+    use crate::hfs_node::forge::{file, folder, fork, put, thread};
+    use crate::hfs_records::tests::{attr_record, extent_record};
+    use crate::model::{Origin, Run};
+
+    #[derive(Default)]
+    struct Bag {
+        files: Vec<Found>,
+    }
+
+    impl Sink for Bag {
+        fn emit(&mut self, file: Found) {
+            self.files.push(file);
+        }
+        fn progress(&mut self, _done: u64, _total: u64) {}
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn note(&mut self, _text: String) {}
+    }
+
+    impl Bag {
+        /// The files, without the volume's own.
+        fn list(&self) -> Vec<String> {
+            let mine = self.files.iter().filter(|f| f.path != "HFS+ volume files");
+            mine.map(|f| format!("{} {}/{}", f.origin.name(), f.path, f.name)).collect()
+        }
+        fn get(&self, name: &str) -> &Found {
+            self.files.iter().find(|f| f.name == name).unwrap()
+        }
+    }
+
+    fn scanned(image: &Image) -> (Memory, Bag) {
+        let src = image.source();
+        let vol = probe(&src, 0, src.size()).unwrap();
+        let mut bag = Bag::default();
+        scan(&src, &vol, &mut bag);
+        (src, bag)
+    }
+
+    fn bytes(src: &Memory, file: &Found) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        content::stream(src, file, &mut |part: &[u8]| {
+            out.extend_from_slice(part);
+            true
+        });
+        out
+    }
+
+    #[test]
+    fn lists_live_files() {
+        let mut image = small();
+        let none = fork(0, &[]);
+        let a = image.content(1, 5000);
+        let b = image.content(2, 4096);
+        // Nine extents, so the last one is in the extents tree.
+        let first: Vec<(u32, u32)> = (0..8).map(|i| (200 + i * 2, 1)).collect();
+        for i in 0..9usize {
+            image.data[(200 + i * 2) * 4096..(201 + i * 2) * 4096].fill(10 + i as u8);
+        }
+        let mut long = fork(9 * 4096 - 1, &first);
+        put(&mut long, 12, &9u32.to_be_bytes());
+        let mut link = file(20, "link.jpg", 40, &none, &none);
+        let at = 2 + 6 + 16 + 48;
+        put(&mut link, at, b"hlnkhfs+");
+        put(&mut link, at - 4, &31u32.to_be_bytes());
+        let leaves = vec![
+            vec![folder(1, "Holiday", 2), folder(2, "\0\0\0\0HFS+ Private Data", 18), folder(2, "Trip 1/2", 20)],
+            vec![file(18, "iNode31", 31, &fork(5000, &[(a, 2)]), &none), link],
+            vec![file(20, "long.bin", 32, &long, &none), file(20, "both", 33, &fork(9, &[(b, 1)]), &fork(8, &[(b + 1, 1)]))],
+            vec![file(2, "Icon", 34, &none, &fork(4096, &[(b, 1)])), file(2, "small", 35, &none, &none)],
+        ];
+        image.tree(10, 20, &leaves);
+        image.tree(30, 2, &[vec![extent_record(32, DATA, 8, &[(216, 1)])]]);
+        image.tree(32, 4, &[vec![attr_record(35, "com.apple.decmpfs", b"fpmc\x09\0\0\0\x05\0\0\0\0\0\0\0\xCChello")]]);
+        let (src, bag) = scanned(&image);
+        let want = ["live Trip 1:2/link.jpg", "live Trip 1:2/long.bin", "live Trip 1:2/both", "live /Icon.rsrc", "live /small"];
+        assert_eq!(bag.list(), want);
+        assert_eq!(bytes(&src, bag.get("link.jpg")), vec![1u8; 5000]);
+        let got = bytes(&src, bag.get("long.bin"));
+        assert_eq!((got.len(), got[0], got[8 * 4096], got[9 * 4096 - 2]), (9 * 4096 - 1, 10, 18, 18));
+        assert_eq!(bytes(&src, bag.get("small")), b"hello");
+        assert_eq!(bytes(&src, bag.get("Icon.rsrc")), vec![2u8; 4096]);
+        assert_eq!(bag.get("both").runs, vec![Run::new(b as u64 * 4096, 4096), Run::new((b as u64 + 1) * 4096, 4096)]);
+        assert_eq!(bag.get("both").modified, 3_780_000_004 - 2_082_844_800);
+        assert!(bag.files.iter().all(|f| f.origin == Origin::Live));
+    }
 
     fn small() -> Image {
         let mut image = Image::new();
