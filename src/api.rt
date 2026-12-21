@@ -26,7 +26,9 @@ use std::time::Instant;
 
 const PAGE: &str = include_str!("ui/index.html");
 const STYLE: &str = include_str!("ui/app.css");
-const SCRIPT: &str = include_str!("ui/app.js");
+const APP: &str = include_str!("ui/app.js");
+const CORE: &str = include_str!("ui/core.js");
+const SHELL: &str = include_str!("ui/shell.js");
 const LOGO: &str = include_str!("ui/logo.svg");
 
 /// The page runs its own scripts and styles only, and loads nothing from the network.
@@ -915,6 +917,16 @@ pub fn serve(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// The interface's scripts.
+fn script(path: &str) -> Option<&'static str> {
+    match path {
+        "/app.js" => Some(APP),
+        "/core.js" => Some(CORE),
+        "/shell.js" => Some(SHELL),
+        _ => None,
+    }
+}
+
 /// A reply with a file of the interface.
 fn asset(kind: &str, text: &'static str) -> Reply {
     let mut out = Reply::new(200, kind, Body::Text(text));
@@ -978,9 +990,11 @@ impl App {
                 out
             }
             "/app.css" => asset("text/css; charset=utf-8", STYLE),
-            "/app.js" => asset("text/javascript; charset=utf-8", SCRIPT),
             "/logo.svg" => asset("image/svg+xml", LOGO),
-            _ => Reply::error(404, "There is nothing here."),
+            other => match script(other) {
+                Some(text) => asset("text/javascript; charset=utf-8", text),
+                None => Reply::error(404, "There is nothing here."),
+            },
         }
     }
 
