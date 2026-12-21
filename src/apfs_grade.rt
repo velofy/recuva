@@ -1,0 +1,183 @@
+//! What has become of a deleted APFS file's blocks.
+//!
+//! The scan's own grading knows which blocks live files use. In APFS more is known: a
+//! block that has intact metadata can't have a file's content, a newer deleted file may
+//! have used the same blocks, and a clone shares blocks without any harm.
+
+use crate::apfs_container::Container;
+use crate::apfs_files::Layout;
+use crate::apfs_node::{self as node, header};
+use crate::apfs_old::Known;
+use crate::disk::{read_vec, Source};
+use crate::model::Health;
+use crate::ranges::Ranges;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// How many of a file's first blocks to check for metadata.
+const HEAD: u64 = 16;
+
+/// A part of a stream that has a range of the source.
+#[derive(Clone, Copy, Debug)]
+struct Claim {
+    end: u64,
+    /// The place in the stream of the range's first byte.
+    at: u64,
+    stream: u64,
+    cloned: bool,
+}
+
+/// Who wrote to which blocks last.
+#[derive(Default)]
+pub struct Claims {
+    map: BTreeMap<u64, Claim>,
+    metadata: BTreeSet<u64>,
+}
+
+/// The owner of a layout.
+#[derive(Clone, Copy, Debug)]
+pub struct Owner {
+    pub stream: u64,
+    pub cloned: bool,
+}
+
+/// What a check of a file's blocks found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Verdict {
+    /// Bytes that something else has written over.
+    pub lost: u64,
+    /// Bytes that a clone shares and so protects.
+    pub shared: u64,
+    pub first_lost: bool,
+}
+
+/// Whether a block of a container has any intact metadata.
+pub fn is_metadata(block: &[u8], address: u64) -> bool {
+    let head = header(block);
+    let known = head.kind != 0 && head.kind <= 0x20 && head.subtype <= 0x20;
+    known && (head.flags & node::PHYSICAL == 0 || head.oid == address) && node::intact(block)
+}
+
+impl Claims {
+    /// Starts with the metadata that was seen, and with the current files that use any of
+    /// the ranges in `asked`.
+    pub fn new(c: &Container, known: &[Known], seen: &HashSet<u64>, asked: &Ranges) -> Claims {
+        let mut out = Claims::default();
+        for address in seen.iter() {
+            if let Some(off) = c.place.offset(*address) {
+                if asked.contains(off) {
+                    out.metadata.insert(off);
+                }
+            }
+        }
+        for k in known.iter() {
+            let mut cloned: HashSet<u64> = HashSet::new();
+            for i in k.live.inodes.iter() {
+                if i.cloned() {
+                    cloned.insert(i.stream);
+                }
+            }
+            for e in k.live.extents.iter() {
+                if e.block == 0 {
+                    continue;
+                }
+                if let Some(off) = c.place.offset(e.block) {
+                    if asked.covered(off, e.len) > 0 {
+                        let owner = Owner { stream: e.stream, cloned: cloned.contains(&e.stream) };
+                        out.claim(off, e.len, e.at, owner);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Takes what is still free of a range.
+    fn claim(&mut self, off: u64, len: u64, at: u64, owner: Owner) {
+        let to = off.saturating_add(len);
+        let mut from = off;
+        if let Some((_, c)) = self.map.range(..=from).next_back() {
+            from = from.max(c.end);
+        }
+        while from < to {
+            let next = self.map.range(from..to).next().map(|(s, c)| (*s, c.end));
+            let (stop, resume) = next.unwrap_or((to, to));
+            if stop > from {
+                let at = at.saturating_add(from - off);
+                self.map.insert(from, Claim { end: stop, at, stream: owner.stream, cloned: owner.cloned });
+            }
+            from = resume;
+        }
+    }
+
+    /// Checks a file against what was written after it. Files have to come newest first,
+    /// since each one's blocks are claimed after its check.
+    pub fn check(&mut self, src: &dyn Source, c: &Container, at: &Layout, owner: Owner) -> Verdict {
+        let mut out = Verdict::default();
+        let mut place = 0u64;
+        for run in at.runs.iter() {
+            if !run.is_hole() {
+                self.check_run(src, c, run.off, run.len, place, owner, &mut out);
+            }
+            place = place.saturating_add(run.len);
+        }
+        place = 0;
+        for run in at.runs.iter() {
+            if !run.is_hole() {
+                self.claim(run.off, run.len, place, owner);
+            }
+            place = place.saturating_add(run.len);
+        }
+        out
+    }
+
+    fn check_run(&self, src: &dyn Source, c: &Container, off: u64, len: u64, at: u64, owner: Owner, out: &mut Verdict) {
+        let to = off.saturating_add(len);
+        let block = c.place.block;
+        // Metadata in the first blocks, whether it was seen before or not.
+        let mut bad: BTreeSet<u64> = self.metadata.range(off..to).copied().collect();
+        let mut n = at / block;
+        let mut here = off;
+        while n < HEAD && here < to {
+            let address = (here - c.place.base) / block;
+            if is_metadata(&read_vec(src, here, block as usize), address) {
+                bad.insert(here);
+            }
+            n += 1;
+            here += block;
+        }
+        for x in bad.iter() {
+            out.lost += block;
+            out.first_lost |= at + (*x - off) < block;
+        }
+        let first = self.map.range(..=off).next_back().map(|(s, _)| *s).unwrap_or(off);
+        for (start, claim) in self.map.range(first..to) {
+            let from = (*start).max(off);
+            let end = claim.end.min(to);
+            if from >= end {
+                continue;
+            }
+            // The same byte of a stream at the same place on the disk.
+            let aligned = claim.at.saturating_add(from - *start) == at + (from - off);
+            if aligned && (claim.stream == owner.stream || (claim.cloned && owner.cloned)) {
+                out.shared += end - from;
+            } else {
+                out.lost += end - from;
+                out.first_lost |= at + (from - off) < block;
+            }
+        }
+    }
+}
+
+/// The health of a file that has `size` bytes of which `missing` have no known place.
+/// `Unknown` leaves it to the scan, which looks at the content.
+pub fn health(v: &Verdict, size: u64, missing: u64) -> Health {
+    if v.first_lost || v.lost.saturating_add(missing) >= size {
+        Health::Poor
+    } else if v.lost > 0 || missing > 0 {
+        Health::Partial
+    } else if v.shared > 0 {
+        Health::Good
+    } else {
+        Health::Unknown
+    }
+}

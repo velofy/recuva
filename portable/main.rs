@@ -12,6 +12,8 @@ mod apfs;
 mod apfs_container;
 #[path = "../src/apfs_files.rt"]
 mod apfs_files;
+#[path = "../src/apfs_grade.rt"]
+mod apfs_grade;
 #[path = "../src/apfs_node.rt"]
 mod apfs_node;
 #[path = "../src/apfs_old.rt"]
