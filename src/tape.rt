@@ -48,6 +48,11 @@ impl<'a> Tape<'a> {
         self.len
     }
 
+    /// Whether the pieces are known, so that there is nothing to look for.
+    pub fn settled(&self) -> bool {
+        self.src.settled()
+    }
+
     /// The piece that has the byte `at`, as an index.
     fn part(&self, at: u64) -> usize {
         self.parts.partition_point(|p| p.0 <= at).saturating_sub(1)

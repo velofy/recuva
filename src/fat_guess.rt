@@ -403,6 +403,9 @@ struct Laid<'a> {
 }
 
 impl<'a> Source for Laid<'a> {
+    fn settled(&self) -> bool {
+        true
+    }
     fn size(&self) -> u64 {
         self.file.size
     }

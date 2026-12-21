@@ -19,6 +19,9 @@ const PROOF: usize = 6 * 1024;
 /// Finds the piece that the header goes on in, and puts it on the reel. Returns a decoder at the
 /// start of the file, and whether the place of the cut is certain.
 pub fn mend_head(reel: &mut Reel, decoder: &Decoder, bad: usize) -> Option<(Decoder, bool)> {
+    if reel.src.settled() {
+        return None;
+    }
     let step = CLUSTER as usize;
     let from = decoder.segment_at;
     let bad = bad.min(reel.buf.len());

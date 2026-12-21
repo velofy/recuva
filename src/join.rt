@@ -95,6 +95,12 @@ pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
             return path;
         }
         let torn = step == Step::Torn;
+        if w.tape.settled() {
+            path.torn = if torn { walk.at() } else { 0 };
+            path.whole = step == Step::Maybe;
+            *walk = here;
+            return path;
+        }
         let near = Rules { used: rules.used, reach: rules.reach.min(64 << 20), steps: rules.steps, weak: rules.weak };
         let rules = if step == Step::Maybe { &near } else { rules };
         let from = if torn { here.clone() } else { last.clone() };
@@ -173,6 +179,9 @@ pub struct Next {
 
 /// Finds where the file goes on, when it stops somewhere from `from` to `to`.
 pub fn next_piece<W: Walk>(w: &Window, from: &W, to: &W, torn: bool, rules: &Rules) -> Option<Next> {
+    if w.tape.settled() {
+        return None;
+    }
     let (a, b) = (from.at(), to.at());
     let mut budget = BUDGET;
     // The gap may start inside a header, and then what the header says is wrong. That takes

@@ -16,6 +16,11 @@ pub trait Source: Send + Sync {
     /// Reads at any offset. Returns how many bytes are inside the source, and fills the
     /// rest of `buf` with zeros. A sector that can't be read counts, and gives zeros.
     fn read_at(&self, off: u64, buf: &mut [u8]) -> usize;
+    /// Whether its bytes are one file's, already in the order that is being tested. A carver
+    /// then only checks them, and doesn't look for pieces that could be elsewhere.
+    fn settled(&self) -> bool {
+        false
+    }
 }
 
 /// Reads `len` bytes into a new vector, with zeros past the end of the source.
