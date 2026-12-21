@@ -1,0 +1,301 @@
+//! The current state of an ext volume: its live files with their folders.
+
+use crate::ext_dir::{self, KIND_DIR};
+use crate::ext_fs::Fs;
+use crate::ext_inode::{self, Inode, FLAG_EA_INODE, FLAG_INLINE};
+use crate::ext_map::{self, Budget};
+use crate::model::{Found, FsKind, Origin, Sink};
+use std::collections::HashMap;
+
+pub const ROOT: u32 = 2;
+/// How much of an inode table one read takes.
+const BATCH: u64 = 4 * 1024 * 1024;
+/// Folders deeper than this are cut off. A path that a program can open has 4096 bytes.
+const DEEPEST: usize = 512;
+
+/// A name in a folder.
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub child: u32,
+    pub parent: u32,
+    pub kind: u8,
+    pub name: String,
+}
+
+/// Where a folder is. Its name is empty if no entry gives one.
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub parent: u32,
+    pub name: String,
+}
+
+pub struct State {
+    /// The inodes of live files and folders, by number.
+    pub live: Vec<Inode>,
+    /// The content of the live files and folders that is inside their inodes.
+    pub inline: HashMap<u32, Vec<u8>>,
+    /// The names in live folders, by the number of what they name.
+    pub links: Vec<Link>,
+    pub folders: HashMap<u32, Folder>,
+    paths: HashMap<u32, String>,
+}
+
+/// Passes the raw inodes of a group to `each`, from the first to the last that was used.
+pub fn table(fs: &Fs, group: u64, count: u32, each: &mut dyn FnMut(u32, &[u8])) {
+    let size = fs.sb.inode_size;
+    let start = match fs.groups.get(group as usize) {
+        Some(g) if g.inode_table != 0 => g.inode_table,
+        _ => return,
+    };
+    let first = group * fs.sb.inodes_per_group as u64 + 1;
+    let blocks = (count as u64 * size).div_ceil(fs.sb.block);
+    let step = (BATCH / fs.sb.block).max(1);
+    let mut done = 0u64;
+    while done < blocks {
+        let n = step.min(blocks - done);
+        let data = fs.blocks(start + done, n);
+        let before = done * fs.sb.block / size;
+        for (i, raw) in data.chunks_exact(size as usize).enumerate() {
+            let index = before + i as u64;
+            if index < count as u64 {
+                each((first + index) as u32, raw);
+            }
+        }
+        done += n;
+    }
+}
+
+/// The bitmap of a group's inodes in use, if its count of free ones fits the descriptor's.
+fn inode_bitmap(fs: &Fs, group: u64) -> Option<Vec<u8>> {
+    let g = fs.groups.get(group as usize)?;
+    if !g.current || g.inode_bitmap == 0 {
+        return None;
+    }
+    let bits = fs.block(g.inode_bitmap);
+    let mut free = 0u32;
+    for i in 0..fs.sb.inodes_per_group {
+        if !bit(&bits, i as u64) {
+            free += 1;
+        }
+    }
+    if free == g.free_inodes { Some(bits) } else { None }
+}
+
+pub fn bit(bits: &[u8], index: u64) -> bool {
+    match bits.get((index / 8) as usize) {
+        Some(x) => (*x >> (index % 8)) & 1 != 0,
+        None => false,
+    }
+}
+
+impl State {
+    /// Reads the inode tables, and then the folders.
+    pub fn read(fs: &Fs, budget: &mut Budget, sink: &mut dyn Sink) -> State {
+        let mut s = State {
+            live: Vec::new(),
+            inline: HashMap::new(),
+            links: Vec::new(),
+            folders: HashMap::new(),
+            paths: HashMap::new(),
+        };
+        let groups = fs.groups.len() as u64;
+        for group in 0..groups {
+            if sink.stopped() {
+                return s;
+            }
+            if group % (groups / 100 + 1) == 0 {
+                sink.progress(group, groups);
+            }
+            let used = fs.used_inodes(group);
+            if used == 0 {
+                continue;
+            }
+            let bits = inode_bitmap(fs, group);
+            table(fs, group, used, &mut |ino, raw| {
+                let i = Inode::parse(ino, raw);
+                let index = (ino as u64 - 1) % fs.sb.inodes_per_group as u64;
+                let taken = bits.as_ref().map_or(true, |b| bit(b, index));
+                if i.is_live() && taken && (i.is_file() || i.is_dir()) {
+                    if i.flags & FLAG_INLINE != 0 {
+                        s.inline.insert(ino, ext_inode::inline_data(raw));
+                    }
+                    s.live.push(i);
+                }
+            });
+        }
+        s.read_folders(fs, budget, sink);
+        s
+    }
+
+    /// Reads every live folder, in the order of their places on the disk.
+    fn read_folders(&mut self, fs: &Fs, budget: &mut Budget, sink: &mut dyn Sink) {
+        let mut parts: Vec<(u64, u64, u32)> = Vec::new();
+        for i in self.live.iter().filter(|i| i.is_dir()) {
+            self.folders.insert(i.ino, Folder { parent: 0, name: String::new() });
+            for run in ext_map::layout(fs, fs, i, false, budget).runs {
+                if !run.is_hole() {
+                    parts.push(((run.off - fs.base) / fs.sb.block, run.len / fs.sb.block, i.ino));
+                }
+            }
+        }
+        parts.sort();
+        for (n, (start, count, ino)) in parts.iter().enumerate() {
+            if n % 256 == 0 && sink.stopped() {
+                return;
+            }
+            for b in 0..*count {
+                let names = ext_dir::read(fs, &fs.block(start + b));
+                self.add_names(*ino, names);
+            }
+        }
+        // A folder inside its inode starts with its parent's number and has no `.` entries.
+        let inside: Vec<u32> = self.inline.keys().filter(|ino| self.folders.contains_key(ino)).copied().collect();
+        for ino in inside {
+            let data = self.inline.remove(&ino).unwrap_or_default();
+            for part in ext_dir::read_inline(fs, ino, &data) {
+                self.add_names(ino, part);
+            }
+        }
+        self.links.sort_by(|a, b| a.child.cmp(&b.child));
+        for l in self.links.iter() {
+            if let Some(f) = self.folders.get_mut(&l.child) {
+                if l.child != ROOT && (l.kind == KIND_DIR || l.kind == 0) && f.name.is_empty() {
+                    f.parent = l.parent;
+                    f.name = l.name.clone();
+                }
+            }
+        }
+    }
+
+    fn add_names(&mut self, ino: u32, names: ext_dir::Names) {
+        if names.own == ino {
+            if let Some(f) = self.folders.get_mut(&ino) {
+                f.parent = names.parent;
+            }
+        }
+        for e in names.entries {
+            self.links.push(Link { child: e.ino, parent: ino, kind: e.kind, name: e.name });
+        }
+    }
+
+    /// The path of a folder. A folder with no name gets its number for one.
+    pub fn path(&mut self, ino: u32) -> String {
+        let mut chain: Vec<u32> = Vec::new();
+        let mut at = ino;
+        let mut path = String::new();
+        while at != ROOT {
+            if let Some(p) = self.paths.get(&at) {
+                path = p.clone();
+                break;
+            }
+            if chain.contains(&at) || chain.len() >= DEEPEST {
+                // A loop: its last folder stands on its own.
+                break;
+            }
+            chain.push(at);
+            match self.folders.get(&at) {
+                Some(f) => at = f.parent,
+                None => break,
+            }
+        }
+        while let Some(step) = chain.pop() {
+            let name = match self.folders.get(&step) {
+                Some(f) if !f.name.is_empty() => f.name.clone(),
+                _ => format!("Lost folder {}", step),
+            };
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&name);
+            self.paths.insert(step, path.clone());
+        }
+        path
+    }
+
+    /// The first name of an inode, with the number of the folder that has it.
+    pub fn link(&self, ino: u32) -> Option<&Link> {
+        let at = self.links.partition_point(|l| l.child < ino);
+        self.links.get(at).filter(|l| l.child == ino)
+    }
+
+    /// Reports the live files.
+    pub fn report(&mut self, fs: &Fs, budget: &mut Budget, sink: &mut dyn Sink) {
+        let live = std::mem::take(&mut self.live);
+        for (n, i) in live.iter().enumerate() {
+            if n % 1024 == 0 && sink.stopped() {
+                break;
+            }
+            // The numbers below 11 are the volume's own, such as the journal.
+            if !i.is_file() || i.ino < 11 || i.flags & FLAG_EA_INODE != 0 {
+                continue;
+            }
+            let (name, parent) = match self.link(i.ino) {
+                Some(l) => (l.name.clone(), l.parent),
+                None => (format!("file-{}", i.ino), 0),
+            };
+            let path = if parent == 0 { lost_folder(fs, i.ino) } else { self.path(parent) };
+            let mut f = found(name, path, i, Origin::Live);
+            if let Some(data) = self.inline.remove(&i.ino) {
+                f.inline = data;
+                f.inline.truncate(i.size as usize);
+            }
+            f.runs = ext_map::layout(fs, fs, i, false, budget).runs;
+            if f.size == 0 || !f.runs.is_empty() || !f.inline.is_empty() {
+                sink.emit(f);
+            }
+        }
+        self.live = live;
+    }
+}
+
+/// A folder for files whose own is unknown. ext puts the files of one folder in the same
+/// group of inodes if it can, so they stay together. The number is the group's first inode.
+pub fn lost_folder(fs: &Fs, ino: u32) -> String {
+    let group = (ino - 1) / fs.sb.inodes_per_group;
+    format!("Lost folder {}", group * fs.sb.inodes_per_group + 1)
+}
+
+pub fn found(name: String, path: String, i: &Inode, origin: Origin) -> Found {
+    let mut f = Found::new(name, path, i.size, FsKind::Ext, origin);
+    f.created = i.created;
+    f.modified = i.modified;
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ext_make::{paths, Catch, Maker, BLOCK};
+
+    #[test]
+    fn lists_live_files_with_their_folders() {
+        let mut m = Maker::new(128);
+        m.folder(2, 2, 100, &[(12, 2, "docs"), (13, 1, "top.txt")]);
+        m.folder(12, 2, 101, &[(70, 2, "old"), (14, 1, "a.txt")]);
+        m.folder(70, 12, 102, &[(71, 1, "b.txt")]);
+        m.file(13, 200, b"top");
+        m.file(14, 201, b"a");
+        m.file(71, 202, &[7u8; 3000]);
+        // No folder names this one.
+        m.file(72, 210, b"c");
+        let files = Catch::scan(&m.data);
+        assert_eq!(
+            paths(&files),
+            vec!["/top.txt live", "Lost folder 65/file-72 live", "docs/a.txt live", "docs/old/b.txt live"]
+        );
+        let b = files.iter().find(|f| f.name == "b.txt").unwrap();
+        assert_eq!((b.size, b.runs[0].off, b.runs[0].len), (3000, 202 * BLOCK as u64, 3072));
+        assert_eq!(b.modified, 1_700_000_000);
+    }
+
+    #[test]
+    fn survives_folders_in_a_loop() {
+        let mut m = Maker::new(128);
+        m.folder(2, 2, 100, &[(2, 2, "root")]);
+        m.folder(12, 13, 101, &[(13, 2, "x"), (14, 1, "a.txt")]);
+        m.folder(13, 12, 102, &[(12, 2, "y")]);
+        m.file(14, 200, b"a");
+        let files = Catch::scan(&m.data);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].path.ends_with("y"), "{}", files[0].path);
+    }
+}

@@ -85,6 +85,19 @@ pub fn read(fs: &Fs, b: &[u8]) -> Names {
     out
 }
 
+/// Reads a directory that is inside its inode. It has its parent's number, and then entries
+/// in two parts: what is left of the block map, and the inode's attribute.
+pub fn read_inline(fs: &Fs, ino: u32, b: &[u8]) -> Vec<Names> {
+    let mut out: Vec<Names> = Vec::new();
+    if b.len() >= 60 {
+        out.push(read(fs, &b[4..60]));
+        out.push(read(fs, &b[60..]));
+        out[0].own = ino;
+        out[0].parent = le32(b, 0);
+    }
+    out
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
