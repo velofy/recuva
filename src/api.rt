@@ -1,7 +1,263 @@
 //! What the interface can ask the engine for.
+//!
+//! This program may run as root and read every disk, so not every page in the browser may
+//! talk to it. The address that it opens has a random token. That buys a cookie, which every
+//! request needs from then on. Requests with a foreign `Host` or `Origin` are refused, which
+//! stops other sites, also those that point their name at 127.0.0.1.
 
-/// Serves the interface until the process ends. `open` says whether to open a browser.
-/// `source` is scanned at once if it isn't empty.
-pub fn serve(_port: u16, _open: bool, _source: &str) -> Result<(), String> {
-    Err("the interface isn't in this build".to_string())
+use crate::cli::VERSION;
+use crate::http::{self, Body, Handler, Reply, Request};
+use crate::json;
+use crate::platform;
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+const PAGE: &str = include_str!("ui/index.html");
+const STYLE: &str = include_str!("ui/app.css");
+const SCRIPT: &str = include_str!("ui/app.js");
+const LOGO: &str = include_str!("ui/logo.svg");
+
+/// The page runs its own scripts and styles only, and loads nothing from the network.
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+
+const LOCKED: &str = "<!doctype html><meta charset=utf-8><title>Recuva</title><p>This page needs the full address that Recuva printed when it started. Open that address, or start Recuva again.";
+
+struct App {
+    port: u16,
+    /// What the opened address carries, and what the cookie carries.
+    token: String,
+    cookie: String,
+}
+
+/// How to start the interface.
+pub struct Options {
+    /// 0 picks a free port.
+    pub port: u16,
+    /// Whether to open a browser.
+    pub open: bool,
+    /// For a program that shows the interface in its own window: print the address alone, and
+    /// end when standard input does, since that is when the program has gone.
+    pub child: bool,
+    /// Scanned at once if it isn't empty.
+    pub source: String,
+}
+
+fn secret() -> Result<String, String> {
+    let mut b = [0u8; 32];
+    if !platform::random_bytes(&mut b) {
+        return Err("the system gave no random bytes for a session token".to_string());
+    }
+    let mut out = String::new();
+    for x in b.iter() {
+        out.push_str(&format!("{:02x}", x));
+    }
+    Ok(out)
+}
+
+/// Compares without stopping at the first difference, so the time says nothing.
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut x = 0u8;
+    for i in 0..a.len() {
+        x |= a[i] ^ b[i];
+    }
+    x == 0
+}
+
+/// Serves the interface until the process ends.
+pub fn serve(options: &Options) -> Result<(), String> {
+    let (listener, port) = http::listen(options.port)?;
+    let app = Arc::new(App { port, token: secret()?, cookie: secret()? });
+    let address = format!("http://127.0.0.1:{}/?token={}", port, app.token);
+    if options.child {
+        println!("{}", address);
+        let _ = std::io::stdout().flush();
+        std::thread::spawn(|| {
+            let mut part = [0u8; 256];
+            while let Ok(n) = std::io::stdin().read(&mut part) {
+                if n == 0 {
+                    break;
+                }
+            }
+            std::process::exit(0);
+        });
+    } else if !options.open || !platform::open_url(&address) {
+        println!("Recuva is ready. Open this address in a browser on this computer:\n\n  {}\n\nPress Ctrl-C to end it.", address);
+        let _ = std::io::stdout().flush();
+    } else {
+        println!("Recuva is open in your browser. Press Ctrl-C to end it.");
+    }
+    let handler: Handler = Arc::new(move |r: &Request| app.answer(r));
+    http::run(listener, handler);
+    Ok(())
+}
+
+/// A reply with a file of the interface.
+fn asset(kind: &str, text: &'static str) -> Reply {
+    let mut out = Reply::new(200, kind, Body::Text(text));
+    out.set("Content-Security-Policy", PAGE_POLICY);
+    out
+}
+
+impl App {
+    fn cookie_name(&self) -> String {
+        // Cookies don't belong to a port. The name keeps two running copies apart.
+        format!("recuva_{}", self.port)
+    }
+
+    fn answer(&self, r: &Request) -> Reply {
+        let mut out = self.route(r);
+        out.set("X-Content-Type-Options", "nosniff");
+        out.set("Referrer-Policy", "no-referrer");
+        out.set("Cross-Origin-Resource-Policy", "same-origin");
+        out.set("Cross-Origin-Opener-Policy", "same-origin");
+        out.set("Cache-Control", "no-store");
+        out
+    }
+
+    /// Whether the request names this server by an address that only this machine has.
+    fn at_home(&self, host: &str) -> bool {
+        host == format!("127.0.0.1:{}", self.port) || host.eq_ignore_ascii_case(&format!("localhost:{}", self.port))
+    }
+
+    fn route(&self, r: &Request) -> Reply {
+        if !self.at_home(r.header("host")) {
+            return Reply::error(403, "This address isn't Recuva's.");
+        }
+        let post = r.method == "POST";
+        if !post && r.method != "GET" && r.method != "HEAD" {
+            return Reply::error(405, "Use GET or POST.");
+        }
+        let known = same(r.cookie(&self.cookie_name()), &self.cookie);
+        if let Some(name) = r.path.strip_prefix("/api/") {
+            let site = r.header("sec-fetch-site");
+            if !known || !(site.is_empty() || site == "same-origin" || site == "none") {
+                return Reply::error(403, "Open Recuva from the address that it printed.");
+            }
+            if post && !self.at_home(r.header("origin").trim_start_matches("http://")) {
+                return Reply::error(403, "This request came from another page.");
+            }
+            return if post { self.change(name, r) } else { self.ask(name, r) };
+        }
+        match r.path.as_str() {
+            "/" => {
+                if same(r.arg("token"), &self.token) {
+                    let mut out = asset("text/html; charset=utf-8", PAGE);
+                    let value = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", self.cookie_name(), self.cookie);
+                    out.set("Set-Cookie", &value);
+                    return out;
+                }
+                if known {
+                    return asset("text/html; charset=utf-8", PAGE);
+                }
+                let mut out = asset("text/html; charset=utf-8", LOCKED);
+                out.status = 403;
+                out
+            }
+            "/app.css" => asset("text/css; charset=utf-8", STYLE),
+            "/app.js" => asset("text/javascript; charset=utf-8", SCRIPT),
+            "/logo.svg" => asset("image/svg+xml", LOGO),
+            _ => Reply::error(404, "There is nothing here."),
+        }
+    }
+
+    /// Requests that change nothing.
+    fn ask(&self, name: &str, _r: &Request) -> Reply {
+        match name {
+            "state" => self.state(),
+            _ => Reply::error(404, "There is no such request."),
+        }
+    }
+
+    /// Requests that change something.
+    fn change(&self, name: &str, r: &Request) -> Reply {
+        let _body = match json::parse(&String::from_utf8_lossy(&r.body)) {
+            Some(v) => v,
+            None => return Reply::error(400, "The request isn't JSON."),
+        };
+        match name {
+            "quit" => {
+                // The reply has to leave first.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    std::process::exit(0);
+                });
+                Reply::json("{}".to_string())
+            }
+            _ => Reply::error(404, "There is no such request."),
+        }
+    }
+
+    fn state(&self) -> Reply {
+        let mut out = String::from("{");
+        json::put_str(&mut out, "version", VERSION);
+        json::put_str(&mut out, "system", platform::system());
+        json::put_bool(&mut out, "elevated", platform::elevated());
+        json::put_str(&mut out, "hint", platform::elevation_hint());
+        out.push('}');
+        Reply::json(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App { port: 80, token: "a".repeat(64), cookie: "b".repeat(64) }
+    }
+
+    fn get(path: &str, headers: &[(&str, &str)]) -> Request {
+        let mut r = Request { method: "GET".to_string(), path: path.to_string(), ..Request::default() };
+        r.headers.push(("host".to_string(), "127.0.0.1:80".to_string()));
+        for (k, v) in headers.iter() {
+            r.headers.retain(|h| h.0 != *k);
+            r.headers.push((k.to_string(), v.to_string()));
+        }
+        r
+    }
+
+    #[test]
+    fn the_door() {
+        let a = app();
+        let cookie = format!("x=1; recuva_80={}", a.cookie);
+        let mine = ("cookie", cookie.as_str());
+        let status = |r: Request| a.answer(&r).status;
+        assert_eq!(status(get("/api/state", &[mine])), 200);
+        assert_eq!(status(get("/api/state", &[mine, ("host", "localhost:80")])), 200);
+        // No cookie, a wrong one, another host, another site.
+        assert_eq!(status(get("/api/state", &[])), 403);
+        assert_eq!(status(get("/api/state", &[("cookie", "recuva_80=bbbb")])), 403);
+        assert_eq!(status(get("/api/state", &[mine, ("host", "evil.example:80")])), 403);
+        assert_eq!(status(get("/api/state", &[mine, ("host", "127.0.0.1:81")])), 403);
+        assert_eq!(status(get("/api/state", &[mine, ("sec-fetch-site", "cross-site")])), 403);
+        assert_eq!(status(get("/api/state", &[mine, ("sec-fetch-site", "same-site")])), 403);
+        // A change needs an origin too.
+        let post = |origin: &str| {
+            let mut r = get("/api/nothing", &[mine, ("origin", origin)]);
+            r.method = "POST".to_string();
+            r.body = b"{}".to_vec();
+            r
+        };
+        assert_eq!(status(post("http://127.0.0.1:80")), 404);
+        assert_eq!(status(post("http://evil.example")), 403);
+        assert_eq!(status(post("null")), 403);
+        assert_eq!(status(post("")), 403);
+    }
+
+    #[test]
+    fn the_token_buys_a_cookie() {
+        let a = app();
+        assert_eq!(a.answer(&get("/", &[])).status, 403);
+        let mut r = get("/", &[]);
+        r.query.push(("token".to_string(), a.token.clone()));
+        let reply = a.answer(&r);
+        assert_eq!(reply.status, 200);
+        let set = reply.headers.iter().find(|h| h.0 == "Set-Cookie").unwrap();
+        assert!(set.1.contains("HttpOnly; SameSite=Strict") && !set.1.contains(&a.token));
+        assert_ne!(secret().unwrap(), secret().unwrap());
+    }
 }
