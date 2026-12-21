@@ -34,6 +34,7 @@ const INSPECTOR: &str = include_str!("ui/inspector.js");
 const LIGHTBOX: &str = include_str!("ui/lightbox.js");
 const LIST: &str = include_str!("ui/list.js");
 const MENU: &str = include_str!("ui/menu.js");
+const RECOVER: &str = include_str!("ui/recover.js");
 const SHELL: &str = include_str!("ui/shell.js");
 const THUMBS: &str = include_str!("ui/thumbs.js");
 const VIEWER: &str = include_str!("ui/viewer.js");
@@ -949,6 +950,7 @@ fn script(path: &str) -> Option<&'static str> {
         "/lightbox.js" => Some(LIGHTBOX),
         "/list.js" => Some(LIST),
         "/menu.js" => Some(MENU),
+        "/recover.js" => Some(RECOVER),
         "/shell.js" => Some(SHELL),
         "/thumbs.js" => Some(THUMBS),
         "/viewer.js" => Some(VIEWER),
