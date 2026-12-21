@@ -1,0 +1,216 @@
+//! Deleted files of an ext volume: old states of inodes, matched with old names.
+
+use crate::ext_dir::{self, KIND_DIR, KIND_FILE};
+use crate::ext_fs::Fs;
+use crate::ext_inode::Inode;
+use crate::ext_map::{self, Budget};
+use crate::ext_scan::{found, lost_folder, Link, Seen, State, NOW, ROOT};
+use crate::model::{Origin, Sink};
+use std::collections::HashMap;
+
+/// What tells one user of an inode number from the next: the generation, and the time of
+/// creation in inodes that have it.
+type Id = (u32, i64);
+
+fn id(i: &Inode) -> Id {
+    (i.generation, i.created)
+}
+
+/// An inode as it was.
+#[derive(Clone, Debug)]
+pub struct Version {
+    pub inode: Inode,
+    pub when: u64,
+}
+
+pub struct Old {
+    /// Old states of files by inode number, from the oldest to the newest.
+    versions: HashMap<u32, Vec<Version>>,
+    /// Old names, by what they name.
+    names: HashMap<u32, Vec<Seen>>,
+    /// The parents that deleted folders gave in their `..`.
+    parents: HashMap<u32, u32>,
+    /// Paths that are known already, by folder and time.
+    paths: HashMap<(u32, u64), String>,
+}
+
+impl Old {
+    /// Collects what the volume's own inodes and folders still say about deleted files.
+    pub fn collect(fs: &Fs, state: &mut State, budget: &mut Budget, sink: &mut dyn Sink) -> Old {
+        let mut old =
+            Old { versions: HashMap::new(), names: HashMap::new(), parents: HashMap::new(), paths: HashMap::new() };
+        for s in std::mem::take(&mut state.seen) {
+            old.add_name(s);
+        }
+        for (n, i) in std::mem::take(&mut state.gone).into_iter().enumerate() {
+            if n % 1024 == 0 && sink.stopped() {
+                break;
+            }
+            if i.size == 0 {
+                continue;
+            }
+            if i.is_dir() {
+                old.read_folder(fs, &i, budget);
+            } else {
+                old.versions.entry(i.ino).or_default().push(Version { inode: i, when: NOW });
+            }
+        }
+        old
+    }
+
+    fn add_name(&mut self, s: Seen) {
+        self.names.entry(s.link.child).or_default().push(s);
+    }
+
+    /// Reads a deleted folder whose block map survived. Its blocks may be in use again, so
+    /// each has to look like a part of this folder.
+    fn read_folder(&mut self, fs: &Fs, i: &Inode, budget: &mut Budget) {
+        for names in ext_dir::read_inline(fs, i.ino, &i.inline) {
+            self.add_names(i.ino, names);
+        }
+        let mut first = true;
+        for run in ext_map::layout(fs, fs, i, true, budget).runs {
+            if run.is_hole() {
+                return;
+            }
+            let start = (run.off - fs.base) / fs.sb.block;
+            for b in 0..run.len / fs.sb.block {
+                let names = ext_dir::read(fs, &fs.block(start + b));
+                if !names.whole || (first && names.own != i.ino) {
+                    return;
+                }
+                first = false;
+                self.add_names(i.ino, names);
+            }
+        }
+    }
+
+    fn add_names(&mut self, ino: u32, names: ext_dir::Names) {
+        if names.own == ino {
+            self.parents.insert(ino, names.parent);
+        }
+        for e in names.entries {
+            let link = Link { child: e.ino, parent: ino, kind: e.kind, name: e.name };
+            self.add_name(Seen { link, when: NOW, gone: true });
+        }
+    }
+
+    /// The best name for an old state of an inode.
+    fn name_of(&self, i: &Inode) -> Option<&Seen> {
+        let want = if i.is_dir() { KIND_DIR } else { KIND_FILE };
+        let all = self.names.get(&i.ino)?;
+        let mut best: Option<&Seen> = None;
+        for s in all.iter() {
+            if s.link.kind != want && s.link.kind != 0 {
+                continue;
+            }
+            if best.map_or(true, |b| b.when <= s.when) {
+                best = Some(s);
+            }
+        }
+        best
+    }
+
+    /// The path that a folder had.
+    fn path(&mut self, state: &mut State, ino: u32, when: u64, depth: usize) -> String {
+        if ino == ROOT {
+            return String::new();
+        }
+        if state.folders.contains_key(&ino) {
+            return state.path(ino);
+        }
+        if let Some(p) = self.paths.get(&(ino, when)) {
+            return p.clone();
+        }
+        let mut name = format!("Lost folder {}", ino);
+        let mut parent = self.parents.get(&ino).copied().unwrap_or(0);
+        let mut then = when;
+        if let Some(all) = self.names.get(&ino) {
+            for s in all.iter() {
+                if s.link.kind == KIND_DIR || s.link.kind == 0 {
+                    name = s.link.name.clone();
+                    parent = s.link.parent;
+                    then = s.when;
+                }
+            }
+        }
+        let mut path = String::new();
+        if parent != 0 && parent != ino && depth < 128 {
+            path = self.path(state, parent, then, depth + 1);
+            if !path.is_empty() {
+                path.push('/');
+            }
+        }
+        path.push_str(&name);
+        self.paths.insert((ino, when), path.clone());
+        path
+    }
+
+    /// Reports the deleted files whose content can be placed.
+    pub fn report(&mut self, fs: &Fs, state: &mut State, budget: &mut Budget, sink: &mut dyn Sink) {
+        let mut all: Vec<u32> = self.versions.keys().copied().collect();
+        all.sort();
+        for (n, ino) in all.iter().enumerate() {
+            if n % 1024 == 0 && sink.stopped() {
+                return;
+            }
+            for v in self.versions.remove(ino).unwrap_or_default() {
+                let l = ext_map::layout(fs, fs, &v.inode, true, budget);
+                let empty = l.runs.iter().all(|r| r.is_hole()) && v.inode.inline.is_empty();
+                if !l.whole || empty {
+                    continue;
+                }
+                let link = self.name_of(&v.inode).map(|s| s.link.clone());
+                let (name, path) = match link {
+                    Some(l) => (l.name.clone(), self.path(state, l.parent, v.when, 0)),
+                    None => (format!("file-{}", ino), lost_folder(fs, *ino)),
+                };
+                let mut f = found(name, path, &v.inode, Origin::Deleted);
+                f.runs = l.runs;
+                sink.emit(f);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ext_make::{paths, Catch, Maker};
+    use crate::ext_sb::tests::{put16, put32};
+
+    /// Marks an inode as deleted, and keeps its pointers, as ext2 did.
+    fn delete(m: &mut Maker, ino: u32) {
+        let at = m.place(ino);
+        put16(&mut m.data, at + 26, 0);
+        put32(&mut m.data, at + 20, 1_700_000_100);
+    }
+
+    #[test]
+    fn recovers_a_deleted_file_by_its_old_name() {
+        let mut m = Maker::new(128);
+        m.folder(2, 2, 100, &[(12, 2, "docs"), (13, 1, "top.txt"), (15, 1, "keep")]);
+        m.folder(12, 2, 101, &[(14, 1, "a.txt")]);
+        m.file(13, 200, b"top");
+        m.file(14, 201, &[9u8; 2000]);
+        m.file(15, 205, b"keep");
+        // Both names go: `top.txt` into `docs`, and the folder with its file.
+        m.data[100 * 1024 + 24 + 4] = 12 + 16;
+        m.data[101 * 1024 + 12 + 4..101 * 1024 + 18].copy_from_slice(&1012u16.to_le_bytes());
+        m.data[100 * 1024 + 12 + 4] = 12 + 12 + 16;
+        for ino in [12, 13, 14] {
+            delete(&mut m, ino);
+        }
+        let files = Catch::scan(&m.data);
+        assert_eq!(paths(&files), vec!["/keep live", "/top.txt deleted", "docs/a.txt deleted"]);
+        assert_eq!(files[2].runs.len(), 1);
+    }
+
+    #[test]
+    fn numbers_a_file_without_a_name() {
+        let mut m = Maker::new(128);
+        m.folder(2, 2, 100, &[]);
+        m.file(70, 200, b"x");
+        delete(&mut m, 70);
+        assert_eq!(paths(&Catch::scan(&m.data)), vec!["Lost folder 65/file-70 deleted"]);
+    }
+}

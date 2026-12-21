@@ -2,7 +2,7 @@
 
 use crate::ext_dir::{self, KIND_DIR};
 use crate::ext_fs::Fs;
-use crate::ext_inode::{self, Inode, FLAG_EA_INODE, FLAG_INLINE};
+use crate::ext_inode::{Inode, FLAG_EA_INODE, FLAG_INLINE};
 use crate::ext_map::{self, Budget};
 use crate::model::{Found, FsKind, Origin, Sink};
 use std::collections::HashMap;
@@ -45,8 +45,6 @@ pub struct Folder {
 pub struct State {
     /// The inodes of live files and folders, by number.
     pub live: Vec<Inode>,
-    /// The content of the live files and folders that is inside their inodes.
-    pub inline: HashMap<u32, Vec<u8>>,
     /// The names in live folders, by the number of what they name.
     pub links: Vec<Link>,
     pub folders: HashMap<u32, Folder>,
@@ -110,7 +108,6 @@ impl State {
     pub fn read(fs: &Fs, budget: &mut Budget, sink: &mut dyn Sink) -> State {
         let mut s = State {
             live: Vec::new(),
-            inline: HashMap::new(),
             links: Vec::new(),
             folders: HashMap::new(),
             gone: Vec::new(),
@@ -140,9 +137,6 @@ impl State {
                 if !i.is_live() {
                     s.gone.push(i);
                 } else if taken {
-                    if i.flags & FLAG_INLINE != 0 {
-                        s.inline.insert(ino, ext_inode::inline_data(raw));
-                    }
                     s.live.push(i);
                 }
             });
@@ -154,12 +148,22 @@ impl State {
     /// Reads every live folder, in the order of their places on the disk.
     fn read_folders(&mut self, fs: &Fs, budget: &mut Budget, sink: &mut dyn Sink) {
         let mut parts: Vec<(u64, u64, u32)> = Vec::new();
+        let mut inside: Vec<(u32, Vec<ext_dir::Names>)> = Vec::new();
         for i in self.live.iter().filter(|i| i.is_dir()) {
             self.folders.insert(i.ino, Folder { parent: 0, name: String::new() });
+            if i.flags & FLAG_INLINE != 0 {
+                inside.push((i.ino, ext_dir::read_inline(fs, i.ino, &i.inline)));
+                continue;
+            }
             for run in ext_map::layout(fs, fs, i, false, budget).runs {
                 if !run.is_hole() {
                     parts.push(((run.off - fs.base) / fs.sb.block, run.len / fs.sb.block, i.ino));
                 }
+            }
+        }
+        for (ino, all) in inside {
+            for names in all {
+                self.add_names(ino, names);
             }
         }
         parts.sort();
@@ -170,14 +174,6 @@ impl State {
             for b in 0..*count {
                 let names = ext_dir::read(fs, &fs.block(start + b));
                 self.add_names(*ino, names);
-            }
-        }
-        // A folder inside its inode starts with its parent's number and has no `.` entries.
-        let inside: Vec<u32> = self.inline.keys().filter(|ino| self.folders.contains_key(ino)).copied().collect();
-        for ino in inside {
-            let data = self.inline.remove(&ino).unwrap_or_default();
-            for part in ext_dir::read_inline(fs, ino, &data) {
-                self.add_names(ino, part);
             }
         }
         self.links.sort_by(|a, b| a.child.cmp(&b.child));
@@ -264,10 +260,6 @@ impl State {
             };
             let path = if parent == 0 { lost_folder(fs, i.ino) } else { self.path(parent) };
             let mut f = found(name, path, i, Origin::Live);
-            if let Some(data) = self.inline.remove(&i.ino) {
-                f.inline = data;
-                f.inline.truncate(i.size as usize);
-            }
             f.runs = ext_map::layout(fs, fs, i, false, budget).runs;
             if f.size == 0 || !f.runs.is_empty() || !f.inline.is_empty() {
                 sink.emit(f);
@@ -288,6 +280,10 @@ pub fn found(name: String, path: String, i: &Inode, origin: Origin) -> Found {
     let mut f = Found::new(name, path, i.size, FsKind::Ext, origin);
     f.created = i.created;
     f.modified = i.modified;
+    if i.flags & FLAG_INLINE != 0 {
+        f.inline = i.inline.clone();
+        f.inline.truncate(i.size as usize);
+    }
     f
 }
 
