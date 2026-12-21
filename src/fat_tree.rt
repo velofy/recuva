@@ -4,6 +4,7 @@ use crate::carve;
 use crate::disk::{read_vec, Source};
 use crate::fat_boot::Geometry;
 use crate::fat_dir::{self, Entry};
+use crate::fat_lost::camera_folder;
 use crate::fat_guess::{settle, tick, Lost};
 use crate::fat_space::{Bits, Claim};
 use crate::fat_table::{Pieces, Table};
@@ -78,6 +79,20 @@ impl<'a> Tree<'a> {
     /// Whether the folder that starts at a cluster was read.
     pub fn read(&self, cluster: u32) -> bool {
         self.seen.contains(&cluster)
+    }
+
+    /// The name of a folder of the root directory, if what is in it gives that away.
+    pub fn guess_name(&self, cluster: u32) -> Option<String> {
+        let raw = self.start(cluster)?;
+        let list = fat_dir::parse(&raw, self.g.wide());
+        let has = |test: &dyn Fn(&str) -> bool| list.iter().any(|e| e.dir && test(&e.name));
+        if has(&|name| camera_folder(name)) {
+            Some("DCIM".to_string())
+        } else if has(&|name| name == "AVCHD" || name == "M4ROOT") {
+            Some("PRIVATE".to_string())
+        } else {
+            None
+        }
     }
 
     /// Adds a folder that nothing lists, for `lost` to read.
