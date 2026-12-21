@@ -30,6 +30,7 @@ const APP: &str = include_str!("ui/app.js");
 const CORE: &str = include_str!("ui/core.js");
 const EXIF: &str = include_str!("ui/exif.js");
 const FILES: &str = include_str!("ui/files.js");
+const INSPECTOR: &str = include_str!("ui/inspector.js");
 const LIST: &str = include_str!("ui/list.js");
 const MENU: &str = include_str!("ui/menu.js");
 const SHELL: &str = include_str!("ui/shell.js");
@@ -943,6 +944,7 @@ fn script(path: &str) -> Option<&'static str> {
         "/core.js" => Some(CORE),
         "/exif.js" => Some(EXIF),
         "/files.js" => Some(FILES),
+        "/inspector.js" => Some(INSPECTOR),
         "/list.js" => Some(LIST),
         "/menu.js" => Some(MENU),
         "/shell.js" => Some(SHELL),
