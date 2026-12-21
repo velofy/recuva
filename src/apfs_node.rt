@@ -1,0 +1,375 @@
+//! APFS objects and B-tree nodes, as Apple's "Apple File System Reference" describes them.
+//!
+//! Every block of metadata starts with a header that has a checksum of the block, so a
+//! stale block can be told from an intact one wherever it is found.
+
+use crate::disk::{read_vec, Source};
+use crate::kernel::{le16, le32, le64};
+use std::collections::HashSet;
+
+/// Object types: the low half of `o_type`, and `o_subtype`.
+pub const NX_SUPER: u32 = 1;
+pub const BTREE_ROOT: u32 = 2;
+pub const BTREE_NODE: u32 = 3;
+pub const OMAP: u32 = 0xB;
+pub const CHECKPOINT_MAP: u32 = 0xC;
+pub const FS: u32 = 0xD;
+pub const FS_TREE: u32 = 0xE;
+pub const SNAP_TREE: u32 = 0x10;
+/// A flag of `o_type`: the object's id is its block address.
+pub const PHYSICAL: u32 = 0x4000_0000;
+
+pub const MIN_BLOCK: usize = 4096;
+pub const MAX_BLOCK: usize = 65536;
+
+const HEAD: usize = 56;
+const INFO: usize = 40;
+const NO_VALUE: usize = 0xFFFF;
+
+/// What starts every object.
+#[derive(Clone, Copy, Debug)]
+pub struct Header {
+    pub oid: u64,
+    pub xid: u64,
+    /// The type, without its flags.
+    pub kind: u32,
+    pub flags: u32,
+    pub subtype: u32,
+}
+
+pub fn header(block: &[u8]) -> Header {
+    let kind = le32(block, 24);
+    Header {
+        oid: le64(block, 8),
+        xid: le64(block, 16),
+        kind: kind & 0xFFFF,
+        flags: kind & 0xFFFF_0000,
+        subtype: le32(block, 28),
+    }
+}
+
+/// Fletcher-64 of everything after the checksum itself.
+pub fn checksum(block: &[u8]) -> u64 {
+    const M: u64 = 0xFFFF_FFFF;
+    let mut a = 0u64;
+    let mut b = 0u64;
+    if block.len() < 8 {
+        return 0;
+    }
+    // Neither sum can overflow in 1024 steps, so the slow remainder waits until then.
+    for part in block[8..].chunks(4096) {
+        for w in part.chunks_exact(4) {
+            let x = (w[0] as u64) | ((w[1] as u64) << 8) | ((w[2] as u64) << 16) | ((w[3] as u64) << 24);
+            a += x;
+            b += a;
+        }
+        a %= M;
+        b %= M;
+    }
+    let low = M - (a + b) % M;
+    let high = M - (a + low) % M;
+    (high << 32) | low
+}
+
+pub fn intact(block: &[u8]) -> bool {
+    block.len() >= MIN_BLOCK && le64(block, 0) == checksum(block)
+}
+
+/// Where a container is on the source. Block addresses count from its start.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub base: u64,
+    pub block: u64,
+    pub blocks: u64,
+}
+
+impl Place {
+    /// The byte offset of a block on the source.
+    pub fn offset(&self, address: u64) -> Option<u64> {
+        if address == 0 || address >= self.blocks {
+            return None;
+        }
+        match address.checked_mul(self.block) {
+            Some(at) => at.checked_add(self.base),
+            None => None,
+        }
+    }
+
+    /// Reads an object, and returns it only if its checksum is right.
+    pub fn object(&self, src: &dyn Source, address: u64) -> Option<Vec<u8>> {
+        let at = self.offset(address)?;
+        if at >= src.size() {
+            return None;
+        }
+        let block = read_vec(src, at, self.block as usize);
+        if intact(&block) { Some(block) } else { None }
+    }
+}
+
+/// A B-tree node: a table of places, then keys that grow up and values that grow down.
+#[derive(Clone, Copy)]
+pub struct Node<'a> {
+    data: &'a [u8],
+    pub leaf: bool,
+    pub level: u16,
+    pub count: usize,
+    fixed: bool,
+    table: usize,
+    keys: usize,
+    /// The end of the values. A root keeps facts about the tree after it.
+    values: usize,
+}
+
+impl<'a> Node<'a> {
+    pub fn open(data: &'a [u8]) -> Option<Node<'a>> {
+        let flags = le16(data, 32);
+        let level = le16(data, 34);
+        let count = le32(data, 36) as usize;
+        let table = HEAD + le16(data, 40) as usize;
+        let keys = table + le16(data, 42) as usize;
+        let info = if flags & 1 != 0 { INFO } else { 0 };
+        if data.len() < MIN_BLOCK || keys + info > data.len() {
+            return None;
+        }
+        let leaf = flags & 2 != 0;
+        let fixed = flags & 4 != 0;
+        let each = if fixed { 4 } else { 8 };
+        if leaf != (level == 0) || level > 16 || count > (keys - table) / each {
+            return None;
+        }
+        Some(Node { data, leaf, level, count, fixed, table, keys, values: data.len() - info })
+    }
+
+    /// The key and the value of an entry. In a tree with fixed sizes, both have `size`
+    /// bytes or more. A key that has no value gets an empty one.
+    pub fn entry(&self, i: usize, size: usize) -> Option<(&'a [u8], &'a [u8])> {
+        if i >= self.count {
+            return None;
+        }
+        let (key, key_len, value, value_len) = if self.fixed {
+            let at = self.table + i * 4;
+            (le16(self.data, at) as usize, size, le16(self.data, at + 2) as usize, size)
+        } else {
+            let at = self.table + i * 8;
+            (
+                le16(self.data, at) as usize,
+                le16(self.data, at + 2) as usize,
+                le16(self.data, at + 4) as usize,
+                le16(self.data, at + 6) as usize,
+            )
+        };
+        let from = self.keys + key;
+        let key = self.data.get(from..from + key_len)?;
+        if value == NO_VALUE {
+            return Some((key, &[]));
+        }
+        if value > self.values {
+            return None;
+        }
+        let from = self.values - value;
+        // The last value of a node with fixed sizes can be shorter: a child's address.
+        let to = (from + value_len).min(self.values);
+        Some((key, self.data.get(from..to)?))
+    }
+}
+
+/// How the tree below a root was read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Walk {
+    pub nodes: u64,
+    /// Nodes that are gone or damaged, with what is below them.
+    pub broken: u64,
+    pub stopped: bool,
+}
+
+/// Reads a tree from its root, one level at a time and in the order of the blocks on the
+/// disk, and passes each leaf to `each`. `find` turns a child's id into a block address.
+/// `each` returns false to stop. `seen` has the nodes that need no second look, and gets
+/// the ones that this walk reads.
+pub fn walk(
+    src: &dyn Source,
+    place: &Place,
+    root: u64,
+    subtype: u32,
+    find: &dyn Fn(u64) -> Option<u64>,
+    seen: &mut HashSet<u64>,
+    each: &mut dyn FnMut(u64, &[u8]) -> bool,
+) -> Walk {
+    let mut out = Walk::default();
+    let mut level: Vec<u64> = vec![root];
+    let mut height: Option<u16> = None;
+    while !level.is_empty() {
+        level.sort();
+        let mut next: Vec<u64> = Vec::new();
+        for address in level.iter() {
+            if !seen.insert(*address) {
+                continue;
+            }
+            let block = match place.object(src, *address) {
+                Some(b) => b,
+                None => {
+                    out.broken += 1;
+                    continue;
+                }
+            };
+            let head = header(&block);
+            let node = match Node::open(&block) {
+                Some(n) if head.subtype == subtype && (height.is_none() || height == Some(n.level)) => n,
+                _ => {
+                    out.broken += 1;
+                    continue;
+                }
+            };
+            out.nodes += 1;
+            if node.leaf {
+                if !each(*address, &block) {
+                    out.stopped = true;
+                    return out;
+                }
+                continue;
+            }
+            for i in 0..node.count {
+                let child = match node.entry(i, 16) {
+                    Some((_, value)) if value.len() >= 8 => find(le64(value, 0)),
+                    _ => None,
+                };
+                match child {
+                    Some(at) => next.push(at),
+                    None => out.broken += 1,
+                }
+            }
+            if height.is_none() {
+                height = Some(node.level);
+            }
+        }
+        // Each level is one lower than the last, so a tree that points at itself ends.
+        height = match height {
+            Some(h) if h > 0 => Some(h - 1),
+            _ => return out,
+        };
+        level = next;
+    }
+    out
+}
+
+#[cfg(test)]
+pub mod forge {
+    //! Builds APFS blocks for tests.
+    use super::*;
+
+    pub const B: usize = 4096;
+
+    pub fn put(block: &mut [u8], at: usize, bytes: &[u8]) {
+        block[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Fills in the header and the checksum of an object.
+    pub fn seal(block: &mut [u8], oid: u64, xid: u64, kind: u32, subtype: u32) {
+        put(block, 8, &oid.to_le_bytes());
+        put(block, 16, &xid.to_le_bytes());
+        put(block, 24, &kind.to_le_bytes());
+        put(block, 28, &subtype.to_le_bytes());
+        let sum = checksum(block);
+        put(block, 0, &sum.to_le_bytes());
+    }
+
+    /// A node with the given entries, in one block and not yet sealed.
+    pub fn node(entries: &[(Vec<u8>, Vec<u8>)], level: u16, root: bool, fixed: bool) -> Vec<u8> {
+        let mut b = vec![0u8; B];
+        let each = if fixed { 4 } else { 8 };
+        let flags = (root as u16) | (((level == 0) as u16) << 1) | ((fixed as u16) << 2);
+        put(&mut b, 32, &flags.to_le_bytes());
+        put(&mut b, 34, &level.to_le_bytes());
+        put(&mut b, 36, &(entries.len() as u32).to_le_bytes());
+        let table = entries.len() * each;
+        put(&mut b, 42, &(table as u16).to_le_bytes());
+        let keys = HEAD + table;
+        let end = if root { B - INFO } else { B };
+        let mut k = 0usize;
+        let mut v = 0usize;
+        for (i, (key, value)) in entries.iter().enumerate() {
+            v += value.len();
+            put(&mut b, keys + k, key);
+            put(&mut b, end - v, value);
+            let at = HEAD + i * each;
+            put(&mut b, at, &(k as u16).to_le_bytes());
+            if fixed {
+                put(&mut b, at + 2, &(v as u16).to_le_bytes());
+            } else {
+                put(&mut b, at + 2, &(key.len() as u16).to_le_bytes());
+                put(&mut b, at + 4, &(v as u16).to_le_bytes());
+                put(&mut b, at + 6, &(value.len() as u16).to_le_bytes());
+            }
+            k += key.len();
+        }
+        b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forge::*;
+    use super::*;
+    use crate::disk::Memory;
+
+    fn pair(k: u64, v: u64) -> (Vec<u8>, Vec<u8>) {
+        (k.to_le_bytes().to_vec(), v.to_le_bytes().to_vec())
+    }
+
+    #[test]
+    fn checks_an_object() {
+        let mut b = vec![7u8; B];
+        seal(&mut b, 5, 9, PHYSICAL | OMAP, 0);
+        assert!(intact(&b));
+        assert_eq!(header(&b).kind, OMAP);
+        b[4000] ^= 1;
+        assert!(!intact(&b));
+        assert!(!intact(&vec![0u8; B]));
+    }
+
+    #[test]
+    fn walks_a_tree_and_counts_what_is_broken() {
+        let mut disk = vec![0u8; 8 * B];
+        let mut root = node(&[pair(1, 2), pair(5, 3), pair(9, 4), pair(11, 1)], 1, true, false);
+        seal(&mut root, 1, 1, PHYSICAL | BTREE_ROOT, FS_TREE);
+        put(&mut disk, B, &root);
+        for (at, k) in [(2usize, 1u64), (3, 5)] {
+            let mut leaf = node(&[pair(k, 100 + k), pair(k + 1, 0)], 0, false, false);
+            seal(&mut leaf, at as u64, 1, PHYSICAL | BTREE_NODE, FS_TREE);
+            put(&mut disk, at * B, &leaf);
+        }
+        let src = Memory { data: disk };
+        let place = Place { base: 0, block: B as u64, blocks: 8 };
+        let mut keys: Vec<u64> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let done = walk(&src, &place, 1, FS_TREE, &|x: u64| Some(x), &mut seen, &mut |_, b: &[u8]| {
+            let n = Node::open(b).unwrap();
+            for i in 0..n.count {
+                keys.push(le64(n.entry(i, 16).unwrap().0, 0));
+            }
+            true
+        });
+        // Block 4 is empty, and block 1 is the root again.
+        assert_eq!(keys, vec![1, 2, 5, 6]);
+        assert_eq!((done.nodes, done.broken), (3, 1));
+    }
+
+    #[test]
+    fn survives_a_node_of_noise() {
+        let mut x = 1u32;
+        for _ in 0..2000 {
+            let mut b = vec![0u8; B];
+            for y in b.iter_mut() {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                *y = (x >> 24) as u8;
+            }
+            put(&mut b, 32, &[3, 0, 0, 0, (x & 0xFF) as u8, 0, 0, 0]);
+            put(&mut b, 40, &[0, 0, 0, 8]);
+            if let Some(n) = Node::open(&b) {
+                for i in 0..n.count {
+                    let _ = n.entry(i, 16);
+                }
+            }
+        }
+    }
+}
