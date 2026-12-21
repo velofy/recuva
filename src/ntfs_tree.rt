@@ -4,7 +4,7 @@ use crate::disk::Source;
 use crate::model::{ext_of, push_run, Codec, Found, FsKind, Health, Origin, Run, Sink};
 use crate::ntfs_mft::{place_runs, Boot};
 use crate::ntfs_parts::{gather, join};
-use crate::ntfs_record::{number_of, reference, Name, Record, Stream, COMPRESSED, DATA, ROOT};
+use crate::ntfs_record::{number_of, reference, Name, Record, Stream, COMPRESSED, DATA, ENCRYPTED, ROOT};
 use std::collections::HashMap;
 
 /// The first records are the volume's own files, such as `$MFT` and `$Bitmap`.
@@ -128,6 +128,7 @@ pub fn report(
     for r in records.iter() {
         tree.add(r);
     }
+    let mut sealed = 0u64;
     for r in records {
         if sink.stopped() {
             return;
@@ -144,7 +145,16 @@ pub fn report(
             (false, true) => Origin::Live,
             (false, false) => Origin::Deleted,
         };
+        if !r.live && r.streams.iter().any(|s| s.kind == DATA && s.flags & ENCRYPTED != 0) {
+            sealed += 1;
+        }
         file(boot, r, tree, origin, sink);
+    }
+    if sealed > 0 {
+        sink.note(format!(
+            "{} deleted files are encrypted by Windows (EFS). They can be copied out, but only the account that encrypted them can read them.",
+            sealed
+        ));
     }
 }
 
@@ -233,7 +243,7 @@ fn fill(boot: &Boot, s: Stream, out: &mut Found) {
     }
     let (runs, sound) = place_runs(boot, &s.runs);
     let mapped = runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.len));
-    if !sound || !s.sound || out.size > mapped {
+    if !sound || !s.sound || out.size > mapped || s.flags & ENCRYPTED != 0 {
         out.health = Health::Partial;
         out.size = out.size.min(mapped);
     }
@@ -343,6 +353,17 @@ mod tests {
         assert_eq!(bag.paths(), ["dir:of a folder.txt", "dir/two.jpg", "dir/two.jpg:thumb.png"]);
         assert_eq!(bag.get("dir/two.jpg:thumb.png").ext, "png");
         assert!(bag.reserved.contains(&Run::new(v.boot.place(900), 1024)));
+    }
+
+    #[test]
+    fn encrypted_files() {
+        let mut v = Disk::small();
+        v.system("");
+        let content = make::stored(DATA, "", ENCRYPTED, 0, 0, &[Run::new(100, 1)], 1000, 1000, 1024);
+        v.file(31, 1, 0, reference(ROOT, 5), "a.txt", &[content]);
+        let bag = v.scan();
+        assert_eq!(bag.get("a.txt").health, Health::Partial);
+        assert_eq!(bag.notes.len(), 1);
     }
 
     #[test]
