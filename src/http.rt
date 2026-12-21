@@ -158,6 +158,148 @@ pub fn parse(head: &[u8]) -> Result<(Request, usize), u16> {
     Ok((out, length))
 }
 
+/// What a reply carries.
+pub enum Body {
+    Empty,
+    Text(&'static str),
+    Bytes(Vec<u8>),
+    /// A length, and a function that reads at an offset. It returns how many bytes it gave.
+    Reader(u64, Box<dyn Fn(u64, &mut [u8]) -> usize + Send>),
+}
+
+impl Body {
+    pub fn len(&self) -> u64 {
+        match self {
+            Body::Empty => 0,
+            Body::Text(t) => t.len() as u64,
+            Body::Bytes(b) => b.len() as u64,
+            Body::Reader(n, _) => *n,
+        }
+    }
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Body,
+}
+
+impl Reply {
+    pub fn new(status: u16, kind: &str, body: Body) -> Reply {
+        let mut out = Reply { status, headers: Vec::new(), body };
+        if !kind.is_empty() {
+            out.set("Content-Type", kind);
+        }
+        out
+    }
+
+    pub fn json(text: String) -> Reply {
+        Reply::new(200, "application/json", Body::Bytes(text.into_bytes()))
+    }
+
+    /// A refusal, with a sentence for the person who reads it.
+    pub fn error(status: u16, text: &str) -> Reply {
+        let mut out = String::from("{");
+        crate::json::put_str(&mut out, "error", text);
+        out.push('}');
+        Reply::new(status, "application/json", Body::Bytes(out.into_bytes()))
+    }
+
+    pub fn set(&mut self, name: &'static str, value: &str) {
+        self.headers.push((name, value.to_string()));
+    }
+
+    /// The status line and the headers. A line break in a value would start another header,
+    /// so control characters are left out.
+    pub fn head(&self, length: u64, keep: bool) -> String {
+        let mut out = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
+        for (k, v) in self.headers.iter() {
+            out.push_str(k);
+            out.push_str(": ");
+            for c in v.chars() {
+                if !c.is_control() {
+                    out.push(c);
+                }
+            }
+            out.push_str("\r\n");
+        }
+        out.push_str(&format!("Content-Length: {}\r\n", length));
+        out.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" });
+        out
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Error",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Span {
+    /// The whole body: there was no range, or one that this server ignores.
+    All,
+    /// From an offset, so many bytes.
+    Part(u64, u64),
+    /// Past the end.
+    Outside,
+}
+
+/// Reads a `Range` header for a body of `total` bytes. Players ask for one range at a time;
+/// a list of them gets the whole body, which HTTP allows.
+pub fn span(header: &str, total: u64) -> Span {
+    let text = match header.trim().strip_prefix("bytes=") {
+        Some(t) => t.trim(),
+        None => return Span::All,
+    };
+    let (a, b) = match text.split_once('-') {
+        Some((a, b)) if !b.contains(',') => (a.trim(), b.trim()),
+        _ => return Span::All,
+    };
+    if a.is_empty() {
+        // The last bytes.
+        return match b.parse::<u64>() {
+            Ok(n) if n > 0 && total > 0 => Span::Part(total - n.min(total), n.min(total)),
+            Ok(_) => Span::Outside,
+            Err(_) => Span::All,
+        };
+    }
+    let from = match a.parse::<u64>() {
+        Ok(n) => n,
+        Err(_) => return Span::All,
+    };
+    let to = if b.is_empty() {
+        u64::MAX
+    } else {
+        match b.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => return Span::All,
+        }
+    };
+    if to < from {
+        return Span::All;
+    }
+    if from >= total {
+        return Span::Outside;
+    }
+    Span::Part(from, (to - from).saturating_add(1).min(total - from))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +327,29 @@ mod tests {
         assert_eq!(status("POST / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n"), 413);
         assert!(head_end(b"GET / HTTP/1.1\r\nHost: x\r\n").is_none());
         assert_eq!(decode("%zz%4", false), "%zz%4");
+    }
+
+    #[test]
+    fn ranges() {
+        assert_eq!(span("", 10), Span::All);
+        assert_eq!(span("bytes=0-", 10), Span::Part(0, 10));
+        assert_eq!(span("bytes=2-4", 10), Span::Part(2, 3));
+        assert_eq!(span("bytes=8-99", 10), Span::Part(8, 2));
+        assert_eq!(span("bytes=-3", 10), Span::Part(7, 3));
+        assert_eq!(span("bytes=-30", 10), Span::Part(0, 10));
+        assert_eq!(span("bytes=10-", 10), Span::Outside);
+        assert_eq!(span("bytes=-5", 0), Span::Outside);
+        assert_eq!(span("bytes=4-2", 10), Span::All);
+        assert_eq!(span("bytes=0-1,4-5", 10), Span::All);
+        assert_eq!(span("bytes=0-18446744073709551615", 10), Span::Part(0, 10));
+    }
+
+    #[test]
+    fn a_header_stays_one_line() {
+        let mut r = Reply::new(200, "text/plain", Body::Text("hi"));
+        r.set("Content-Disposition", "attachment; filename=\"a\r\nSet-Cookie: x\"");
+        let head = r.head(r.body.len(), true);
+        assert_eq!(head.lines().count(), 6);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"));
     }
 }
