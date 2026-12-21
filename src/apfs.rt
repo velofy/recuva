@@ -119,9 +119,11 @@ pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     }
     let mut seen: HashSet<u64> = HashSet::new();
     let mut known = gather(src, &c, &mut seen, sink);
-    let many = known.len() > 1;
+    let strays = old::near(src, &c, &seen, sink);
+    old::adopt(src, &c, &mut known, &strays, &mut seen);
+    let many = known.iter().filter(|k| k.current).count() > 1;
     for k in known.iter_mut() {
-        let top = if many { k.name.clone() } else { String::new() };
+        let top = if many || !k.current { k.name.clone() } else { String::new() };
         report_live(&c.place, &k.live, &top, sink);
         old::report(&c, k, &top, Origin::Deleted, sink);
     }
@@ -139,7 +141,8 @@ fn gather(src: &dyn Source, c: &Container, seen: &mut HashSet<u64>, sink: &mut d
             continue;
         }
         let mut k = Known::new(&v.name, v.uuid);
-        if let Some((live, map)) = read_live(src, &c.place, v, seen, sink) {
+        k.current = true;
+        if let Some((live, map)) = read_live(src, &c.place, v, seen, &mut k.leaves, sink) {
             k.set_live(live);
             maps.push((out.len(), map));
         }
@@ -173,7 +176,14 @@ fn gather(src: &dyn Source, c: &Container, seen: &mut HashSet<u64>, sink: &mut d
 }
 
 /// Reads the current file system tree of a volume, and its object map.
-fn read_live(src: &dyn Source, place: &Place, v: &Vol, seen: &mut HashSet<u64>, sink: &mut dyn Sink) -> Option<(Records, Omap)> {
+fn read_live(
+    src: &dyn Source,
+    place: &Place,
+    v: &Vol,
+    seen: &mut HashSet<u64>,
+    leaves: &mut Vec<(u64, u64)>,
+    sink: &mut dyn Sink,
+) -> Option<(Records, Omap)> {
     let map = match Omap::load(src, place, v.omap, seen) {
         Some(m) => m,
         None => {
@@ -184,11 +194,10 @@ fn read_live(src: &dyn Source, place: &Place, v: &Vol, seen: &mut HashSet<u64>, 
     let find = |oid: u64| -> Option<u64> { if v.sealed { Some(oid) } else { map.find(oid, v.xid).map(|m| m.address) } };
     let root = find(v.root)?;
     let mut records = Records::new();
-    let mut leaves = 0u64;
-    let done = node::walk(src, place, root, node::FS_TREE, &find, seen, &mut |_, leaf: &[u8]| {
+    let done = node::walk(src, place, root, node::FS_TREE, &find, seen, &mut |address, leaf: &[u8]| {
         records.add(leaf);
-        leaves += 1;
-        if leaves % 4096 == 0 {
+        leaves.push((header(leaf).xid, address));
+        if leaves.len() % 4096 == 0 {
             sink.progress(records.inodes.len() as u64, v.files);
         }
         !sink.stopped()
@@ -498,5 +507,37 @@ mod tests {
         image.checkpoint(3, &two);
         image.checkpoint(4, &two[..1]);
         assert_eq!(scanned(&image).1.list(), vec!["deleted Old/Trip/a.jpg"]);
+    }
+
+    #[test]
+    fn finds_old_leaves_that_nothing_points_to() {
+        let mut image = Image::new(1024, 1);
+        let a = image.content(1, 5000);
+        let gone = tree(&[(30, "a.jpg", a)]);
+        // The ring keeps four checkpoints, so the first one is lost.
+        for xid in 3..8 {
+            let leaves = if xid == 3 { gone.clone() } else { tree(&[]) };
+            image.checkpoint(xid, &[State { name: "Main", flags: 1, leaves }]);
+        }
+        let (src, bag) = scanned(&image);
+        assert_eq!(bag.list(), vec!["deleted Trip/a.jpg"]);
+        assert_eq!(bytes(&src, &bag.files[0]), vec![1u8; 5000]);
+    }
+
+    #[test]
+    fn a_leaf_of_another_volume_does_not_mix_in() {
+        let mut image = Image::new(1024, 1);
+        let a = image.content(1, 5000);
+        let mut other = tree(&[(30, "a.jpg", a)]);
+        for (_, value) in other[0].iter_mut() {
+            // The folder with id 20 was created at another time.
+            value[16] ^= 0x55;
+        }
+        for xid in 3..8 {
+            let leaves = if xid == 3 { other.clone() } else { tree(&[(21, "b.jpg", 0)]) };
+            image.checkpoint(xid, &[State { name: "Main", flags: 1, leaves }]);
+        }
+        let (_, bag) = scanned(&image);
+        assert_eq!(bag.list(), vec!["live Trip/b.jpg", "deleted Older volume/Trip/a.jpg"]);
     }
 }
