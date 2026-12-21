@@ -6,6 +6,7 @@
 //! stops other sites, also those that point their name at 127.0.0.1.
 
 use crate::carve;
+use crate::carve_image;
 use crate::cli::{device_json, VERSION};
 use crate::content;
 use crate::disk::Source;
@@ -730,29 +731,19 @@ fn part(session: &Arc<Session>, file: &Arc<Found>, off: u64, len: u64, mime: &st
     out
 }
 
-/// Where a JPEG for the screen is inside a photo, as an offset and a length.
-fn preview(_ext: &str, _read: &dyn Fn(u64, &mut [u8]) -> usize, _size: u64) -> Option<(u64, u64)> {
-    None
-}
-
-/// The same for a small JPEG, about 160 pixels wide.
-fn thumbnail(_ext: &str, _read: &dyn Fn(u64, &mut [u8]) -> usize, _size: u64) -> Option<(u64, u64)> {
-    None
-}
-
 /// A picture of a photo that is good for `width` pixels, or for any size if that is 0.
 fn picture(session: &Arc<Session>, file: &Arc<Found>, width: u64) -> Reply {
     let read = |off: u64, buf: &mut [u8]| content::read(&*session.disk, file, off, buf);
     let (how, mime) = kind(&file.ext);
     if width > 0 && width <= 160 {
-        if let Some((off, len)) = thumbnail(&file.ext, &read, file.size) {
+        if let Some((off, len)) = carve_image::thumbnail(&file.ext, &read, file.size) {
             return part(session, file, off, len, "image/jpeg");
         }
     }
     if how == "image" && width > 0 {
         return part(session, file, 0, file.size, mime);
     }
-    if let Some((off, len)) = preview(&file.ext, &read, file.size) {
+    if let Some((off, len)) = carve_image::preview(&file.ext, &read, file.size) {
         return part(session, file, off, len, "image/jpeg");
     }
     if how == "photo" || how == "image" {
@@ -1390,6 +1381,8 @@ mod tests {
         f.size = 2000;
         assert_eq!(reason(&*open.session.disk, &f), "Only 100 B of its 2.0 KB could be found.");
         f.health = Health::Poor;
+        assert_eq!(reason(&*open.session.disk, &f), "Its space now has something else in it.");
+        f.ext = "dat".to_string();
         assert_eq!(reason(&*open.session.disk, &f), "Other files now use its space.");
     }
 
@@ -1489,7 +1482,7 @@ mod tests {
         assert!(v.get("ended").as_bool() && v.get("manifest").as_str().ends_with("recuva-manifest.json"));
         let folder = dir.join("From .._card");
         assert_eq!(v.get("to").as_str(), folder.to_string_lossy());
-        assert_eq!(std::fs::read(folder.join("Volume/DCIM/b.jpg")).unwrap(), vec![b'x'; 100]);
+        assert_eq!(std::fs::read(folder.join("Lost files/DCIM/b.jpg")).unwrap(), vec![b'x'; 100]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
