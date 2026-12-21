@@ -1,0 +1,165 @@
+//! MPEG transport streams (TS, M2TS), ISO 13818-1.
+
+use crate::carve::Carved;
+use crate::disk::{read_vec, Source};
+use crate::join::{follow, made, over, Rules, Step, Walk};
+use crate::kernel::{be16, u8_at};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+
+/// The size of a transport stream's packets, if one starts here: 188 bytes, or 192 if each has
+/// a time before it, as on Blu-ray discs and in AVCHD cameras.
+pub fn packets(b: &[u8]) -> Option<usize> {
+    if u8_at(b, 0) == 0x47 && u8_at(b, 188) == 0x47 && in_step(b, 0, 188) {
+        return Some(188);
+    }
+    if u8_at(b, 4) == 0x47 && u8_at(b, 196) == 0x47 && in_step(b, 4, 192) {
+        return Some(192);
+    }
+    None
+}
+
+/// Whether every packet that is in view has a header that fits.
+fn in_step(b: &[u8], from: usize, size: usize) -> bool {
+    let mut at = from;
+    let mut starts = 0;
+    while at + 4 <= b.len() {
+        if !packet(&b[at..at + 4]) {
+            return false;
+        }
+        starts += (b[at + 1] >> 6 & 1) as u32;
+        at += size;
+    }
+    starts > 0 && b.len() >= size * 8
+}
+
+/// Whether these four bytes can start a packet: in sync, no error, and with some content.
+fn packet(b: &[u8]) -> bool {
+    b[0] == 0x47 && b[1] & 0x80 == 0 && b[3] & 0x30 != 0
+}
+
+#[derive(Clone)]
+struct Packets {
+    at: u64,
+    size: u64,
+}
+
+impl Walk for Packets {
+    fn at(&self) -> u64 {
+        self.at
+    }
+    fn step(&mut self, w: &mut Window) -> Step {
+        let fits = self.at + self.size <= w.len() && packet(w.at(self.at + self.size - 188, 4));
+        if !fits {
+            return over(w, self.at);
+        }
+        if self.at % 4096 == 0 && self.at > 0 && self.restarts(w) {
+            return Step::End;
+        }
+        self.at += self.size;
+        Step::More
+    }
+    fn same(&self, w: &mut Window) -> bool {
+        self.at < LOOK as u64 * self.size || !self.restarts_at(w)
+    }
+}
+
+impl Packets {
+    /// Whether another file starts here, right after this one.
+    fn restarts(&self, w: &mut Window) -> bool {
+        first_table(w.at(self.at + self.size - 188, 4)) && self.at >= LOOK as u64 * self.size && self.restarts_at(w)
+    }
+
+    fn restarts_at(&self, w: &mut Window) -> bool {
+        let n = LOOK as u64 * self.size;
+        let before = w.tape.vec(self.at - n, n as usize);
+        let after = w.tape.vec(self.at, n as usize);
+        breaks(&before, &after, self.size as usize)
+    }
+}
+
+/// How many packets show whether two parts are one stream.
+const LOOK: usize = 64;
+
+/// Whether a packet has the program list or the service list, which files start with.
+fn first_table(b: &[u8]) -> bool {
+    packet(b) && matches!(be16(b, 1) & 0x5FFF, 0x4000 | 0x4011)
+}
+
+/// Whether the packets' counters start again. Each kind of packet has its own.
+fn breaks(before: &[u8], after: &[u8], size: usize) -> bool {
+    let mut last: Vec<(u16, u8)> = Vec::new();
+    for b in before.chunks_exact(size) {
+        let b = &b[size - 188..];
+        let kind = be16(b, 1) & 0x1FFF;
+        last.retain(|x| x.0 != kind);
+        last.push((kind, b[3] & 15));
+    }
+    let (mut fits, mut not) = (0u32, 0u32);
+    for b in after.chunks_exact(size) {
+        let b = &b[size - 188..];
+        let kind = be16(b, 1) & 0x1FFF;
+        if let Some(at) = last.iter().position(|x| x.0 == kind) {
+            let next = if b[3] & 0x10 != 0 { (last[at].1 + 1) & 15 } else { last[at].1 };
+            if b[3] & 15 == next {
+                fits += 1;
+            } else {
+                not += 1;
+            }
+            last.remove(at);
+        }
+    }
+    not > fits
+}
+
+pub fn carve_packets(src: &dyn Source, size: usize, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    // Every so often a packet in the middle of a stream starts at a sector.
+    let n = LOOK * size;
+    if off >= n as u64 {
+        let before = read_vec(src, off - n as u64, n);
+        let same = before.chunks_exact(size).all(|b| packet(&b[size - 188..]));
+        if same && !breaks(&before, &read_vec(src, off, n), size) {
+            return None;
+        }
+    }
+    let mut w = Window::new(Tape::new(src, off, end));
+    let mut walk = Packets { at: 0, size: size as u64 };
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 12 });
+    let ext = if size == 188 { "ts" } else { "m2ts" };
+    if walk.at < 40 * size as u64 { None } else { made(&w, walk.at, path, used, ext, String::new(), 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    fn on_disk(file: &[u8], at: usize, gap: usize) -> Memory {
+        let mut data = vec![0u8; 16384];
+        data.extend_from_slice(&file[..at]);
+        data.resize(16384 + at + gap, 0x20);
+        data.extend_from_slice(&file[at..]);
+        data.resize(data.len().next_multiple_of(4096) + 4096, 0);
+        Memory { data }
+    }
+
+    #[test]
+    fn transport_streams() {
+        for size in [188usize, 192] {
+            let mut file: Vec<u8> = Vec::new();
+            for i in 0..300u32 {
+                file.resize(file.len() + size - 188, 0x11);
+                file.extend_from_slice(&[0x47, if i % 10 == 0 { 0x40 } else { 0 }, 0x20, 0x10 | (i % 16) as u8]);
+                file.resize(file.len() + 184, 0x35);
+            }
+            let src = on_disk(&file, 16384, 12288);
+            assert_eq!(packets(&src.data[16384..20480]), Some(size));
+            let c = carve_packets(&src, size, 16384, src.size(), &Ranges::new()).unwrap();
+            assert_eq!(c.runs, vec![Run::new(16384, 16384), Run::new(45056, file.len() as u64 - 16384)]);
+            assert_eq!((c.size, c.health), (file.len() as u64, Health::Good));
+            // The same packets from the middle are not a file of their own.
+            assert!(carve_packets(&src, size, 16384 + 72 * size as u64, src.size(), &Ranges::new()).is_none());
+        }
+    }
+}

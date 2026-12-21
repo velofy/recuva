@@ -66,6 +66,7 @@ mod lzvn;
 mod model;
 mod moof;
 mod movie;
+mod mpeg;
 mod ntfs;
 mod ntfs_lost;
 #[cfg(test)]

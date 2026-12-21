@@ -128,6 +128,8 @@ mod model;
 mod moof;
 #[path = "../src/movie.rt"]
 mod movie;
+#[path = "../src/mpeg.rt"]
+mod mpeg;
 #[path = "../src/ntfs.rt"]
 mod ntfs;
 #[path = "../src/ntfs_lost.rt"]
