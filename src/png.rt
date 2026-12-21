@@ -4,12 +4,14 @@
 use crate::carve::Carved;
 use crate::crc32;
 use crate::disk::Source;
+use crate::inflate;
 use crate::join::{CLUSTER, align};
 use crate::kernel::be32;
 use crate::model::Health;
 use crate::ranges::Ranges;
 use crate::reel::Reel;
 use crate::tiff::{Taken, Tiff, copy};
+use std::collections::HashMap;
 
 pub const SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -170,6 +172,7 @@ fn join(reel: &mut Reel, at: usize) -> Option<usize> {
         _ => return None,
     };
     let start = align(reel.place(first), grid);
+    let mut far: Vec<(u64, Rest)> = Vec::new();
     let home = reel.place(0);
     let back = align(home.saturating_sub(BEHIND).max(grid), grid);
     for (from, len) in [(start, AHEAD), (back, home.saturating_sub(back))] {
@@ -205,18 +208,115 @@ fn join(reel: &mut Reel, at: usize) -> Option<usize> {
                     if !is_end && head(&disk, behind).is_none() {
                         continue;
                     }
-                    if let Some(at) = boundary(reel, c, next) {
-                        reel.splice(at, next - (c.last - at) as u64);
-                        if let Some(n) = chunk(reel, c.at) {
-                            return Some(n);
+                    match boundary(reel, c, next) {
+                        Ok(at) => {
+                            reel.splice(at, next - (c.last - at) as u64);
+                            if let Some(n) = chunk(reel, c.at) {
+                                return Some(n);
+                            }
                         }
+                        Err(rest) if far.len() < 6 => far.push((next, rest)),
+                        Err(_) => {}
                     }
                 }
             }
             place += WINDOW;
         }
     }
+    // Two cuts in one chunk: some encoders put the whole image in one.
+    let c = cut?;
+    for (next, rest) in far {
+        if let Some(n) = middle(reel, &c, next, &rest) {
+            return Some(n);
+        }
+    }
     None
+}
+
+/// The bytes behind a chunk's boundaries on the far side of its last cut.
+struct Rest {
+    /// The CRC from each boundary to the chunk's end.
+    crcs: Vec<u32>,
+    /// The CRC that the chunk has to have.
+    want: u32,
+}
+
+/// How far the piece between two cuts of a chunk is searched.
+const MIDDLE: usize = 4096;
+
+/// Finds the piece in the middle of a chunk with two cuts, where the last piece is known. For a
+/// piece at some distance, the CRC is a sum of one part that only the first cut decides and one
+/// that only the second does, so a table of the first parts finds the pair in one pass.
+fn middle(reel: &mut Reel, cut: &Cut, next: u64, rest: &Rest) -> Option<usize> {
+    let step = CLUSTER as usize;
+    let n = cut.fronts.len();
+    if n < 2 {
+        return None;
+    }
+    // Every CRC is moved to the first boundary, so that sums need no more products.
+    let mut back: Vec<u32> = Vec::with_capacity(n + 1);
+    let one = power(-(step as i64) * 8);
+    let mut p = ONE;
+    for _ in 0..n + 1 {
+        back.push(p);
+        p = times(p, one);
+    }
+    let whole = power(-((cut.crc_at - cut.first) as i64) * 8);
+    let fronts: Vec<u32> = cut.fronts.iter().zip(back.iter()).map(|(f, p)| times(*f, *p)).collect();
+    let rests: Vec<u32> = rest.crcs.iter().map(|r| times(*r ^ rest.want, whole)).collect();
+    // The CRC of each cluster that the piece can have.
+    let start = reel.place(cut.first);
+    let mut sums: Vec<u32> = Vec::new();
+    let mut disk = vec![0u8; WINDOW as usize];
+    while sums.len() < MIDDLE + n {
+        let from = start + (sums.len() * step) as u64;
+        if from >= reel.end {
+            break;
+        }
+        reel.src.read_at(from, &mut disk);
+        sums.extend(disk.chunks_exact(step).map(|c| crc32::update(0, c)));
+    }
+    let mut table: HashMap<u32, usize> = HashMap::new();
+    for shift in 1..sums.len().saturating_sub(n) {
+        table.clear();
+        let mut sum = 0u32;
+        for i in 0..n {
+            if let Some(first) = table.get(&(sum ^ rests[i])) {
+                let (one, two) = (cut.first + first * step, cut.first + i * step);
+                let old = reel.splice(one, start + ((first + shift) * step) as u64);
+                if reel.reach(two) {
+                    reel.splice(two, next - (cut.last - two) as u64);
+                    if let Some(len) = chunk(reel, cut.at) {
+                        if inflates(reel, cut.at) {
+                            return Some(len);
+                        }
+                    }
+                }
+                reel.put_back(old);
+            }
+            table.insert(fronts[i] ^ sum, i);
+            sum ^= times(sums[i + shift], back[i + 1]);
+        }
+    }
+    None
+}
+
+/// Whether the image data up to the chunk at `last` decodes. A CRC alone can fit by chance when
+/// millions of pairs are tried.
+fn inflates(reel: &Reel, last: usize) -> bool {
+    let b = &reel.buf;
+    let mut data: Vec<u8> = Vec::new();
+    let mut at = 8usize;
+    while at <= last {
+        let len = head(b, at).unwrap_or(0);
+        if &b[at + 4..at + 8] == b"IDAT" {
+            data.extend_from_slice(&b[at + 8..at + 8 + len]);
+        }
+        at += 12 + len;
+    }
+    // More image data may follow, and then there is no end to check.
+    let more = b.get(at + 4..at + 8) == Some(b"IDAT");
+    more || inflate::zlib(&data, 1 << 30).is_some()
 }
 
 /// The boundaries where a chunk with a readable head can be cut.
@@ -246,14 +346,15 @@ fn known_cut(reel: &mut Reel, at: usize) -> Option<Cut> {
 
 /// Finds the boundary where a chunk was cut, if the bytes behind the last boundary are at `next`.
 /// The CRC of a joined chunk follows from those of its two parts, so one pass over the bytes on
-/// the other side checks every boundary.
-fn boundary(reel: &Reel, cut: &Cut, next: u64) -> Option<usize> {
+/// the other side checks every boundary. If none fits, returns the CRCs of the other side.
+fn boundary(reel: &Reel, cut: &Cut, next: u64) -> Result<usize, Rest> {
     let step = CLUSTER as usize;
-    let from = next.checked_sub((cut.last - cut.first) as u64)?;
+    let from = next.saturating_sub((cut.last - cut.first) as u64);
     let mut other = vec![0u8; cut.crc_at + 4 - cut.first];
     reel.src.read_at(from, &mut other);
     let crc = be32(&other, cut.crc_at - cut.first);
-    let cluster = shift_of(step as u64);
+    let cluster = power(step as i64 * 8);
+    let mut crcs = vec![0u32; cut.fronts.len()];
     let mut i = cut.fronts.len();
     // The CRC of everything behind a boundary, and the shift by its length.
     let mut rest = 0u32;
@@ -264,12 +365,13 @@ fn boundary(reel: &Reel, cut: &Cut, next: u64) -> Option<usize> {
         let last = i + 1 == cut.fronts.len();
         let part = if last { &other[start..cut.crc_at - cut.first] } else { &other[start..start + step] };
         rest ^= times(shift, crc32::update(0, part));
-        shift = if last { shift_of(part.len() as u64) } else { times(shift, cluster) };
+        shift = if last { power(part.len() as i64 * 8) } else { times(shift, cluster) };
+        crcs[i] = rest;
         if times(shift, cut.fronts[i]) ^ rest == crc {
-            return Some(cut.first + start);
+            return Ok(cut.first + start);
         }
     }
-    None
+    Err(Rest { crcs, want: crc })
 }
 
 /// 1, as a polynomial with its lowest power in the highest bit, as the CRC has them.
@@ -288,17 +390,17 @@ fn times(a: u32, b: u32) -> u32 {
     sum
 }
 
-/// What a CRC has to be multiplied by when `n` more bytes follow.
-fn shift_of(n: u64) -> u32 {
+/// The power of x that a CRC is multiplied by when `n` more bits follow it, or fewer.
+fn power(n: i64) -> u32 {
+    // x has the order 2^32 - 1, since the polynomial is primitive.
+    let mut n = n.rem_euclid(u32::MAX as i64) as u64;
     let mut out = ONE;
-    // The power of 8, for one byte.
-    let mut power = ONE >> 8;
-    let mut n = n;
+    let mut square = ONE >> 1;
     while n > 0 {
         if n & 1 == 1 {
-            out = times(power, out);
+            out = times(square, out);
         }
-        power = times(power, power);
+        square = times(square, square);
         n >>= 1;
     }
     out
@@ -306,7 +408,7 @@ fn shift_of(n: u64) -> u32 {
 
 #[cfg(test)]
 pub mod tests {
-    use super::{SIGNATURE, detect, shift_of, times, walk};
+    use super::{ONE, SIGNATURE, detect, power, times, walk};
     use crate::crc32;
     use crate::disk::{Memory, Source};
     use crate::join::tests::{next, scatter};
@@ -340,8 +442,9 @@ pub mod tests {
     fn joins_crcs() {
         let b: Vec<u8> = (0..5000u32).map(|i| (i * i) as u8).collect();
         for n in [0usize, 1, 77, 4096, 5000] {
-            let whole = times(shift_of((5000 - n) as u64), crc32::update(0, &b[..n])) ^ crc32::update(0, &b[n..]);
+            let whole = times(power((5000 - n as i64) * 8), crc32::update(0, &b[..n])) ^ crc32::update(0, &b[n..]);
             assert_eq!(whole, crc32::update(0, &b));
+            assert_eq!(times(power(n as i64), power(-(n as i64))), ONE);
         }
     }
 
@@ -366,6 +469,34 @@ pub mod tests {
                 assert_eq!((found.end, reel.runs(found.end as u64)), (file.len(), runs));
                 assert_eq!(found.clock, "2024:06:01 12:30:05");
             }
+        }
+    }
+
+    #[test]
+    fn joins_two_cuts_in_one_chunk() {
+        // Stored DEFLATE blocks, so that the data is a real stream.
+        let mut x = 4u32;
+        let body: Vec<u8> = (0..150_000).map(|_| next(&mut x) as u8).collect();
+        let mut z = vec![0x78, 0x01];
+        for (i, part) in body.chunks(50_000).enumerate() {
+            z.push((i == 2) as u8);
+            z.extend((part.len() as u16).to_le_bytes());
+            z.extend((!(part.len() as u16)).to_le_bytes());
+            z.extend(part);
+        }
+        z.extend(crate::inflate::adler32(1, &body).to_be_bytes());
+        let mut file = png(1, 8, 0);
+        file.truncate(8 + 25 + 19);
+        put(&mut file, b"IDAT", &z);
+        put(&mut file, b"IEND", b"");
+        let noise: Vec<u8> = (0..60000).map(|_| next(&mut x) as u8).collect();
+        for cuts in [[1usize, 2], [7, 30], [35, 36]] {
+            let (src, runs) = scatter(&file, &cuts, &[&noise, &noise[8192..20480]]);
+            let used = Ranges::new();
+            let mut reel = Reel::new(&src, &used, 8192, src.size());
+            let found = walk(&mut reel);
+            assert!(found.whole, "{:?}", cuts);
+            assert_eq!((found.end, reel.runs(found.end as u64)), (file.len(), runs));
         }
     }
 
