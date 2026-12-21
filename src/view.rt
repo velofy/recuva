@@ -124,6 +124,8 @@ pub struct Index {
     ext_ids: HashMap<String, u32>,
     /// How many files that aren't live start in each part of the source.
     pub map: Vec<u32>,
+    /// The number and size of the files that aren't live, by group.
+    pub totals: [(u64, u64); 8],
     source: u64,
     pub picked: u64,
     pub picked_bytes: u64,
@@ -195,6 +197,7 @@ impl Index {
             exts: Vec::new(),
             ext_ids: HashMap::new(),
             map: vec![0u32; MAP],
+            totals: [(0, 0); 8],
             source: source.max(1),
             picked: 0,
             picked_bytes: 0,
@@ -214,7 +217,11 @@ impl Index {
                 self.folder(f.volume, &f.path, volumes)
             };
             let ext = self.ext(&f.ext);
+            let group = group_code(f.group());
             if f.origin != Origin::Live {
+                let sum = &mut self.totals[group as usize];
+                sum.0 += 1;
+                sum.1 = sum.1.saturating_add(f.size);
                 if let Some(run) = f.runs.iter().find(|r| !r.is_hole()) {
                     let at = (run.off as u128 * MAP as u128 / self.source as u128) as usize;
                     self.map[at.min(MAP - 1)] += 1;
@@ -226,7 +233,7 @@ impl Index {
                 time: f.modified,
                 folder,
                 ext,
-                group: group_code(f.group()),
+                group,
                 origin: origin_code(f.origin),
                 health: health_code(f.health),
                 picked: false,
@@ -619,6 +626,7 @@ mod tests {
         assert_eq!(x.path_of(x.folder_of(4)), ["Rebuilt from content", "JPG"]);
         assert_eq!(x.folder_of(2), 1);
         assert_eq!(x.map.iter().sum::<u32>(), 5);
+        assert_eq!((x.totals[0], x.totals[3]), ((3, 900), (1, 70)));
     }
 
     #[test]
