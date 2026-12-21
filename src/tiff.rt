@@ -159,6 +159,12 @@ impl<'a> Tiff<'a> {
         out
     }
 
+    /// Reads `n` 32-bit numbers from the start of this structure.
+    pub fn words(&self, n: usize) -> Vec<u64> {
+        let b = bytes(self.read, self.base, n * 4);
+        (0..n).map(|i| self.n32(&b, i * 4)).collect()
+    }
+
     pub fn number(&self, d: &Directory, tag: u16) -> Option<u64> {
         self.numbers(d.get(tag)?, 1).first().copied()
     }
