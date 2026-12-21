@@ -12,7 +12,14 @@ use crate::fat_table::Pieces;
 use crate::kernel::fit;
 use crate::model::{push_run, Found, Health, Run, Sink};
 use crate::ranges::Ranges;
+use std::cell::Cell;
 use std::collections::HashMap;
+
+/// How many older files `climb` tries for one file, how many in a row, and how often it
+/// checks the content for all files together.
+const TRIES: u32 = 256;
+const NEXT_TO: u32 = 64;
+const ALL_TRIES: u32 = 20_000;
 
 /// A deleted file that waits for its clusters.
 pub struct Lost {
@@ -44,7 +51,7 @@ pub fn settle(src: &dyn Source, grid: Grid, used: &Bits, live: Vec<Claim>, lost:
     for x in lost.iter().filter(|x| grid.has(x.start)) {
         old.push(Claim { start: x.start, len: grid.clusters(x.stored), born: x.born });
     }
-    let guess = Guess { src, grid, used, live: Claims::build(live), old: Claims::build(old) };
+    let guess = Guess { src, grid, used, live: Claims::build(live), old: Claims::build(old), tries: Cell::new(ALL_TRIES) };
     let mut order: Vec<usize> = (0..lost.len()).collect();
     order.sort_by(|a, b| lost[*b].written.cmp(&lost[*a].written));
     // The clusters of the files that were looked at, and those that are only guessed.
@@ -112,6 +119,16 @@ struct Guess<'a> {
     /// The clusters of live files and of folders, and where the deleted files start.
     live: Claims,
     old: Claims,
+    tries: Cell<u32>,
+}
+
+/// A way that `climb` found: what it goes around, its clusters, how far the content is
+/// right, and whether that is all of it.
+struct Step {
+    around: Vec<(u32, u64)>,
+    way: Pieces,
+    far: u64,
+    whole: bool,
 }
 
 impl<'a> Guess<'a> {
@@ -171,11 +188,94 @@ impl<'a> Guess<'a> {
                 return Placed { file: other, pieces: way.pieces.clone(), guessed: false };
             }
         }
-        first.jumped |= shown == Some(false);
+        if shown == Some(false) {
+            if let Some(placed) = self.climb(x, want) {
+                return placed;
+            }
+            first.jumped = true;
+        }
         if first.jumped {
             file.health = Health::Partial;
         }
         Placed { file, pieces: first.pieces, guessed: first.jumped }
+    }
+
+    /// Finds a way around older files when only some of them were still there.
+    ///
+    /// The content says how far a way is right. So the last older file before that point is
+    /// gone around, with those right behind it, until the content is right for longer. If
+    /// it never is, the older file before that one is tried.
+    fn climb(&self, x: &Lost, want: u32) -> Option<Placed> {
+        // The first clusters of the files to go around, and of those that were tried, with
+        // the offsets that they have in the file.
+        let mut around: Vec<(u32, u64)> = Vec::new();
+        let mut tried: Vec<(u32, u64)> = Vec::new();
+        let mut way = self.through(x, want, &around);
+        let (mut far, _) = reach(self.src, &self.with(x, &way))?;
+        for _ in 0..TRIES {
+            let met = self.met(x, &way);
+            let next = *met.iter().rev().find(|m| m.1 <= far && !tried.iter().any(|t| t.0 == m.0))?;
+            tried.push(next);
+            let mut other = around.clone();
+            other.retain(|a| a.1 < next.1);
+            let Some(better) = self.pass(x, want, other, next, far) else { continue };
+            tried.retain(|t| t.1 <= next.1);
+            (around, way, far) = (better.around, better.way, better.far);
+            if better.whole {
+                // Nothing may be left to decide behind the end of what was checked.
+                if self.met(x, &way).iter().any(|m| m.1 >= far) {
+                    return None;
+                }
+                let mut file = self.with(x, &way);
+                file.health = Health::Good;
+                return Some(Placed { file, pieces: way, guessed: false });
+            }
+        }
+        None
+    }
+
+    /// Goes around the older file `next` and those behind it, until the content is right
+    /// for longer than `far`.
+    fn pass(&self, x: &Lost, want: u32, mut around: Vec<(u32, u64)>, next: (u32, u64), far: u64) -> Option<Step> {
+        let mut next = next;
+        for _ in 0..NEXT_TO {
+            if self.tries.get() == 0 {
+                return None;
+            }
+            self.tries.set(self.tries.get() - 1);
+            around.push(next);
+            let way = self.through(x, want, &around);
+            let (now, whole) = reach(self.src, &self.with(x, &way))?;
+            if now > far {
+                return Some(Step { around, way, far: now, whole });
+            }
+            next = self.met(x, &way).into_iter().find(|m| m.1 == next.1)?;
+        }
+        None
+    }
+
+    /// The clusters of a file that goes around some of the older ones.
+    fn through(&self, x: &Lost, want: u32, around: &[(u32, u64)]) -> Pieces {
+        let mut there = |from: u32, to: u32| {
+            self.old.starts(from, to).iter().find(|c| around.iter().any(|a| a.0 == c.start)).copied()
+        };
+        infer(x.start, want, x.written, self.used, &self.live, &mut there).pieces
+    }
+
+    /// The older files that start in a file's clusters, with their offsets in it.
+    fn met(&self, x: &Lost, pieces: &Pieces) -> Vec<(u32, u64)> {
+        let mut out: Vec<(u32, u64)> = Vec::new();
+        let mut before = 0u64;
+        for (start, len) in pieces.iter() {
+            for c in self.old.starts(*start, start.saturating_add(*len)) {
+                if c.born < x.born && out.last().is_none_or(|o| o.0 != c.start) {
+                    let at = before.saturating_add((c.start - start) as u64);
+                    out.push((c.start, at.saturating_mul(self.grid.cluster)));
+                }
+            }
+            before = before.saturating_add(*len as u64);
+        }
+        out
     }
 
     /// The offset in a file of its last piece.
