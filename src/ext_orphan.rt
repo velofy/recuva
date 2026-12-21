@@ -23,7 +23,8 @@ pub fn sniff(b: &[u8]) -> bool {
         let len = le16(b, 16);
         return entries > 0 && entries <= max && (83..5461).contains(&max) && le16(b, 6) == 0 && le32(b, 12) == 0 && len > 0;
     }
-    // Pointers mostly count up. After the last one, the block is zero.
+    // Pointers mostly count up, those to other tables with small gaps. After the last one, the
+    // block is zero.
     let mut last = le32(b, 0);
     if last < 13 {
         return false;
@@ -35,7 +36,7 @@ pub fn sniff(b: &[u8]) -> bool {
         if p == 0 {
             return (i + 1..128).all(|k| le32(b, k * 4) == 0);
         }
-        if p != last.wrapping_add(1) {
+        if p <= last || p - last > 64 {
             jumps += 1;
             if jumps * 4 > i + 3 || p < 13 {
                 return false;
@@ -74,6 +75,8 @@ struct Search<'a> {
     tables: HashMap<u64, Vec<u64>>,
     /// The trees with more than one level, by the first block of their content.
     trees: HashMap<u64, u64>,
+    /// The last pointer of each table.
+    ends: HashSet<u64>,
 }
 
 impl<'a> Search<'a> {
@@ -134,17 +137,22 @@ impl<'a> Search<'a> {
         if !self.fs.holds(start, 12) || (start..after).any(|b| self.tables.contains_key(&b)) {
             return None;
         }
+        // If another table leads up to this one's first block, its file is the one that goes on.
+        if self.ends.contains(&(after - 1)) {
+            return None;
+        }
         let mut out: Vec<u64> = (start..after).collect();
         let mut seen: HashSet<u64> = HashSet::new();
         let mut full = self.walk(block, 1, &mut out, &mut seen)?;
-        let mut last = block;
         for height in 2..4usize {
             if !full {
                 return Some((out, true));
             }
-            // The next tree was allocated right after this one, or after its content.
+            // The next tree was allocated right after a table of this one, or after its content.
             let end = out[out.len() - 1];
-            let next = [end + 1, last + 1].into_iter().find(|b| self.height(*b) == height);
+            let mut near: Vec<u64> = seen.iter().map(|b| b + 1).filter(|b| self.height(*b) == height).collect();
+            near.sort();
+            let next = if self.height(end + 1) == height { Some(end + 1) } else { near.first().copied() };
             let next = match next.or_else(|| self.trees.get(&(end + 1)).copied()) {
                 Some(next) if self.height(next) == height => next,
                 _ => break,
@@ -159,7 +167,6 @@ impl<'a> Search<'a> {
                     return Some((out, false));
                 }
             }
-            last = *seen.iter().max().unwrap_or(&next);
         }
         Some((out, false))
     }
@@ -170,7 +177,7 @@ impl<'a> Search<'a> {
 pub fn harvest(fs: &Fs, now: Option<&Fs>, hints: &Hints, sink: &mut dyn Sink) {
     let here = now.unwrap_or(fs);
     let mut reuse = Reuse::new();
-    let mut search = Search { fs, tables: HashMap::new(), trees: HashMap::new() };
+    let mut search = Search { fs, tables: HashMap::new(), trees: HashMap::new(), ends: HashSet::new() };
     let mut leaves: Vec<u64> = Vec::new();
     // The hints are in order. What follows a descriptor of a journal is a copy.
     let mut header = 0u64;
@@ -189,6 +196,7 @@ pub fn harvest(fs: &Fs, now: Option<&Fs>, hints: &Hints, sink: &mut dyn Sink) {
         let block = from / fs.sb.block;
         match pointers(fs, block) {
             Some(all) => {
+                search.ends.insert(all[all.len() - 1]);
                 search.tables.insert(block, all);
             }
             None => leaves.push(block),
@@ -214,7 +222,9 @@ pub fn harvest(fs: &Fs, now: Option<&Fs>, hints: &Hints, sink: &mut dyn Sink) {
             continue;
         }
         if let Some((all, whole)) = search.file(block) {
-            let sure = search.tables[&block].len() > 1;
+            // A file that starts in pieces has its first 12 blocks somewhere else.
+            let first = &search.tables[&block];
+            let sure = first.len() > 1 && first.iter().take(3).zip(first.iter().skip(1)).all(|(a, b)| a + 1 == *b);
             let mut runs: Vec<Run> = Vec::new();
             for b in all {
                 push_run(&mut runs, Run::new(fs.at(b), fs.sb.block));
@@ -346,6 +356,7 @@ mod tests {
             b
         };
         assert!(sniff(&sector(&[100, 101, 102])) && sniff(&sector(&[100])));
+        assert!(sniff(&sector(&[100, 103, 105, 107])));
         assert!(!sniff(&sector(&[1, 2, 3])) && !sniff(&sector(&[100, 7000, 30, 900])));
         assert!(!sniff(&sector(&[100, 101, 0, 5])));
         assert!(!sniff(&[0x55u8; 4096]));
