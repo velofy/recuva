@@ -200,8 +200,8 @@ mod seam;
 mod sha256;
 #[path = "../src/text.rt"]
 mod text;
-#[path = "../src/tiff.rt"]
-mod tiff;
+#[path = "../src/view.rt"]
+mod view;
 #[path = "../src/volume.rt"]
 mod volume;
 

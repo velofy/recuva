@@ -99,7 +99,7 @@ mod scan;
 mod seam;
 mod sha256;
 mod text;
-mod tiff;
+mod view;
 mod volume;
 
 fn main() {
