@@ -42,6 +42,7 @@ const THUMBS: &str = include_str!("ui/thumbs.js");
 const VIEWER: &str = include_str!("ui/viewer.js");
 const ZIP: &str = include_str!("ui/zip.js");
 const LOGO: &str = include_str!("ui/logo.svg");
+const LOGO_DARK: &str = include_str!("ui/logo-dark.svg");
 
 /// The page runs its own scripts and styles only, and loads nothing from the network.
 const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
@@ -1049,6 +1050,7 @@ impl App {
             }
             "/app.css" => asset("text/css; charset=utf-8", STYLE),
             "/logo.svg" => asset("image/svg+xml", LOGO),
+            "/logo-dark.svg" => asset("image/svg+xml", LOGO_DARK),
             other => match script(other) {
                 Some(text) => asset("text/javascript; charset=utf-8", text),
                 None => Reply::error(404, "There is nothing here."),

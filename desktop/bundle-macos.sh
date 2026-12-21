@@ -35,8 +35,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 build "$root" recuva
 build "$root/desktop" recuva-desktop
 
-# The logo on the rounded square that Mac icons have, at each size that macOS asks for.
-swift desktop/icon.swift src/ui/logo.svg "$work/icon.iconset"
+# The icon at each size that macOS asks for.
+swift desktop/icon.swift desktop/icon.svg "$work/icon.iconset"
 iconutil -c icns "$work/icon.iconset" -o "$app/Contents/Resources/Recuva.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
