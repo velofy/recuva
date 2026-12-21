@@ -26,6 +26,12 @@ pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) ->
     }
 }
 
+/// The offset and length of the small copy of the picture in a photo's EXIF data, to show
+/// many photos fast. `read` reads the file, and `size` is its length.
+pub fn thumbnail(ext: &str, read: &dyn Fn(u64, &mut [u8]) -> usize, size: u64) -> Option<(u64, u64)> {
+    if matches!(ext, "jpg" | "jpeg" | "jpe") { photo::thumbnail(read, size) } else { None }
+}
+
 /// Whether a head fits an extension. A picture with another picture's extension still
 /// opens, so any known picture fits all of them.
 pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
