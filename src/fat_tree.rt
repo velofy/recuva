@@ -1,5 +1,6 @@
 //! The folders of a FAT volume, and the files in them.
 
+use crate::carve;
 use crate::disk::{read_vec, Source};
 use crate::fat_boot::Geometry;
 use crate::fat_dir::{self, Entry};
@@ -252,6 +253,7 @@ impl<'a> Tree<'a> {
     pub fn deleted(&mut self, sink: &mut dyn Sink) {
         let gone = self.deleted_folders(sink);
         let live = Claims::build(std::mem::take(&mut self.claims));
+        let old = Claims::build(self.starts(&gone));
         let mut order: Vec<usize> = (0..gone.len()).collect();
         order.sort_by(|a, b| gone[*b].entry.written().cmp(&gone[*a].entry.written()));
         let mut taken = Bits::new(self.g.count);
@@ -269,7 +271,7 @@ impl<'a> Tree<'a> {
             if e.size == 0 || !self.g.has(e.cluster) {
                 continue;
             }
-            let (mut file, pieces) = self.deleted_file(&gone[i], &live);
+            let (mut file, pieces) = self.deleted_file(&gone[i], &live, &old);
             let me = (e.size, e.written());
             match firsts.get(&e.cluster) {
                 Some(other) if *other == me => {}
@@ -291,12 +293,44 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn deleted_file(&self, old: &Gone, live: &Claims) -> (Found, Pieces) {
+    /// Where the deleted files start.
+    fn starts(&self, gone: &[Gone]) -> Vec<Claim> {
+        let mut out = Vec::new();
+        for old in gone.iter() {
+            let e = &old.entry;
+            if e.size > 0 && self.g.has(e.cluster) {
+                out.push(Claim { start: e.cluster, len: self.g.clusters(e.size as u64), born: e.born });
+            }
+        }
+        out
+    }
+
+    /// Whether a known kind of file starts at a cluster.
+    fn begins(&self, cluster: u32) -> bool {
+        let head = read_vec(self.src, self.g.offset(cluster), 4096);
+        carve::detect(&head).is_some()
+    }
+
+    fn deleted_file(&self, old: &Gone, live: &Claims, others: &Claims) -> (Found, Pieces) {
         let e = &old.entry;
         let mut file = Found::new(e.name.clone(), old.path.clone(), e.size as u64, self.g.kind, Origin::Deleted);
         file.created = e.created;
         file.modified = e.modified;
-        let layout = infer(e.cluster, self.g.clusters(file.size), e.written(), &self.used, live);
+        // An older file was in the way if its content is still there.
+        let mut looks = 0u32;
+        let mut there = |from: u32, to: u32| {
+            for c in others.starts(from, to) {
+                looks += 1;
+                if looks > 256 {
+                    return None;
+                }
+                if c.born < e.born && self.begins(c.start) {
+                    return Some(*c);
+                }
+            }
+            None
+        };
+        let layout = infer(e.cluster, self.g.clusters(file.size), e.written(), &self.used, live, &mut there);
         file.runs = self.runs(&layout.pieces, file.size);
         if self.used.get(e.cluster) {
             file.health = Health::Poor;
