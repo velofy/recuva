@@ -1,6 +1,9 @@
 //! Where an NTFS volume keeps its records: the boot sector and the master file table.
 
-use crate::kernel::{le16, le32, le64, u8_at};
+use crate::disk::{read_vec, Source};
+use crate::kernel::{fit, le16, le32, le64, u8_at};
+use crate::model::{push_run, Run};
+use crate::ntfs_record::{self as record, Record, Stream, DATA};
 
 /// What a boot sector says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,6 +81,152 @@ pub fn boot(b: &[u8], base: u64) -> Option<Boot> {
     Some(Boot { base, sector, cluster, record: record as usize, sectors, mft, mirror })
 }
 
+/// Runs in bytes, to read them as one piece.
+#[derive(Clone, Debug)]
+pub struct Map {
+    pub runs: Vec<Run>,
+    /// Where each run ends in the content.
+    ends: Vec<u64>,
+}
+
+impl Map {
+    pub fn new(runs: Vec<Run>) -> Map {
+        let mut ends = Vec::with_capacity(runs.len());
+        let mut end = 0u64;
+        for run in runs.iter() {
+            end = end.saturating_add(run.len);
+            ends.push(end);
+        }
+        Map { runs, ends }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.ends.last().copied().unwrap_or(0)
+    }
+
+    /// The run that has a byte of the content, and how far into the run that is.
+    fn find(&self, off: u64) -> Option<(usize, u64)> {
+        let i = self.ends.partition_point(|end| *end <= off);
+        let run = self.runs.get(i)?;
+        Some((i, off - (self.ends[i] - run.len)))
+    }
+
+    /// Where a byte of the content is on the source.
+    pub fn place(&self, off: u64) -> Option<u64> {
+        let (i, skip) = self.find(off)?;
+        if self.runs[i].is_hole() { None } else { Some(self.runs[i].off.saturating_add(skip)) }
+    }
+
+    /// Reads at an offset of the content. Holes and what is past the end become zeros.
+    pub fn read(&self, src: &dyn Source, off: u64, buf: &mut [u8]) {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let (i, skip) = match self.find(off.saturating_add(done as u64)) {
+                Some(found) => found,
+                None => break,
+            };
+            let run = self.runs[i];
+            let n = fit(skip, (buf.len() - done) as u64, run.len) as usize;
+            if n == 0 {
+                break;
+            }
+            let part = &mut buf[done..done + n];
+            if run.is_hole() {
+                for x in part.iter_mut() {
+                    *x = 0;
+                }
+            } else {
+                src.read_at(run.off.saturating_add(skip), part);
+            }
+            done += n;
+        }
+        for x in buf[done..].iter_mut() {
+            *x = 0;
+        }
+    }
+}
+
+/// Turns runs in clusters into runs in bytes on the source. A run that isn't all inside the
+/// volume becomes a hole, and the second result says so.
+pub fn place_runs(boot: &Boot, runs: &[Run]) -> (Vec<Run>, bool) {
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+    let clusters = boot.bytes() / boot.cluster;
+    let mut sound = true;
+    for run in runs.iter() {
+        let len = run.len.saturating_mul(boot.cluster);
+        if run.is_hole() {
+            push_run(&mut out, Run::hole(len));
+        } else if run.len <= clusters && run.off <= clusters - run.len {
+            push_run(&mut out, Run::new(boot.place(run.off), len));
+        } else {
+            push_run(&mut out, Run::hole(len));
+            sound = false;
+        }
+    }
+    (out, sound)
+}
+
+/// The main content of a record: its first unnamed `$DATA` part.
+pub fn main_stream(r: &Record) -> Option<&Stream> {
+    r.streams.iter().find(|s| s.kind == DATA && s.name.is_empty())
+}
+
+/// A volume's master file table.
+#[derive(Clone, Debug)]
+pub struct Mft {
+    pub boot: Boot,
+    pub map: Map,
+    /// How many records it has.
+    pub count: u64,
+    /// When the volume was formatted, in Unix seconds, or 0.
+    pub made: i64,
+}
+
+impl Mft {
+    /// Finds a volume's file table through the table's record of itself, or through the copy
+    /// of that record in the middle of the volume.
+    pub fn open(src: &dyn Source, boot: &Boot) -> Option<Mft> {
+        for lcn in [boot.mft, boot.mirror] {
+            let mut b = read_vec(src, boot.place(lcn), boot.record);
+            if let Some(r) = record::parse(&mut b, boot.place(lcn)) {
+                if let Some(mft) = Mft::from_record(boot, &r) {
+                    return Some(mft);
+                }
+            }
+        }
+        None
+    }
+
+    fn from_record(boot: &Boot, r: &Record) -> Option<Mft> {
+        let own = main_stream(r)?;
+        let first = own.runs.first()?;
+        if own.resident || own.vcn != 0 || first.off != boot.mft || !r.names.iter().any(|n| n.text == "$MFT") {
+            return None;
+        }
+        let (runs, _) = place_runs(boot, &own.runs);
+        let map = Map::new(runs);
+        let size = if own.size == 0 { map.len() } else { own.size.min(map.len()) };
+        Some(Mft { boot: *boot, map, count: size / boot.record as u64, made: r.created })
+    }
+
+    /// Reads one record.
+    pub fn record(&self, src: &dyn Source, number: u64) -> Option<Record> {
+        let off = number.checked_mul(self.boot.record as u64)?;
+        let at = self.map.place(off)?;
+        let mut b = vec![0u8; self.boot.record];
+        self.map.read(src, off, &mut b);
+        own(record::parse(&mut b, at)?, number)
+    }
+}
+
+/// Checks that a record is the one that belongs in its place.
+fn own(mut r: Record, number: u64) -> Option<Record> {
+    if r.number == u64::MAX {
+        r.number = number;
+    }
+    if r.number == number { Some(r) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +268,41 @@ mod tests {
                 boot(&b, u64::MAX);
             }
         }
+    }
+
+    #[test]
+    fn mapped_reads() {
+        let src = crate::disk::Memory { data: (0..200u8).collect() };
+        let map = Map::new(vec![Run::new(100, 10), Run::hole(5), Run::new(0, 10)]);
+        let mut b = [9u8; 30];
+        map.read(&src, 8, &mut b);
+        assert_eq!(&b[..19], &[108, 109, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0]);
+        assert_eq!((map.place(9), map.place(10), map.place(15), map.place(25)), (Some(109), None, Some(0), None));
+        map.read(&src, u64::MAX, &mut b);
+        assert_eq!(b, [0u8; 30]);
+        // A run with a length of nothing can't be a loop without an end.
+        Map::new(vec![Run::new(5, 0), Run::new(u64::MAX - 1, u64::MAX)]).read(&src, 0, &mut b);
+    }
+
+    #[test]
+    fn opens_through_the_mirror() {
+        let mut v = make::Disk::small();
+        v.system("Photos");
+        let at = v.boot;
+        let src = v.source();
+        let mft = Mft::open(&src, &at).unwrap();
+        assert_eq!((mft.count, mft.made), (64, make::MADE));
+        assert_eq!(mft.record(&src, 5).unwrap().names[0].text, ".");
+        assert!(mft.record(&src, 64).is_none());
+
+        for x in v.data[at.place(at.mft) as usize..][..1024].iter_mut() {
+            *x = 0xE5;
+        }
+        let src = v.source();
+        assert_eq!(Mft::open(&src, &at).unwrap().count, 64);
+        for x in v.data[at.place(at.mirror) as usize..][..1024].iter_mut() {
+            *x = 0;
+        }
+        assert!(Mft::open(&v.source(), &at).is_none());
     }
 }
