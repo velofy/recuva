@@ -213,6 +213,10 @@ impl Walk for Packs {
         self.at += len;
         Step::More
     }
+    /// Another recording can have a pack with a time just after this one's last.
+    fn certain(&self) -> bool {
+        false
+    }
     fn same(&self, w: &mut Window) -> bool {
         // There is a time at least every 0.7 s.
         let soon = 63_000;
@@ -281,6 +285,35 @@ mod tests {
             // The same packets from the middle are not a file of their own.
             assert!(carve_packets(&src, size, 16384 + 72 * size as u64, src.size(), &Ranges::new()).is_none());
         }
+    }
+
+    #[test]
+    fn two_recordings_stay_apart() {
+        // Packs of 2048 bytes, a hundredth of a second apart. The second file is longer.
+        let file = |count: u64| -> Vec<u8> {
+            let mut out: Vec<u8> = Vec::new();
+            for i in 0..count {
+                let t = i * 900;
+                let x = 1u32 << 30 | ((t >> 15 & 0x7FFF) << 11) as u32 | 1 << 26 | 1 << 10 | (t >> 5 & 0x3FF) as u32;
+                out.extend_from_slice(&[0, 0, 1, 0xBA]);
+                out.extend_from_slice(&x.to_be_bytes());
+                out.extend_from_slice(&[(t << 3) as u8 | 4, 1, 0, 0, 3, 0xF8]);
+                if i == 0 {
+                    out.extend_from_slice(&[0, 0, 1, 0xBB, 0, 6, 0x80, 0, 1, 4, 0xE1, 0x7F]);
+                }
+                let left = 2048 - out.len() % 2048 - 6;
+                out.extend_from_slice(&[0, 0, 1, 0xE0, (left >> 8) as u8, left as u8]);
+                out.resize(out.len() + left, 0x77);
+            }
+            out
+        };
+        let mut data = file(30);
+        let size = data.len() as u64;
+        data.resize(data.len() + 4096, 0x20);
+        data.extend(file(90));
+        let src = Memory { data };
+        let c = carve_program(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((c.size, c.runs.len(), c.health), (size, 1, Health::Partial));
     }
 
     #[test]

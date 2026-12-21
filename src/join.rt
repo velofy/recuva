@@ -38,6 +38,10 @@ pub trait Walk: Clone {
     fn same(&self, _w: &mut Window) -> bool {
         true
     }
+    /// Whether `same` proves it. If not, a file that could have ended is left as it is.
+    fn certain(&self) -> bool {
+        true
+    }
     /// About how many bytes it takes to check the elements up to `to`.
     fn cost(&self, to: u64) -> u64 {
         to - self.at()
@@ -108,6 +112,12 @@ pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
                 Some(found) => found,
                 None => next_piece(w, &from, &to, torn, rules),
             };
+            if next.is_some() && step == Step::Maybe && !here.certain() {
+                path.whole = true;
+                path.guessed = true;
+                *walk = here;
+                return path;
+            }
             if let Some((tape, sure)) = next.map(|next| cut_out(w, &next, rules)) {
                 w.set(tape);
                 path.joins += 1;
