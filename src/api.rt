@@ -11,7 +11,7 @@ use crate::json;
 use crate::platform;
 use crate::scan::{self, Session, Stage};
 use crate::model::Found;
-use crate::view::{Index, Query, Sort, View, GROUPS, HEALTHS, ORIGINS};
+use crate::view::{natural, Index, Query, Sort, View, GROUPS, HEALTHS, ORIGINS};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -138,6 +138,11 @@ impl Open {
                 let view = index.view(&query(r), self.session.finished());
                 let find = r.arg("find").parse::<u32>().ok();
                 Reply::json(page(&index, &view, r.num("from"), r.num("rows"), find))
+            }
+            "tree" => {
+                let mut index = self.index();
+                let view = index.view(&query(r), self.session.finished());
+                Reply::json(tree(&index, &view, r.arg("open")))
             }
             _ => Reply::error(404, "There is no such request."),
         }
@@ -338,6 +343,46 @@ fn page(index: &Index, view: &View, from: u64, rows: u64, find: Option<u32>) -> 
         row(&mut out, &index.files[*id as usize], index.is_picked(*id));
     }
     out.push_str("]}");
+    out
+}
+
+/// The most folders that one folder shows.
+const BRANCHES: usize = 1000;
+
+/// The folders inside each of the folders `open`, with how many files of the view they have.
+fn tree(index: &Index, view: &View, open: &str) -> String {
+    let mut out = String::from("{");
+    for text in open.split(',') {
+        let id = match text.parse::<u32>() {
+            Ok(n) if (n as usize) < index.folders.len() => n,
+            _ => continue,
+        };
+        // The index can be newer than the view, and have more folders.
+        let count = |n: u32| view.folders.get(n as usize).copied().unwrap_or(0);
+        let mut inside: Vec<(Vec<u8>, u32)> = Vec::new();
+        for c in index.folders[id as usize].children.iter() {
+            if count(*c) > 0 {
+                inside.push((natural(&index.folders[*c as usize].name), *c));
+            }
+        }
+        if id != 0 {
+            inside.sort();
+        }
+        json::key(&mut out, text);
+        out.push('[');
+        for (i, (_, c)) in inside.iter().take(BRANCHES).enumerate() {
+            let f = &index.folders[*c as usize];
+            out.push_str(if i > 0 { ",{" } else { "{" });
+            json::put_num(&mut out, "id", *c as u64);
+            json::put_str(&mut out, "name", &f.name);
+            json::put_str(&mut out, "place", f.place.name());
+            json::put_num(&mut out, "count", count(*c));
+            json::put_bool(&mut out, "more", f.children.iter().any(|x| count(*x) > 0));
+            out.push('}');
+        }
+        out.push(']');
+    }
+    out.push('}');
     out
 }
 
@@ -706,5 +751,14 @@ mod tests {
         assert_eq!((v.get("total").as_u64(), v.get("bytes").as_u64()), (2, 201));
         assert_eq!(v.get("groups").get("code").as_u64(), 1);
         assert_eq!(open.ask("nothing", &with(&[])).status, 404);
+    }
+
+    #[test]
+    fn a_tree() {
+        let open = found();
+        let got = text(&open.ask("tree", &with(&[("open", "0,1,2,77,x"), ("group", "image")])));
+        let want = "{\"0\":[{\"id\":1,\"name\":\"CARD\",\"place\":\"volume\",\"count\":2,\"more\":true}],\"1\":[{\"id\":2,\"name\":\"DCIM\",\"place\":\"folder\",\"count\":2,\"more\":false}],\"2\":[]}";
+        assert_eq!(got, want);
+        assert_eq!(text(&open.ask("tree", &with(&[("open", "0"), ("group", "video")]))), "{\"0\":[]}");
     }
 }

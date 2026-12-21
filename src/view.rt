@@ -35,6 +35,17 @@ pub enum Place {
     Folder,
 }
 
+impl Place {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Place::Top => "top",
+            Place::Volume => "volume",
+            Place::Rebuilt => "rebuilt",
+            Place::Folder => "folder",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Folder {
     pub name: String,
