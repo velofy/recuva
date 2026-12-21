@@ -2,7 +2,7 @@
 
 use crate::disk::{read_vec, Source};
 use crate::ext_fs::{Fs, View};
-use crate::ext_jbd::Log;
+use crate::ext_jbd::{self, Log};
 use crate::ext_lost;
 use crate::ext_map::Budget;
 use crate::ext_old::Old;
@@ -21,8 +21,13 @@ pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
     if fat_boot(&read_vec(src, base, 512)) {
         return None;
     }
-    if let Some(sb) = Super::parse(&read_vec(src, base.saturating_add(1024), 1024)) {
-        return Some(volume(&sb, sb.base(base.saturating_add(1024))?));
+    let off = base.saturating_add(1024);
+    if let Some(sb) = Super::parse(&read_vec(src, off, 1024)) {
+        // The journal keeps copies of the first superblock. No volume starts at those.
+        if sb.group == 0 && ext_jbd::is_copy(src, off - 1024 % sb.block, sb.block) {
+            return None;
+        }
+        return Some(volume(&sb, sb.base(off)?));
     }
     let sb = ext_sb::backup(src, base, len)?;
     Some(volume(&sb, base))
@@ -48,7 +53,13 @@ fn volume(sb: &Super, base: u64) -> Volume {
 /// Reports every live and deleted file that the volume's own records describe.
 pub fn scan(src: &dyn Source, vol: &Volume, sink: &mut dyn Sink) {
     if let Some(fs) = Fs::open(src, vol.base, vol.len) {
-        survey(fs, sink);
+        // If no table lists the volume and its first superblock is gone, another may be over it.
+        let first = Super::parse(&read_vec(src, vol.base.saturating_add(1024), 1024));
+        if vol.lost && first.is_none() {
+            survey(Fs::with(src, vol.base, fs.sb.clone(), View::Old), sink);
+        } else {
+            survey(fs, sink);
+        }
     }
 }
 
@@ -71,6 +82,9 @@ pub fn survey(mut fs: Fs, sink: &mut dyn Sink) {
 pub fn sniff(sector: &[u8]) -> Option<Hint> {
     if u8_at(sector, 56) == 0x53 && u8_at(sector, 57) == 0xEF && Super::parse(sector).is_some() {
         return Some(Hint::ExtSuper);
+    }
+    if u8_at(sector, 0) == 0xC0 && u8_at(sector, 1) == 0x3B && ext_jbd::sniff(sector) {
+        return Some(Hint::ExtJournal);
     }
     None
 }

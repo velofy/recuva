@@ -3,6 +3,7 @@
 use crate::disk::{read_vec, Source};
 use crate::ext;
 use crate::ext_fs::{Fs, View};
+use crate::ext_jbd::{self, Head};
 use crate::ext_old::Reuse;
 use crate::ext_sb::Super;
 use crate::model::{Found, FsKind, Health, Hint, Hints, Origin, Sink, Volume};
@@ -68,24 +69,80 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
     }
 }
 
+/// One volume that left superblocks, and the places where it may have started.
+struct Trace {
+    sb: Super,
+    /// A start, how much speaks for it, and the superblock that says so.
+    places: Vec<(u64, u32, Super)>,
+}
+
+impl Trace {
+    fn add(&mut self, base: u64, weight: u32, sb: &Super) {
+        match self.places.iter_mut().find(|p| p.0 == base) {
+            Some(p) => p.1 += weight,
+            None => self.places.push((base, weight, sb.clone())),
+        }
+    }
+}
+
 /// The volumes that left a superblock, and aren't one that a scan has read.
+///
+/// The backups say where the volume started. So does the journal: every copy of the
+/// superblock, also one inside the journal, knows the journal's first block.
 fn older<'a>(src: &'a dyn Source, hints: &Hints, known: &[Fs], sink: &dyn Sink) -> Vec<Fs<'a>> {
-    let mut out: Vec<Fs<'a>> = Vec::new();
+    let mut traces: Vec<Trace> = Vec::new();
+    let mut journals: Vec<u64> = Vec::new();
     for (hint, off) in hints.iter() {
-        if *hint != Hint::ExtSuper || sink.in_use(*off) || out.len() >= MOST {
+        if sink.in_use(*off) {
+            continue;
+        }
+        if *hint == Hint::ExtJournal && journals.len() < 4096 && Head::parse(&read_vec(src, *off, 1024)).is_some() {
+            journals.push(*off);
+        }
+        if *hint != Hint::ExtSuper {
             continue;
         }
         let sb = match Super::parse(&read_vec(src, *off, 1024)) {
             Some(sb) => sb,
             None => continue,
         };
-        let base = match sb.base(*off) {
-            Some(base) => base,
+        if known.iter().any(|k| k.sb.same(&sb)) {
+            continue;
+        }
+        let n = match traces.iter().position(|t| t.sb.same(&sb)) {
+            Some(n) => n,
+            None if traces.len() < MOST => {
+                traces.push(Trace { sb: sb.clone(), places: Vec::new() });
+                traces.len() - 1
+            }
             None => continue,
         };
-        let seen = |f: &Fs| f.base == base && f.sb.same(&sb);
-        if !known.iter().any(seen) && !out.iter().any(seen) {
-            out.push(Fs::with(src, base, sb, View::Old));
+        // The journal has copies of the first superblock, and no volume starts at those.
+        if sb.group == 0 && ext_jbd::is_copy(src, off - 1024 % sb.block, sb.block) {
+            continue;
+        }
+        if let Some(base) = sb.base(*off) {
+            traces[n].add(base, 1, &sb);
+        }
+    }
+    let mut out: Vec<Fs<'a>> = Vec::new();
+    for t in traces.iter_mut() {
+        let sb = t.sb.clone();
+        if let Some(first) = ext_jbd::first_block(&sb) {
+            for off in journals.iter() {
+                if let Some(base) = off.checked_sub(first.saturating_mul(sb.block)) {
+                    t.add(base, 3, &sb);
+                }
+            }
+        }
+        let mut best: Option<&(u64, u32, Super)> = None;
+        for p in t.places.iter() {
+            if best.map_or(true, |b| b.1 < p.1) {
+                best = Some(p);
+            }
+        }
+        if let Some((base, _, sb)) = best {
+            out.push(Fs::with(src, *base, sb.clone(), View::Old));
         }
     }
     out
