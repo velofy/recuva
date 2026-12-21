@@ -6,6 +6,7 @@ use crate::disk::read_vec;
 use crate::ext_fs::Fs;
 use crate::ext_inode::{Inode, FLAG_EXTENTS};
 use crate::ext_map::{self, Budget};
+use crate::ext_sb::INCOMPAT_RECOVER;
 use crate::kernel::{be16, be32, be64, le32, u8_at};
 use crate::model::{Run, Sink};
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ const DESCRIPTOR: u32 = 1;
 const COMMIT: u32 = 2;
 const SUPER_V1: u32 = 3;
 const SUPER_V2: u32 = 4;
+const REVOKE: u32 = 5;
 const INCOMPAT_64BIT: u32 = 0x2;
 const INCOMPAT_CSUM_V2: u32 = 0x8;
 const INCOMPAT_CSUM_V3: u32 = 0x10;
@@ -115,6 +117,8 @@ pub struct Kept {
     pub sequence: u32,
     pub flags: u32,
     pub sum: u32,
+    /// It is the block's own place in the volume, and not a copy in the log.
+    pub home: bool,
 }
 
 /// The parts of the source that hold a journal, as one list of blocks.
@@ -150,6 +154,8 @@ pub struct Log {
     pub kept: HashMap<u64, Vec<Kept>>,
     /// When each transaction was committed, in seconds since 1970.
     pub times: HashMap<u64, i64>,
+    /// The last transaction that took back what earlier ones say about a block.
+    revoked: HashMap<u64, u32>,
     seed: u32,
 }
 
@@ -189,7 +195,7 @@ impl Log {
     /// Reads the whole log, and not just the part that a mount would replay.
     fn read(fs: &Fs, head: Head, strip: &Strip, sink: &mut dyn Sink) -> Log {
         let seed = fs.crc.update(!0, &head.uuid);
-        let mut log = Log { head, kept: HashMap::new(), times: HashMap::new(), seed };
+        let mut log = Log { head, kept: HashMap::new(), times: HashMap::new(), revoked: HashMap::new(), seed };
         let mut found: Vec<Found> = Vec::new();
         // The blocks that start with the journal's magic number. They hold no data now.
         let mut used: HashMap<u64, u64> = HashMap::new();
@@ -227,8 +233,60 @@ impl Log {
             COMMIT => {
                 self.times.insert(self.when(sequence), be64(b, 48) as i64);
             }
+            REVOKE => {
+                if !self.head.summed() || self.tail_fits(fs, b) {
+                    self.revoke(b, sequence);
+                }
+            }
             _ => {}
         }
+    }
+
+    fn revoke(&mut self, b: &[u8], sequence: u32) {
+        let end = (be32(b, 12) as usize).min(b.len());
+        let size = if self.head.incompat & INCOMPAT_64BIT != 0 { 8 } else { 4 };
+        let mut at = 16usize;
+        while at + size <= end {
+            let block = if size == 8 { be64(b, at) } else { be32(b, at) as u64 };
+            let when = self.when(sequence);
+            let last = self.revoked.get(&block).map_or(0, |s| self.when(*s));
+            if last < when {
+                self.revoked.insert(block, sequence);
+            }
+            at += size;
+        }
+    }
+
+    /// Lets the volume be read as a mount would leave it. If it wasn't unmounted cleanly, the
+    /// last transactions are in the log alone, and the tables on the disk are older. What the
+    /// disk has becomes one more old copy.
+    pub fn replay(&mut self, fs: &mut Fs) {
+        if fs.sb.incompat & INCOMPAT_RECOVER == 0 || self.head.start == 0 {
+            return;
+        }
+        let from = self.when(self.head.sequence);
+        let mut to = from;
+        while self.times.contains_key(&to) {
+            to += 1;
+        }
+        let mut newer: HashMap<u64, (u64, bool)> = HashMap::new();
+        for (block, all) in self.kept.iter() {
+            let gone = self.revoked.get(block).map_or(0, |s| self.when(*s));
+            for k in all.iter().rev() {
+                if k.when >= from && k.when < to && k.when > gone && self.data(fs, k).is_some() {
+                    newer.insert(*block, (k.off, k.flags & TAG_ESCAPED != 0));
+                    break;
+                }
+            }
+        }
+        for block in newer.keys() {
+            if let Some(all) = self.kept.get_mut(block) {
+                let at = all.partition_point(|k| k.when < from);
+                let home = Kept { when: from - 1, off: fs.at(*block), sequence: 0, flags: 0, sum: 0, home: true };
+                all.insert(at, home);
+            }
+        }
+        fs.set_newer(newer);
     }
 
     /// Checks the sum at the end of a descriptor block.
@@ -263,7 +321,7 @@ impl Log {
                     continue;
                 }
                 if let Some(off) = strip.at(index) {
-                    let kept = Kept { when, off, sequence: f.sequence, flags: t.flags, sum: t.sum };
+                    let kept = Kept { when, off, sequence: f.sequence, flags: t.flags, sum: t.sum, home: false };
                     self.kept.entry(t.block).or_default().push(kept);
                 }
             }
@@ -276,7 +334,7 @@ impl Log {
     /// Reads a copy. Gives nothing if its checksum says that it was overwritten.
     pub fn data(&self, fs: &Fs, k: &Kept) -> Option<Vec<u8>> {
         let mut b = read_vec(fs.src, k.off, self.head.block as usize);
-        if self.head.summed() {
+        if self.head.summed() && !k.home {
             let c = fs.crc.update(fs.crc.update(self.seed, &k.sequence.to_be_bytes()), &b);
             let mask = if self.head.incompat & INCOMPAT_CSUM_V3 != 0 { u32::MAX } else { 0xFFFF };
             if c & mask != k.sum {
@@ -313,7 +371,7 @@ fn saved_inode(fs: &Fs) -> Option<Inode> {
 mod tests {
     use super::*;
     use crate::disk::{Memory, Source};
-    use crate::ext_make::{Catch, Journal, Maker, BLOCK};
+    use crate::ext_make::{paths, Catch, Journal, Maker, BLOCK};
 
     fn open(m: &Maker) -> (Log, Vec<Option<Vec<u8>>>, Vec<u64>) {
         let src = Memory { data: m.data.clone() };
@@ -363,6 +421,31 @@ mod tests {
             assert_eq!(data, vec![Some(vec![2u8; BLOCK]), Some(vec![3u8; BLOCK])]);
             assert_eq!(log.kept[&301].len(), 1);
         }
+    }
+
+    #[test]
+    fn replays_what_the_tables_miss() {
+        let mut m = Maker::new(128);
+        let mut j = Journal::new(&mut m, 1000, 40, 0);
+        m.folder(2, 2, 100, &[(13, 1, "old.txt")]);
+        m.file(13, 200, b"old");
+        let before = [m.copy(m.table(13)), m.copy(100)];
+        m.wipe(13);
+        m.folder(2, 2, 100, &[(14, 1, "new.txt")]);
+        m.file(14, 201, b"new");
+        let after = [m.copy(m.table(13)), m.copy(100)];
+        j.commit(&mut m, &after);
+        // The tables are still as they were, and the volume says that it needs its journal.
+        for (block, data) in before.iter() {
+            m.block(*block, data);
+        }
+        j.superblock(&mut m, 1);
+        m.data[1024 + 96] |= INCOMPAT_RECOVER as u8;
+        assert_eq!(paths(&Catch::scan(&m.data)), vec!["/new.txt live", "/old.txt deleted"]);
+        // Without its commit, the transaction never took effect, but its file was written.
+        let last = (1000 + 4) * BLOCK;
+        m.data[last..last + 4].fill(0);
+        assert_eq!(paths(&Catch::scan(&m.data)), vec!["/new.txt deleted", "/old.txt live"]);
     }
 
     #[test]
