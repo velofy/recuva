@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("ui/index.html");
 const STYLE: &str = include_str!("ui/app.css");
@@ -924,14 +924,15 @@ pub fn serve(options: &Options) -> Result<(), String> {
     if options.child {
         println!("{}", address);
         let _ = std::io::stdout().flush();
-        std::thread::spawn(|| {
+        let app = app.clone();
+        std::thread::spawn(move || {
             let mut part = [0u8; 256];
             while let Ok(n) = std::io::stdin().read(&mut part) {
                 if n == 0 {
                     break;
                 }
             }
-            std::process::exit(0);
+            app.leave();
         });
     } else if !options.open || !platform::open_url(&address) {
         println!("Recuva is ready. Open this address in a browser on this computer:\n\n  {}\n\nPress Ctrl-C to end it.", address);
@@ -966,6 +967,20 @@ fn script(path: &str) -> Option<&'static str> {
     }
 }
 
+/// Ends the process. A recovery that runs gets a moment to remove the file that it was in.
+fn leave(copy: Option<Arc<Copy>>) {
+    if let Some(c) = copy {
+        c.job.stop.store(true, Ordering::SeqCst);
+        for _ in 0..100 {
+            if c.job.ended.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    std::process::exit(0);
+}
+
 /// A reply with a file of the interface.
 fn asset(kind: &str, text: &'static str) -> Reply {
     let mut out = Reply::new(200, kind, Body::Text(text));
@@ -974,6 +989,10 @@ fn asset(kind: &str, text: &'static str) -> Reply {
 }
 
 impl App {
+    fn leave(&self) {
+        leave(self.current().and_then(|o| o.copying()));
+    }
+
     fn cookie_name(&self) -> String {
         // Cookies don't belong to a port. The name keeps two running copies apart.
         format!("recuva_{}", self.port)
@@ -1088,10 +1107,11 @@ impl App {
                 }
             }
             "quit" => {
+                let copy = self.current().and_then(|o| o.copying());
                 // The reply has to leave first.
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    std::process::exit(0);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    leave(copy);
                 });
                 Reply::json("{}".to_string())
             }
@@ -1117,7 +1137,10 @@ impl App {
             return Err("Choose what to scan first.".to_string());
         }
         let options = scan::Options { deep, everywhere, threads: 0 };
-        let session = Arc::new(Session::new(source, options)?);
+        let session = match Session::new(source, options) {
+            Ok(s) => Arc::new(s),
+            Err(text) => return Err(self.advice(&text)),
+        };
         let size = session.disk.size();
         let file = match source.rfind(|c| c == '/' || c == '\\') {
             Some(at) => &source[at + 1..],
@@ -1137,6 +1160,19 @@ impl App {
         }
         std::thread::spawn(move || scan::run(&session));
         Ok(open)
+    }
+
+    /// How to get the rights to read a disk. The system module writes for a person at a
+    /// terminal. A window of its own has asked for a password already.
+    fn advice(&self, text: &str) -> String {
+        if !self.child {
+            return text.to_string();
+        }
+        let window = match (platform::system(), platform::elevated()) {
+            ("macos", true) => "Give Recuva Full Disk Access in System Settings > Privacy & Security, and open it again.",
+            _ => "Open Recuva again and give an administrator's password.",
+        };
+        text.replace(platform::elevation_hint(), window)
     }
 
     fn steer(&self, name: &str) -> Reply {
@@ -1163,7 +1199,7 @@ impl App {
         json::put_str(&mut out, "system", platform::system());
         json::put_bool(&mut out, "elevated", platform::elevated());
         json::put_bool(&mut out, "child", self.child);
-        json::put_str(&mut out, "hint", platform::elevation_hint());
+        json::put_str(&mut out, "hint", &self.advice(platform::elevation_hint()));
         out.push('}');
         Reply::json(out)
     }
@@ -1265,7 +1301,7 @@ mod tests {
         assert!(a.start("/no/such/file", "", true, false).is_err());
         let open = a.start(&path.to_string_lossy(), "", true, false).unwrap();
         while !open.session.finished() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(5));
         }
         let v = json::parse(&open.status()).unwrap();
         assert_eq!((v.get("name").as_str(), v.get("stage").as_str()), ("recuva-api-test.bin", "done"));
@@ -1443,7 +1479,7 @@ mod tests {
         assert!(open.recover(&json::parse("{\"ids\":[0]}").unwrap()).is_err());
         let copy = ask("\"ids\":[0,1]", "From ../card").unwrap();
         while copy.took.load(Ordering::SeqCst) == 0 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(2));
         }
         let v = json::parse(&said(&open.ask("recover", &with(&[])))).unwrap();
         assert_eq!((v.get("filesDone").as_u64(), v.get("bytesDone").as_u64(), v.get("failed").as_u64()), (2, 201, 0));
