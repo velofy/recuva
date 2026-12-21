@@ -189,6 +189,21 @@ impl Session {
         }
     }
 
+    /// Gives a file the runs that its content was proved to have. Returns false, and changes
+    /// nothing, if its record says that it has another size.
+    fn settle(&self, id: u32, content: &carve::Carved) -> bool {
+        let mut files = self.files.lock().unwrap();
+        let old = match files.get(id as usize) {
+            Some(f) if f.size == content.size => f.clone(),
+            _ => return false,
+        };
+        let mut file = (*old).clone();
+        file.runs = content.runs.clone();
+        file.health = Health::Good;
+        files[id as usize] = Arc::new(file);
+        true
+    }
+
     fn push(&self, mut file: Found) {
         let mut files = self.files.lock().unwrap();
         file.id = files.len() as u32;
@@ -576,6 +591,9 @@ fn rebuild(session: &Session, src: &dyn Source, sink: &Collector, hits: Vec<(u64
     let used = if session.options.everywhere { Ranges::new() } else { Ranges::build(sink.used.clone()) };
     // A file that a record already gives in good health needs no second copy.
     let mut known: HashSet<u64> = HashSet::new();
+    // One whose blocks are a guess gets the content that starts in the same place, if that
+    // checks out and is as long as the record says.
+    let mut unsure: BTreeMap<u64, u32> = BTreeMap::new();
     for f in session.files().iter() {
         if f.origin == Origin::Live || f.codec != crate::model::Codec::Plain {
             continue;
@@ -583,6 +601,8 @@ fn rebuild(session: &Session, src: &dyn Source, sink: &Collector, hits: Vec<(u64
         if let Some(run) = f.runs.first() {
             if f.health == Health::Good {
                 known.insert(run.off);
+            } else {
+                unsure.insert(run.off, f.id);
             }
         }
     }
@@ -630,6 +650,13 @@ fn rebuild(session: &Session, src: &dyn Source, sink: &Collector, hits: Vec<(u64
         };
         if nested {
             continue;
+        }
+        if file.health == Health::Good {
+            if let Some(id) = unsure.get(&off) {
+                if session.settle(*id, &file) {
+                    continue;
+                }
+            }
         }
         count += 1;
         let name = if file.name.is_empty() { format!("{}-{:06}", file.ext, count) } else { file.name.clone() };
