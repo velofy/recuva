@@ -49,7 +49,7 @@ pub struct Table<'a> {
 
 impl<'a> Table<'a> {
     pub fn new(src: &'a dyn Source, g: &Geometry) -> Table<'a> {
-        let budget = (g.count as u64).saturating_mul(4).saturating_add(1 << 20);
+        let budget = (g.grid.count as u64).saturating_mul(4).saturating_add(1 << 20);
         Table { src, g: g.clone(), window: Vec::new(), at: u64::MAX, budget }
     }
 
@@ -140,7 +140,7 @@ impl<'a> Table<'a> {
             Link::Free
         } else if value >= end {
             Link::End
-        } else if self.g.has(value) {
+        } else if self.g.grid.has(value) {
             Link::Next(value)
         } else {
             Link::Bad
@@ -149,7 +149,7 @@ impl<'a> Table<'a> {
 
     /// What the table says about a cluster.
     pub fn get(&mut self, cluster: u32) -> Link {
-        if !self.g.has(cluster) {
+        if !self.g.grid.has(cluster) {
             return Link::Bad;
         }
         let per = match self.g.kind {
@@ -169,7 +169,7 @@ impl<'a> Table<'a> {
         let mut at = start;
         let mut left = want;
         while left > 0 {
-            if !self.g.has(at) || self.budget == 0 {
+            if !self.g.grid.has(at) || self.budget == 0 {
                 return (pieces, false);
             }
             self.budget -= 1;
@@ -193,13 +193,13 @@ impl<'a> Table<'a> {
 
     /// The clusters that the table says are in use.
     pub fn used(&mut self, sink: &mut dyn Sink) -> Bits {
-        let mut bits = Bits::new(self.g.count);
-        for i in 0..self.g.count {
+        let mut bits = Bits::new(self.g.grid.count);
+        for i in 0..self.g.grid.count {
             if i % (1 << 22) == 0 {
                 if sink.stopped() {
                     break;
                 }
-                sink.progress(i as u64, self.g.count as u64);
+                sink.progress(i as u64, self.g.grid.count as u64);
             }
             if self.get(i + 2) != Link::Free {
                 bits.set(i + 2);

@@ -1,6 +1,7 @@
 //! The FAT boot sector: where the tables, the root directory and the clusters are.
 
 use crate::disk::{read_vec, Source};
+use crate::fat_space::Grid;
 use crate::kernel::{le16, le32, u8_at};
 use crate::model::FsKind;
 
@@ -12,8 +13,7 @@ pub struct Geometry {
     /// The volume's length, cut at the end of the source.
     pub len: u64,
     pub sector: u64,
-    /// The size of a cluster in bytes.
-    pub cluster: u64,
+    pub grid: Grid,
     /// The first allocation table, the length of each, and how many follow each other.
     pub table: u64,
     pub table_len: u64,
@@ -26,31 +26,11 @@ pub struct Geometry {
     pub root_len: u64,
     /// The root directory's first cluster on FAT32.
     pub root_cluster: u32,
-    /// The first byte of cluster 2, which is the first one.
-    pub data: u64,
-    /// How many clusters there are. The last is number `count + 1`.
-    pub count: u32,
     /// The label in the boot sector. The one in the root directory is newer.
     pub label: String,
 }
 
 impl Geometry {
-    /// Whether a number names a cluster of this volume.
-    pub fn has(&self, cluster: u32) -> bool {
-        cluster >= 2 && cluster - 2 < self.count
-    }
-
-    /// The first byte of a cluster.
-    pub fn offset(&self, cluster: u32) -> u64 {
-        let index = cluster.saturating_sub(2) as u64;
-        self.data.saturating_add(index.saturating_mul(self.cluster))
-    }
-
-    /// How many clusters `size` bytes take.
-    pub fn clusters(&self, size: u64) -> u32 {
-        size.div_ceil(self.cluster).min(u32::MAX as u64) as u32
-    }
-
     pub fn wide(&self) -> bool {
         self.kind == FsKind::Fat32
     }
@@ -128,7 +108,7 @@ fn parse(b: &[u8], base: u64, room: u64) -> Option<Geometry> {
         base,
         len: (total * sector).min(room),
         sector,
-        cluster,
+        grid: Grid { data, cluster, count },
         table: base + reserved * sector,
         table_len,
         tables,
@@ -137,8 +117,6 @@ fn parse(b: &[u8], base: u64, room: u64) -> Option<Geometry> {
         root: base + (reserved + tables * table_sectors) * sector,
         root_len: entries * 32,
         root_cluster,
-        data,
-        count,
         label: if marked { clean_label(label) } else { String::new() },
     })
 }
@@ -251,10 +229,10 @@ pub mod tests {
             format(&mut disk, 1024, kind, per, clusters);
             let g = open(&Memory { data: disk }, 1024, u64::MAX).unwrap();
             assert_eq!(g.kind, fs);
-            assert_eq!(g.count as usize, clusters);
-            assert_eq!(g.data - g.base, g.len - clusters as u64 * 512);
-            assert!(g.has(2) && g.has(clusters as u32 + 1) && !g.has(1) && !g.has(clusters as u32 + 2));
-            assert_eq!(g.offset(3), g.data + 512);
+            assert_eq!(g.grid.count as usize, clusters);
+            assert_eq!(g.grid.data - g.base, g.len - clusters as u64 * 512);
+            assert!(g.grid.has(2) && g.grid.has(clusters as u32 + 1) && !g.grid.has(1) && !g.grid.has(clusters as u32 + 2));
+            assert_eq!(g.grid.offset(3), g.grid.data + 512);
             assert_eq!(g.label, if kind == 32 { "BOOTLABEL" } else { "" });
         }
     }
@@ -306,6 +284,6 @@ pub mod tests {
         disk.truncate(1024 * 1024);
         let g = open(&Memory { data: disk }, 0, u64::MAX).unwrap();
         assert_eq!(g.len, 1024 * 1024);
-        assert!(g.count < 2048 && g.offset(g.count + 1) < 1024 * 1024);
+        assert!(g.grid.count < 2048 && g.grid.offset(g.grid.count + 1) < 1024 * 1024);
     }
 }
