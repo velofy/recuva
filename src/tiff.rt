@@ -12,6 +12,17 @@ pub fn bytes(read: Read, at: u64, len: usize) -> Vec<u8> {
     b
 }
 
+/// Reads from a slice as from a file.
+pub fn copy(b: &[u8], from: u64, buf: &mut [u8]) -> usize {
+    let from = from.min(b.len() as u64) as usize;
+    let n = buf.len().min(b.len() - from);
+    buf[..n].copy_from_slice(&b[from..from + n]);
+    for x in buf[n..].iter_mut() {
+        *x = 0;
+    }
+    n
+}
+
 /// A TIFF structure, which can start inside of a file.
 #[derive(Clone, Copy)]
 pub struct Tiff<'a> {

@@ -1,0 +1,384 @@
+//! PNG and APNG. Every chunk has a CRC-32, which proves it, so a PNG in pieces can be put
+//! together without doubt.
+
+use crate::carve::Carved;
+use crate::crc32;
+use crate::disk::Source;
+use crate::join::{CLUSTER, align};
+use crate::kernel::be32;
+use crate::model::Health;
+use crate::ranges::Ranges;
+use crate::reel::Reel;
+use crate::tiff::{Taken, Tiff, copy};
+
+pub const SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// How far the search for a piece goes, forward and in front of the file.
+const AHEAD: u64 = 64 * 1024 * 1024;
+const BEHIND: u64 = 16 * 1024 * 1024;
+const WINDOW: u64 = 1024 * 1024;
+const PIECES: usize = 24;
+/// The longest chunk that is believed.
+const LONGEST: usize = 256 * 1024 * 1024;
+
+pub fn detect(b: &[u8]) -> bool {
+    b.len() >= 33
+        && b[..8] == SIGNATURE
+        && b[8..16] == [0, 0, 0, 13, b'I', b'H', b'D', b'R']
+        && b[26] <= 2
+        && matches!(b[24], 1 | 2 | 4 | 8 | 16)
+        && matches!(b[25], 0 | 2 | 3 | 4 | 6)
+        && b[28] <= 1
+        && crc32::update(0, &b[12..29]) == be32(b, 29)
+}
+
+/// What the walk has found out.
+pub struct Png {
+    /// The end of the last chunk that is proved.
+    pub end: usize,
+    pub whole: bool,
+    /// The time in a tIME chunk, or a text chunk with a date, as `YYYY:MM:DD HH:MM:SS`.
+    pub clock: String,
+    /// Where an eXIf chunk's data is.
+    pub exif: Option<(usize, usize)>,
+}
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut reel = Reel::new(src, used, off, end);
+    let png = walk(&mut reel);
+    let mut size = png.end;
+    if !png.whole {
+        // A viewer shows the rows in front of the damage, so keep the image data of a chunk
+        // whose end is gone.
+        let begun = reel.buf[..size].windows(4).any(|w| w == b"IDAT");
+        let more = reel.buf.get(size + 4..size + 8) == Some(b"IDAT");
+        if more {
+            size = (size + 12 + head(&reel.buf, size).unwrap_or(0)).min(reel.buf.len());
+        }
+        if !begun && !more {
+            return None;
+        }
+    }
+    let exif = png.exif.and_then(|(at, len)| {
+        let body = &reel.buf[at..at + len];
+        let read = |from: u64, buf: &mut [u8]| copy(body, from, buf);
+        Tiff::open(&read, 0).and_then(|t| t.taken())
+    });
+    let (name, created) = match exif.or_else(|| Taken::read(&png.clock, "")) {
+        Some(t) => (t.name, t.time),
+        None => (String::new(), 0),
+    };
+    let size = size as u64;
+    let health = if png.whole { Health::Good } else { Health::Partial };
+    Some(Carved { ext: "png", name, size, runs: reel.runs(size), health, created })
+}
+
+/// Whether bytes can start a chunk: a length, and a name of four letters.
+fn head(b: &[u8], at: usize) -> Option<usize> {
+    let name = b.get(at + 4..at + 8)?;
+    let len = be32(b, at) as usize;
+    // The third letter's case is reserved, and only capitals are allowed.
+    if len <= LONGEST && name.iter().all(|x| x.is_ascii_alphabetic()) && name[2].is_ascii_uppercase() {
+        Some(len)
+    } else {
+        None
+    }
+}
+
+/// Walks the chunks from the start of the reel, and joins pieces where a chunk doesn't fit.
+pub fn walk(reel: &mut Reel) -> Png {
+    let mut png = Png { end: 8, whole: false, clock: String::new(), exif: None };
+    let mut joins = 0usize;
+    loop {
+        let at = png.end;
+        let len = match chunk(reel, at) {
+            Some(n) => n,
+            None => {
+                joins += 1;
+                if joins > PIECES {
+                    return png;
+                }
+                match join(reel, at) {
+                    Some(n) => n,
+                    None => return png,
+                }
+            }
+        };
+        let name = [reel.buf[at + 4], reel.buf[at + 5], reel.buf[at + 6], reel.buf[at + 7]];
+        note(&mut png, &reel.buf, at + 8, len, &name);
+        png.end = at + 12 + len;
+        if &name == b"IEND" {
+            png.whole = true;
+            return png;
+        }
+    }
+}
+
+/// Checks the chunk at a byte. Returns its length if its CRC fits.
+fn chunk(reel: &mut Reel, at: usize) -> Option<usize> {
+    reel.reach(at + 12);
+    let len = head(&reel.buf, at)?;
+    if !reel.reach(at + 12 + len) {
+        return None;
+    }
+    let crc = crc32::update(0, &reel.buf[at + 4..at + 8 + len]);
+    if crc == be32(&reel.buf, at + 8 + len) { Some(len) } else { None }
+}
+
+fn note(png: &mut Png, b: &[u8], at: usize, len: usize, name: &[u8; 4]) {
+    let body = &b[at..at + len];
+    if name == b"tIME" && len == 7 {
+        png.clock = format!(
+            "{:04}:{:02}:{:02} {:02}:{:02}:{:02}",
+            (body[0] as u32) << 8 | body[1] as u32,
+            body[2],
+            body[3],
+            body[4],
+            body[5],
+            body[6]
+        );
+    } else if name == b"eXIf" {
+        png.exif = Some((at, len));
+    }
+}
+
+/// A chunk that was cut, with what is known of it.
+struct Cut {
+    /// Where the chunk starts.
+    at: usize,
+    /// Where its CRC is.
+    crc_at: usize,
+    /// The first and the last boundary where it can be cut.
+    first: usize,
+    last: usize,
+    /// The CRC of the bytes from its name to each boundary.
+    fronts: Vec<u32>,
+}
+
+/// Finds the piece that the chunk at `at` goes on in, and puts it on the reel. Returns the
+/// chunk's length.
+fn join(reel: &mut Reel, at: usize) -> Option<usize> {
+    let step = CLUSTER as usize;
+    let grid = reel.place(0) % CLUSTER;
+    // A boundary inside the chunk's head, or right in front of it, hides its length.
+    let edge = at.div_ceil(step) * step;
+    let edge = if edge < at + 8 && edge <= reel.buf.len() { Some(edge) } else { None };
+    let cut = known_cut(reel, at);
+    let first = match (&edge, &cut) {
+        (Some(e), _) => *e,
+        (None, Some(c)) => c.first,
+        _ => return None,
+    };
+    let start = align(reel.place(first), grid);
+    let home = reel.place(0);
+    let back = align(home.saturating_sub(BEHIND).max(grid), grid);
+    for (from, len) in [(start, AHEAD), (back, home.saturating_sub(back))] {
+        let end = from.saturating_add(len).min(reel.end);
+        let mut place = from;
+        while place < end {
+            place = align(reel.used.next_free(place), grid);
+            if place >= end {
+                break;
+            }
+            let mut disk = vec![0u8; WINDOW as usize + 2 * step];
+            reel.src.read_at(place, &mut disk);
+            for spot in (0..WINDOW as usize).step_by(step) {
+                let next = place + spot as u64;
+                if next >= end || reel.used.contains(next) {
+                    continue;
+                }
+                if let Some(edge) = edge {
+                    let mut b = reel.buf[at..edge].to_vec();
+                    b.extend_from_slice(&disk[spot..spot + 8]);
+                    if head(&b, 0).is_some() {
+                        let old = reel.splice(edge, next);
+                        match chunk(reel, at) {
+                            Some(n) => return Some(n),
+                            None => reel.put_back(old),
+                        }
+                    }
+                }
+                if let Some(c) = &cut {
+                    // What follows the chunk is at the same distance as its second part.
+                    let behind = spot + c.crc_at + 4 - c.last;
+                    let is_end = &reel.buf[at + 4..at + 8] == b"IEND";
+                    if !is_end && head(&disk, behind).is_none() {
+                        continue;
+                    }
+                    if let Some(at) = boundary(reel, c, next) {
+                        reel.splice(at, next - (c.last - at) as u64);
+                        if let Some(n) = chunk(reel, c.at) {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+            place += WINDOW;
+        }
+    }
+    None
+}
+
+/// The boundaries where a chunk with a readable head can be cut.
+fn known_cut(reel: &mut Reel, at: usize) -> Option<Cut> {
+    let step = CLUSTER as usize;
+    let crc_at = at + 8 + head(&reel.buf, at)?;
+    let first = (at + 8).div_ceil(step) * step;
+    let last = crc_at / step * step;
+    reel.reach(last);
+    let last = last.min(reel.buf.len() / step * step);
+    if last < first {
+        return None;
+    }
+    let mut fronts = Vec::new();
+    let mut sum = crc32::update(0, &reel.buf[at + 4..first]);
+    let mut to = first;
+    loop {
+        fronts.push(sum);
+        if to >= last {
+            break;
+        }
+        sum = crc32::update(sum, &reel.buf[to..to + step]);
+        to += step;
+    }
+    Some(Cut { at, crc_at, first, last, fronts })
+}
+
+/// Finds the boundary where a chunk was cut, if the bytes behind the last boundary are at `next`.
+/// The CRC of a joined chunk follows from those of its two parts, so one pass over the bytes on
+/// the other side checks every boundary.
+fn boundary(reel: &Reel, cut: &Cut, next: u64) -> Option<usize> {
+    let step = CLUSTER as usize;
+    let from = next.checked_sub((cut.last - cut.first) as u64)?;
+    let mut other = vec![0u8; cut.crc_at + 4 - cut.first];
+    reel.src.read_at(from, &mut other);
+    let crc = be32(&other, cut.crc_at - cut.first);
+    let cluster = shift_of(step as u64);
+    let mut i = cut.fronts.len();
+    // The CRC of everything behind a boundary, and the shift by its length.
+    let mut rest = 0u32;
+    let mut shift = ONE;
+    while i > 0 {
+        i -= 1;
+        let start = i * step;
+        let last = i + 1 == cut.fronts.len();
+        let part = if last { &other[start..cut.crc_at - cut.first] } else { &other[start..start + step] };
+        rest ^= times(shift, crc32::update(0, part));
+        shift = if last { shift_of(part.len() as u64) } else { times(shift, cluster) };
+        if times(shift, cut.fronts[i]) ^ rest == crc {
+            return Some(cut.first + start);
+        }
+    }
+    None
+}
+
+/// 1, as a polynomial with its lowest power in the highest bit, as the CRC has them.
+const ONE: u32 = 0x8000_0000;
+
+/// The product of two polynomials over GF(2), modulo that of the CRC.
+fn times(a: u32, b: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut b = b;
+    for i in 0..32 {
+        if a & (ONE >> i) != 0 {
+            sum ^= b;
+        }
+        b = if b & 1 == 1 { (b >> 1) ^ 0xEDB8_8320 } else { b >> 1 };
+    }
+    sum
+}
+
+/// What a CRC has to be multiplied by when `n` more bytes follow.
+fn shift_of(n: u64) -> u32 {
+    let mut out = ONE;
+    // The power of 8, for one byte.
+    let mut power = ONE >> 8;
+    let mut n = n;
+    while n > 0 {
+        if n & 1 == 1 {
+            out = times(power, out);
+        }
+        power = times(power, power);
+        n >>= 1;
+    }
+    out
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::{SIGNATURE, detect, shift_of, times, walk};
+    use crate::crc32;
+    use crate::disk::{Memory, Source};
+    use crate::join::tests::{next, scatter};
+    use crate::ranges::Ranges;
+    use crate::reel::Reel;
+
+    fn put(b: &mut Vec<u8>, name: &[u8], body: &[u8]) {
+        let start = b.len() + 4;
+        b.extend((body.len() as u32).to_be_bytes());
+        b.extend(name);
+        b.extend(body);
+        let crc = crc32::update(0, &b[start..]);
+        b.extend(crc.to_be_bytes());
+    }
+
+    /// A file with the shape of a PNG, and noise for its image data in chunks of `each` bytes.
+    pub fn png(seed: u32, each: usize, count: usize) -> Vec<u8> {
+        let mut b = SIGNATURE.to_vec();
+        put(&mut b, b"IHDR", &[0, 0, 2, 0, 0, 0, 1, 0, 8, 2, 0, 0, 0]);
+        put(&mut b, b"tIME", &[7, 232, 6, 1, 12, 30, 5]);
+        let mut x = seed;
+        for _ in 0..count {
+            let body: Vec<u8> = (0..each).map(|_| next(&mut x) as u8).collect();
+            put(&mut b, b"IDAT", &body);
+        }
+        put(&mut b, b"IEND", b"");
+        b
+    }
+
+    #[test]
+    fn joins_crcs() {
+        let b: Vec<u8> = (0..5000u32).map(|i| (i * i) as u8).collect();
+        for n in [0usize, 1, 77, 4096, 5000] {
+            let whole = times(shift_of((5000 - n) as u64), crc32::update(0, &b[..n])) ^ crc32::update(0, &b[n..]);
+            assert_eq!(whole, crc32::update(0, &b));
+        }
+    }
+
+    #[test]
+    fn proves_every_piece() {
+        let mut x = 3u32;
+        let noise: Vec<u8> = (0..60000).map(|_| next(&mut x) as u8).collect();
+        let other = png(5, 8192, 9);
+        for (each, count) in [(8192usize, 12usize), (700, 100), (90000, 1)] {
+            let file = png(9, each, count);
+            assert!(detect(&file[..4096]));
+            let mut both = vec![vec![1usize], vec![5], vec![9]];
+            if count > 1 {
+                both.push(vec![3, 9, 14]);
+            }
+            for cuts in both {
+                let (src, runs) = scatter(&file, &cuts, &[&noise, &other[4096..45056], &noise[..4096]][..cuts.len()]);
+                let used = Ranges::new();
+                let mut reel = Reel::new(&src, &used, 8192, src.size());
+                let found = walk(&mut reel);
+                assert!(found.whole, "{} {:?}", each, cuts);
+                assert_eq!((found.end, reel.runs(found.end as u64)), (file.len(), runs));
+                assert_eq!(found.clock, "2024:06:01 12:30:05");
+            }
+        }
+    }
+
+    #[test]
+    fn stops_where_the_rest_is_gone() {
+        let file = png(9, 8192, 6);
+        let mut data = file[..20000].to_vec();
+        data.resize(90000, 0x5A);
+        let src = Memory { data };
+        let used = Ranges::new();
+        let mut reel = Reel::new(&src, &used, 0, src.size());
+        let found = walk(&mut reel);
+        assert!(!found.whole);
+        assert_eq!(found.end, 8 + 25 + 19 + 2 * 8204);
+    }
+}
