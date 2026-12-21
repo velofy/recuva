@@ -4,9 +4,11 @@
 //! breaks at a cluster's edge, the file goes on somewhere further, and only the right place
 //! continues the chain.
 
-use crate::carve;
+use crate::carve::{self, Carved};
+use crate::model::Health;
 use crate::ranges::Ranges;
 use crate::tape::{whole_blocks, Tape, Window};
+use crate::text::{plausible, safe_name};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
@@ -264,6 +266,33 @@ pub fn choose(tape: &Tape, splits: &[u64], gap: u64, unit: u64, used: &Ranges) -
     let at = splits[best.1];
     let live = used.contains(tape.place(at)) && !used.contains(tape.place(at.saturating_sub(1)));
     (at, live)
+}
+
+/// The result of a walk: the first `size` bytes of the tape, as a file.
+pub fn made(w: &Window, size: u64, path: Path, used: &Ranges, ext: &'static str, name: String, created: i64) -> Option<Carved> {
+    if size == 0 || size > w.len() {
+        return None;
+    }
+    let runs = w.tape.runs(0, size);
+    let shared = runs.iter().any(|r| used.covered(r.off, r.len) > 0);
+    let health = if path.whole && !path.guessed && !shared { Health::Good } else { Health::Partial };
+    Some(Carved { ext, name, size, runs, health, created })
+}
+
+/// A file name from a title in the content: one line, not too long, or an empty string.
+pub fn title(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.trim_matches('\0').split_whitespace() {
+        if out.len() + word.len() > 100 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    let out = out.replace('/', "-");
+    if plausible(&out) && out.chars().any(|c| c.is_alphanumeric()) { safe_name(&out) } else { String::new() }
 }
 
 #[cfg(test)]

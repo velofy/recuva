@@ -63,6 +63,7 @@ mod lzfse;
 mod lznt1;
 mod lzvn;
 mod model;
+mod movie;
 mod ntfs;
 mod ntfs_lost;
 #[cfg(test)]

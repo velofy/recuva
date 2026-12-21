@@ -1,0 +1,148 @@
+//! Rebuilding MP4 and MOV files.
+
+use crate::bmff::{self, Atom, Codec, Movie, Sample, FTYP, MDAT, MOOV};
+use crate::carve::Carved;
+use crate::disk::Source;
+use crate::join::{made, title, Path};
+use crate::ranges::Ranges;
+use crate::tape::{Tape, Window};
+use crate::text::show_time;
+
+/// How many samples to check in a file whose boxes are all in place.
+const LOOKS: usize = 512;
+
+pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let mut w = Window::new(Tape::new(src, off, end));
+    let brand = if w.be32(4) == FTYP { w.at(8, 4).to_vec() } else { Vec::new() };
+    let top = bmff::chain(&mut w, 0);
+    let moov = top.iter().find(|a| a.kind == MOOV).copied()?;
+    let mut movie = bmff::movie(&mut w, &moov)?;
+    let data = media(&top, &movie);
+    if !lands(&movie, &data) {
+        return None;
+    }
+    learn(&mut w, &mut movie);
+    let size = match top.last() {
+        Some(a) if a.size == 0 => data.last().map(|d| d.1)?,
+        Some(a) => a.end(),
+        None => return None,
+    };
+    let path = Path { whole: spot_check(&mut w, &movie).is_none(), guessed: false, joins: 0 };
+    made(&w, size, path, used, bmff::extension(&brand, &movie), name(&movie), movie.created)
+}
+
+/// A camera's files are known by their time, and others by their title.
+fn name(movie: &Movie) -> String {
+    let title = title(&movie.title);
+    if title.is_empty() && movie.created > 0 { show_time(movie.created).replace(':', ".") } else { title }
+}
+
+/// Where the `mdat` boxes' content starts and ends.
+fn media(top: &[Atom], movie: &Movie) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for a in top.iter().filter(|a| a.kind == MDAT) {
+        let end = if a.size == 0 {
+            movie.samples.iter().fold(0u64, |m, s| m.max(s.at.saturating_add(s.size as u64)))
+        } else {
+            a.end()
+        };
+        out.push((a.at + a.head, end));
+    }
+    out
+}
+
+/// Whether every sample is inside an `mdat` box.
+fn lands(movie: &Movie, data: &[(u64, u64)]) -> bool {
+    let mut i = 0usize;
+    for s in movie.samples.iter() {
+        while i < data.len() && s.at >= data[i].1 {
+            i += 1;
+        }
+        match data.get(i) {
+            Some(d) if s.at >= d.0 && s.at.saturating_add(s.size as u64) <= d.1 => {}
+            _ => return false,
+        }
+    }
+    !movie.samples.is_empty()
+}
+
+/// Leaves only the checks that the first samples pass: `mp4a` may be MP3, for one.
+fn learn(w: &mut Window, movie: &mut Movie) {
+    for number in 0..movie.tracks.len() {
+        let codec = movie.tracks[number].codec;
+        let (mut good, mut all) = (0u32, 0u32);
+        for s in movie.samples.iter().filter(|s| s.track as usize == number).take(12) {
+            if let Some(yes) = bmff::fits(w, s, codec) {
+                all += 1;
+                good += yes as u32;
+            }
+        }
+        if good * 4 < all * 3 || all == 0 {
+            movie.tracks[number].codec = Codec::Opaque;
+        }
+    }
+}
+
+/// Checks samples from the start to the end. Returns the first that isn't where it should be.
+fn spot_check(w: &mut Window, movie: &Movie) -> Option<usize> {
+    let mut known: Vec<usize> = Vec::new();
+    for (i, s) in movie.samples.iter().enumerate() {
+        if strong(movie, s) {
+            known.push(i);
+        }
+    }
+    let step = known.len().div_ceil(LOOKS).max(1);
+    let mut i = 0usize;
+    while i < known.len() {
+        let s = movie.samples[known[i]];
+        if bmff::fits(w, &s, movie.tracks[s.track as usize].codec) == Some(false) {
+            return Some(known[i]);
+        }
+        i += step;
+    }
+    None
+}
+
+/// Whether one look at a sample is enough: foreign data can't pass.
+fn strong(movie: &Movie, s: &Sample) -> bool {
+    match movie.tracks.get(s.track as usize) {
+        Some(t) => !matches!(t.codec, Codec::Aac | Codec::Opaque),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bmff::sample;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run};
+
+    fn disk(file: &[u8]) -> Memory {
+        let mut data = file.to_vec();
+        data.resize(file.len().next_multiple_of(4096), 0);
+        data.resize(data.len() + 65536, 0x5A);
+        Memory { data }
+    }
+
+    #[test]
+    fn a_whole_movie() {
+        let file = sample::file(60, 1500);
+        let src = disk(&file);
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((c.ext, c.size, c.health), ("mp4", file.len() as u64, Health::Good));
+        assert_eq!(c.runs, vec![Run::new(0, file.len() as u64)]);
+        assert_eq!((c.name.as_str(), c.created), ("2023-12-31 00.00.00", 1_703_980_800));
+    }
+
+    #[test]
+    fn an_overwritten_movie_is_partial() {
+        let mut file = sample::file(60, 1500);
+        for x in file[40960..45056].iter_mut() {
+            *x = 0x20;
+        }
+        let src = disk(&file);
+        let c = carve(&src, 0, src.size(), &Ranges::new()).unwrap();
+        assert_eq!((c.size, c.health), (file.len() as u64, Health::Partial));
+    }
+}

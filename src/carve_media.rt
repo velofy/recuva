@@ -1,22 +1,40 @@
 //! Recognizing and rebuilding video and audio. See `carve.rt`.
 
+use crate::bmff;
 use crate::carve::Carved;
 use crate::disk::Source;
+use crate::kernel::be32;
+use crate::movie;
 use crate::ranges::Ranges;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Todo,
+    /// MP4, MOV, M4V, M4A, 3GP.
+    Movie,
 }
 
-pub fn detect(_sector: &[u8]) -> Option<Kind> {
-    None
+pub fn detect(sector: &[u8]) -> Option<Kind> {
+    if sector.len() < 512 {
+        return None;
+    }
+    // One look at the first byte or two ends most calls.
+    match sector[0] {
+        0 if bmff::starts(sector) => Some(Kind::Movie),
+        _ => None,
+    }
 }
 
-pub fn carve(_src: &dyn Source, _kind: Kind, _off: u64, _end: u64, _used: &Ranges) -> Option<Carved> {
-    None
+pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    match kind {
+        Kind::Movie => movie::carve(src, off, end, used),
+    }
 }
 
-pub fn agrees(_ext: &str, _head: &[u8]) -> Option<bool> {
-    None
+pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
+    match ext {
+        "mp4" | "mov" | "m4v" | "m4a" | "3gp" | "3g2" | "insv" | "lrv" | "braw" => {
+            Some(matches!(&be32(head, 4).to_be_bytes(), b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot" | b"styp"))
+        }
+        _ => None,
+    }
 }
