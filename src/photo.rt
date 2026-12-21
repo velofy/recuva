@@ -6,7 +6,7 @@ use crate::jpeg::{Decoder, Stop};
 use crate::kernel::be16;
 use crate::model::Health;
 use crate::ranges::Ranges;
-use crate::tape::Tape;
+use crate::reel::Reel;
 
 /// Recognizes the start of a JPEG: an SOI marker and segments that follow each other, as
 /// far as the sector shows them.
@@ -49,25 +49,25 @@ fn known_segment(b: &[u8]) -> bool {
     names.iter().any(|n| body.starts_with(n))
 }
 
-/// Decodes the image that starts at a byte of the tape, as far as its data makes sense.
+/// Decodes the image that starts at a byte of the reel, as far as its data makes sense.
 /// Returns the decoder too, which knows what it has seen.
-pub fn walk(tape: &mut Tape, at: usize) -> (Stop, Decoder) {
+pub fn walk(reel: &mut Reel, at: usize) -> (Stop, Decoder) {
     let mut decoder = Decoder::new(at + 2);
     loop {
-        let stop = decoder.run(&tape.buf, false);
+        let stop = decoder.run(&reel.buf, false);
         if stop != Stop::More {
             return (stop, decoder);
         }
-        if !tape.more() {
-            let stop = decoder.run(&tape.buf, true);
+        if !reel.more() {
+            let stop = decoder.run(&reel.buf, true);
             return (stop, decoder);
         }
     }
 }
 
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
-    let mut tape = Tape::new(src, used, off, end);
-    let (stop, decoder) = walk(&mut tape, 0);
+    let mut reel = Reel::new(src, used, off, end);
+    let (stop, decoder) = walk(&mut reel, 0);
     let (size, health) = match stop {
         Stop::End(at) => (at as u64, Health::Good),
         // What is there of a photo can still be shown, if it has a row of pixels.
@@ -79,7 +79,7 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
         }
         Stop::More => return None,
     };
-    Some(Carved { ext: "jpg", name: String::new(), size, runs: tape.runs(size), health, created: 0 })
+    Some(Carved { ext: "jpg", name: String::new(), size, runs: reel.runs(size), health, created: 0 })
 }
 
 #[cfg(test)]

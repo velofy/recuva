@@ -96,10 +96,9 @@ mod photo;
 mod platform;
 mod ranges;
 mod recover;
-mod riff;
+mod reel;
 mod scan;
 mod sha256;
-mod tape;
 mod text;
 mod volume;
 

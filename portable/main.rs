@@ -194,14 +194,12 @@ mod platform;
 mod ranges;
 #[path = "../src/recover.rt"]
 mod recover;
-#[path = "../src/riff.rt"]
-mod riff;
+#[path = "../src/reel.rt"]
+mod reel;
 #[path = "../src/scan.rt"]
 mod scan;
 #[path = "../src/sha256.rt"]
 mod sha256;
-#[path = "../src/tape.rt"]
-mod tape;
 #[path = "../src/text.rt"]
 mod text;
 #[path = "../src/volume.rt"]
