@@ -16,6 +16,7 @@ pub const OMAP: u32 = 0xB;
 pub const CHECKPOINT_MAP: u32 = 0xC;
 pub const FS: u32 = 0xD;
 pub const FS_TREE: u32 = 0xE;
+pub const EXTENT_TREE: u32 = 0xF;
 pub const SNAP_TREE: u32 = 0x10;
 /// A flag of `o_type`: the object's id is its block address.
 pub const PHYSICAL: u32 = 0x4000_0000;
@@ -178,6 +179,12 @@ impl<'a> Node<'a> {
         let to = (from + value_len).min(self.values);
         Some((key, self.data.get(from..to)?))
     }
+}
+
+/// Whether a block is an intact object whose id is its own address in the container.
+pub fn is_physical(block: &[u8]) -> bool {
+    let head = header(block);
+    head.flags & PHYSICAL != 0 && head.oid != 0 && intact(&block[..block.len().min(MIN_BLOCK)])
 }
 
 /// Whether the start of a node says that the node is larger than the smallest block.

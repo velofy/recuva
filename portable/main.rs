@@ -20,6 +20,8 @@ mod apfs_node;
 mod apfs_old;
 #[path = "../src/apfs_records.rt"]
 mod apfs_records;
+#[path = "../src/apfs_sweep.rt"]
+mod apfs_sweep;
 #[path = "../src/api.rt"]
 mod api;
 #[path = "../src/carve.rt"]

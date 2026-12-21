@@ -12,6 +12,7 @@ mod apfs_grade;
 mod apfs_node;
 mod apfs_old;
 mod apfs_records;
+mod apfs_sweep;
 mod api;
 mod carve;
 mod carve_doc;

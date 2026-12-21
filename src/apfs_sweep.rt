@@ -1,0 +1,98 @@
+//! Sorting out what the sweep saw of APFS: which container each block was in.
+//!
+//! A disk can have had several containers, each with its own start, and a block address
+//! means nothing without that. Many objects have their own address as their id, which
+//! gives the start. The others were written beside some of those.
+
+use crate::apfs_node::{self as node, header, Place};
+use crate::apfs_old::Strays;
+use crate::disk::{read_vec, Source};
+use crate::model::{FsKind, Hint, Hints, Volume};
+use std::collections::{BTreeMap, HashMap};
+
+/// Hints of one container.
+pub type Group = Vec<(Hint, u64)>;
+
+/// The starts of containers that objects give away, by transaction and offset.
+#[derive(Default)]
+struct Starts {
+    known: BTreeMap<(u64, u64), u64>,
+    any: BTreeMap<u64, u64>,
+}
+
+impl Starts {
+    fn add(&mut self, xid: u64, off: u64, base: u64) {
+        self.known.insert((xid, off), base);
+        self.any.insert(off, base);
+    }
+
+    /// The start of the container that a block was in: the one of the nearest object that
+    /// was written in the same transaction, or else of the nearest one.
+    fn of(&self, xid: u64, off: u64) -> Option<u64> {
+        let before = self.known.range((xid, 0)..(xid, off)).next_back().map(|(k, base)| (off - k.1, *base));
+        let after = self.known.range((xid, off)..(xid, u64::MAX)).next().map(|(k, base)| (k.1 - off, *base));
+        if let Some(base) = nearer(before, after) {
+            return Some(base);
+        }
+        let before = self.any.range(..off).next_back().map(|(at, base)| (off - *at, *base));
+        let after = self.any.range(off..).next().map(|(at, base)| (*at - off, *base));
+        nearer(before, after)
+    }
+}
+
+fn nearer(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a.1 } else { b.1 }),
+        (Some(a), None) => Some(a.1),
+        (None, Some(b)) => Some(b.1),
+        (None, None) => None,
+    }
+}
+
+/// Groups the hints by the start of their container.
+pub fn group(src: &dyn Source, hints: &Hints, vols: &[Volume]) -> BTreeMap<u64, Group> {
+    let block = node::MIN_BLOCK as u64;
+    let mut starts = Starts::default();
+    let mut votes: HashMap<u64, u64> = HashMap::new();
+    let mut rest: Vec<(Hint, u64, u64)> = Vec::new();
+    for (hint, off) in hints.iter() {
+        if *hint != Hint::ApfsNode && *hint != Hint::ApfsVolume {
+            continue;
+        }
+        let head = header(&read_vec(src, *off, 32));
+        if head.flags & node::PHYSICAL == 0 {
+            rest.push((*hint, *off, head.xid));
+        } else if let Some(base) = head.oid.checked_mul(block).and_then(|n| off.checked_sub(n)) {
+            starts.add(head.xid, *off, base);
+            *votes.entry(base).or_insert(0) += 1;
+        }
+    }
+    // One object can be a copy inside a file, such as a disk image.
+    let apfs = |base: u64| vols.iter().any(|v| v.fs == FsKind::Apfs && v.base == base);
+    let most = votes.values().copied().max().unwrap_or(0);
+    let trusted = |base: &u64| apfs(*base) || votes.get(base).copied().unwrap_or(0) * 20 >= most;
+    starts.known.retain(|_, base| trusted(base));
+    starts.any.retain(|_, base| trusted(base));
+    let mut out: BTreeMap<u64, Group> = BTreeMap::new();
+    for (hint, off, xid) in rest {
+        let around = vols.iter().find(|v| off >= v.base && off - v.base < v.len).map(|v| v.base);
+        let base = starts.of(xid, off).or(around).unwrap_or(0);
+        out.entry(base).or_default().push((hint, off));
+    }
+    out
+}
+
+/// The metadata of a group, by block address.
+pub fn strays(place: &Place, group: &Group) -> Strays {
+    let mut out = Strays::default();
+    for (hint, off) in group.iter() {
+        if let Some(address) = place.address(*off) {
+            match hint {
+                Hint::ApfsNode => out.leaves.push(address),
+                Hint::ApfsVolume => out.volumes.push(address),
+                _ => {}
+            }
+        }
+    }
+    out
+}

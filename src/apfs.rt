@@ -3,8 +3,9 @@
 use crate::apfs_container::{self as container, current, volumes, Container, Omap, Vol};
 use crate::apfs_files::{self as files, Folders};
 use crate::apfs_node::{self as node, header, Place};
-use crate::apfs_old::{self as old, Known, Strays};
+use crate::apfs_old::{self as old, Known};
 use crate::apfs_records::Records;
+use crate::apfs_sweep as sweep;
 use crate::disk::Source;
 use crate::model::{Found, FsKind, Hint, Hints, Origin, Sink, Volume};
 use std::collections::HashSet;
@@ -180,39 +181,27 @@ pub fn sniff(sector: &[u8]) -> Option<Hint> {
         1 if &sector[32..36] == b"NXSB" => Some(Hint::ApfsContainer),
         0xD if &sector[32..36] == b"APSB" => Some(Hint::ApfsVolume),
         2 | 3 if sector[28] == 0xE && (old::is_leaf(sector) || node::is_large(sector)) => Some(Hint::ApfsNode),
+        2 | 3 if (sector[28] == 0xB || sector[28] == 0xF) && node::is_physical(sector) => Some(Hint::ApfsNode),
         _ => None,
     }
 }
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
 pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
-    for vol in vols.iter() {
-        if vol.fs != FsKind::Apfs || sink.stopped() {
-            continue;
+    let mut quiet = Quiet { inner: sink };
+    for (base, found) in sweep::group(src, hints, vols).iter() {
+        if quiet.stopped() {
+            return;
         }
-        if let Some(c) = Container::open(src, vol.base) {
-            let strays = inside(&c.place, hints);
-            let mut seen: HashSet<u64> = HashSet::new();
-            let mut quiet = Quiet { inner: &mut *sink };
-            let mut known = gather(src, &c, &mut seen, &mut quiet);
-            old::rebuild(src, &c, &mut known, &strays, &mut seen, Origin::Lost, &mut quiet);
-        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        let c = match Container::open(src, *base) {
+            Some(c) => c,
+            None => Container::without_super(src, *base),
+        };
+        let mut known = gather(src, &c, &mut seen, &mut quiet);
+        let strays = sweep::strays(&c.place, found);
+        old::rebuild(src, &c, &mut known, &strays, &mut seen, Origin::Lost, &mut quiet);
     }
-}
-
-/// The metadata that the sweep saw in a container.
-fn inside(place: &Place, hints: &Hints) -> Strays {
-    let mut out = Strays::default();
-    for (hint, off) in hints.iter() {
-        if let Some(address) = place.address(*off) {
-            match hint {
-                Hint::ApfsNode => out.leaves.push(address),
-                Hint::ApfsVolume => out.volumes.push(address),
-                _ => {}
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -619,5 +608,22 @@ mod tests {
         for f in bag.files.iter().filter(|f| f.origin == Origin::Lost) {
             assert_eq!(f.health.name(), if f.name == "a.jpg" { "unknown" } else { "poor" });
         }
+    }
+
+    #[test]
+    fn finds_where_a_container_was_once_all_its_superblocks_are_gone() {
+        let mut image = Image::new(1024, 9);
+        image.next = 500;
+        let a = image.content(1, 5000);
+        image.checkpoint(3, &[State { name: "Old", flags: 1, leaves: tree(&[(30, "a.jpg", a)]) }]);
+        image.data[..16 * 4096].fill(0);
+        // It started at 20480, which no partition table says any more.
+        let mut data = vec![0u8; 20480];
+        data.extend_from_slice(&image.data);
+        let src = Memory { data };
+        let mut bag = Bag::default();
+        harvest(&src, &hints(&src), &[], &mut bag);
+        assert_eq!(bag.list(), vec!["lost Old/Trip/a.jpg"]);
+        assert_eq!(bytes(&src, &bag.files[0]), vec![1u8; 5000]);
     }
 }
