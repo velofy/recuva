@@ -165,7 +165,8 @@ class Screen:
             return
         self.child.send("a")
         self.press(("deselect|select/deselect", "C"), ("when the destination is correct", "C"))
-        self.child.expect(r"Copy done|No file|no file", timeout=900)
+        # On NTFS it says nothing when it is done, and shows the list again.
+        self.child.expect(r"Copy done|[Nn]o file|select/deselect all", timeout=300)
 
     def close(self):
         self.child.close(force=True)
@@ -238,6 +239,7 @@ def inside(a):
     if a.recuva:
         for mode in ("quick", "deep"):
             tools[f"recuva-{mode}"] = lambda case, mode=mode: [["/recuva", "recover", case.image, f"--{mode}", "--to", case.out]]
+    about = {"when": time.strftime("%Y-%m-%d %H:%M"), "machine": " ".join(os.uname()), "cpus": os.cpu_count(), "versions": versions(tools)}
     rows = []
     print(score.HEADER)
     for name, manifest in score.images(work, a.images):
@@ -259,9 +261,9 @@ def inside(a):
                 r["said"] = said
             rows.append(r)
             print(score.row(r), flush=True)
+            # After each row: a run over all images takes long, and may be stopped.
+            Path("/work", a.json).write_text(json.dumps({**about, "rows": rows}, indent=1, ensure_ascii=False))
     score.totals(rows)
-    result = {"when": time.strftime("%Y-%m-%d %H:%M"), "machine": " ".join(os.uname()), "cpus": os.cpu_count(), "versions": versions(tools), "rows": rows}
-    Path("/work", a.json).write_text(json.dumps(result, indent=1, ensure_ascii=False))
     print(f"\nWrote {a.json}")
 
 
