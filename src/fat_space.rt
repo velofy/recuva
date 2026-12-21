@@ -1,4 +1,6 @@
-//! Which clusters of a FAT or exFAT volume are in use.
+//! Which clusters of a FAT or exFAT volume are in use, and which ones a deleted file had.
+
+use crate::fat_table::{add_piece, Pieces};
 
 /// One bit for each cluster. The numbers start at 2, as on the disk.
 #[derive(Clone, Debug)]
@@ -35,6 +37,11 @@ impl Bits {
         self.words[(i / 64) as usize] >> (i % 64) & 1 == 1
     }
 
+    /// How many clusters there are from `from` to the end of the volume.
+    pub fn room(&self, from: u32) -> u32 {
+        self.count.saturating_sub(from.saturating_sub(2))
+    }
+
     /// The first free cluster at or after `from`.
     pub fn next_free(&self, from: u32) -> Option<u32> {
         let mut c = from.max(2);
@@ -69,9 +76,47 @@ impl Bits {
                 break;
             }
         }
-        let room = self.count.saturating_sub(from.saturating_sub(2));
-        n.min(most).min(room)
+        n.min(most).min(self.room(from))
     }
+}
+
+/// The clusters that a deleted file probably had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub pieces: Pieces,
+    /// Whether it goes around clusters that are in use, which is a guess.
+    pub jumped: bool,
+    /// Whether another file has some of the clusters now.
+    pub lost: bool,
+}
+
+/// Works out the clusters of a file whose chain is gone. Systems give a file the next
+/// free clusters in order, so it had those from its first one on, except the ones that
+/// other files already used.
+pub fn infer(start: u32, want: u32, used: &Bits) -> Layout {
+    let mut out = Layout { pieces: Vec::new(), jumped: false, lost: false };
+    if used.get(start) {
+        // Another file starts or goes on here. Nothing says where the rest was.
+        out.lost = true;
+        add_piece(&mut out.pieces, start, want.min(used.room(start)));
+        return out;
+    }
+    let mut at = start;
+    let mut left = want;
+    while left > 0 {
+        let run = used.free_run(at, left);
+        add_piece(&mut out.pieces, at, run);
+        left -= run;
+        if left == 0 {
+            break;
+        }
+        match used.next_free(at.saturating_add(run)) {
+            Some(next) => at = next,
+            None => break,
+        }
+        out.jumped = true;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -119,5 +164,19 @@ mod tests {
             }
             assert_eq!(m.free_run(c, 5000), n);
         }
+    }
+    #[test]
+    fn a_deleted_file_goes_around_clusters_in_use() {
+        let mut used = Bits::new(100);
+        used.set_all(10, 5);
+        used.set_all(20, 2);
+        used.set_all(90, 12);
+        assert_eq!(infer(3, 5, &used), Layout { pieces: vec![(3, 5)], jumped: false, lost: false });
+        assert_eq!(infer(8, 9, &used), Layout { pieces: vec![(8, 2), (15, 5), (22, 2)], jumped: true, lost: false });
+        assert_eq!(infer(11, 9, &used), Layout { pieces: vec![(11, 9)], jumped: false, lost: true });
+        // The volume ends before the file does.
+        assert_eq!(infer(88, 9, &used).pieces, vec![(88, 2)]);
+        assert_eq!(infer(95, 90, &used).pieces, vec![(95, 7)]);
+        assert_eq!(infer(500, 9, &used).pieces, Vec::new());
     }
 }
