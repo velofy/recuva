@@ -67,6 +67,7 @@ mod image;
 mod inflate;
 mod jpeg;
 mod join;
+mod join_head;
 mod json;
 mod kernel;
 mod lzbitmap;
