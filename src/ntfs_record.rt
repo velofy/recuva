@@ -284,8 +284,8 @@ pub struct Record {
     pub lsn: u64,
     pub created: i64,
     pub modified: i64,
-    /// When the record itself last changed.
-    pub changed: i64,
+    /// When the record itself last changed, in 100 ns steps since 1601.
+    pub changed: u64,
     /// Its names. A DOS name is only here if there is no better one.
     pub names: Vec<Name>,
     pub streams: Vec<Stream>,
@@ -344,7 +344,7 @@ pub fn parse(b: &mut [u8], at: u64) -> Option<Record> {
                 let v = value(b, &attr);
                 out.created = text::filetime(le64(v, 0));
                 out.modified = text::filetime(le64(v, 8));
-                out.changed = text::filetime(le64(v, 16));
+                out.changed = le64(v, 16);
             }
             NAME => {
                 if let Some(n) = name(value(b, &attr)) {

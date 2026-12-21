@@ -1,0 +1,120 @@
+//! Tells which of two old files has the clusters that both had.
+//!
+//! When a file is deleted, its clusters can go to a new file, and that one can be deleted
+//! too. Both records still name the clusters, but the content is the later file's.
+
+use crate::model::{Health, Run};
+use crate::ntfs_mft::{main_stream, place_runs, Boot};
+use crate::ntfs_record::{Record, DATA};
+use crate::ntfs_tree::known_as;
+use std::collections::{BTreeMap, HashMap};
+
+/// Ranges of the source, each with the reference of the file that had it last.
+#[derive(Default)]
+struct Claims {
+    /// From a start to an end and a file. They never overlap.
+    all: BTreeMap<u64, (u64, u64)>,
+}
+
+impl Claims {
+    /// Takes what is still free of a range. Returns how many bytes other files have.
+    fn claim(&mut self, run: &Run, file: u64) -> u64 {
+        let end = run.off.saturating_add(run.len);
+        let mut at = run.off;
+        let mut lost = 0u64;
+        let mut fresh: Vec<(u64, u64)> = Vec::new();
+        if let Some((_, (stop, owner))) = self.all.range(..at).next_back() {
+            if *stop > at {
+                let next = (*stop).min(end);
+                lost += if *owner == file { 0 } else { next - at };
+                at = next;
+            }
+        }
+        for (start, (stop, owner)) in self.all.range(at..end) {
+            if *start > at {
+                fresh.push((at, *start));
+            }
+            let next = (*stop).min(end);
+            lost += if *owner == file { 0 } else { next - *start };
+            at = next;
+        }
+        if at < end {
+            fresh.push((at, end));
+        }
+        for (start, stop) in fresh {
+            self.all.insert(start, (stop, file));
+        }
+        lost
+    }
+}
+
+/// Grades the files whose clusters went to a file that was changed later. The result has the
+/// indexes of their records. Live files aren't asked about: the engine knows their clusters.
+pub fn overtaken(boot: &Boot, records: &[Record], old: bool) -> HashMap<usize, Health> {
+    let mut order: Vec<usize> = Vec::new();
+    let mut logged = true;
+    for (i, r) in records.iter().enumerate() {
+        if (old || !r.live) && r.streams.iter().any(|s| s.kind == DATA && !s.resident) {
+            order.push(i);
+            logged = logged && r.lsn != 0;
+        }
+    }
+    // Each change to a record has a place in the volume's log, and the last one of a deleted
+    // file is its deletion. A driver that keeps no log still sets the time.
+    let age = |i: &usize| -> u64 { if logged { records[*i].lsn } else { records[*i].changed } };
+    order.sort_by(|a, b| age(b).cmp(&age(a)));
+    let mut claims = Claims::default();
+    let mut out: HashMap<usize, Health> = HashMap::new();
+    for i in order {
+        let r = &records[i];
+        let main = main_stream(r).map_or(&[][..], |s| &s.runs[..]);
+        let mut size = 0u64;
+        let mut lost = 0u64;
+        for run in place_runs(boot, main).0.iter().filter(|run| !run.is_hole()) {
+            size = size.saturating_add(run.len);
+            lost = lost.saturating_add(claims.claim(run, known_as(r)));
+        }
+        if lost > 0 {
+            out.insert(i, if lost >= size { Health::Poor } else { Health::Partial });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_make::{self as make, Disk, MADE};
+    use crate::ntfs_record::{reference, ROOT};
+
+    #[test]
+    fn claims() {
+        let mut c = Claims::default();
+        assert_eq!(c.claim(&Run::new(100, 50), 1), 0);
+        assert_eq!(c.claim(&Run::new(200, 50), 2), 0);
+        assert_eq!(c.claim(&Run::new(120, 100), 3), 30 + 20);
+        assert_eq!(c.claim(&Run::new(90, 200), 4), 150);
+        assert_eq!(c.claim(&Run::new(100, 50), 1), 0);
+        assert_eq!(c.claim(&Run::new(0, u64::MAX), 5), 200);
+    }
+
+    #[test]
+    fn the_later_file_has_them() {
+        let mut v = Disk::small();
+        v.system("");
+        let files = [(30, "first", 100, 8, 10), (31, "second", 104, 2, 30), (32, "third", 106, 4, 20), (33, "whole", 104, 2, 5)];
+        for (number, title, lcn, len, minute) in files {
+            let size = len * 1024;
+            let attrs = [
+                make::standard(MADE, MADE + minute * 60),
+                make::name(reference(ROOT, 5), title, 1, false),
+                make::stored(DATA, "", 0, 0, 0, &[Run::new(lcn, len)], size, size, 1024),
+            ];
+            v.record(number, &make::record(1024, number, 2, 0, 0, &attrs));
+        }
+        let bag = v.scan();
+        let health = |name: &str| bag.get(name).health;
+        assert_eq!((health("second"), health("third")), (Health::Unknown, Health::Unknown));
+        assert_eq!((health("first"), health("whole")), (Health::Partial, Health::Poor));
+    }
+}
