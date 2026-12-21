@@ -1,8 +1,9 @@
 //! Turning APFS records into files: their folders, and where their content is.
 
 use crate::apfs_node::Place;
-use crate::apfs_records::{Extent, Inode, Records, ROOT};
-use crate::model::{push_run, Found, FsKind, Origin, Run, HOLE};
+use crate::apfs_records::{Attr, Extent, Inode, Records, ROOT};
+use crate::decmpfs;
+use crate::model::{push_run, Found, FsKind, Health, Origin, Run};
 use std::collections::{BTreeMap, HashMap};
 
 /// Finds the path of folders, and remembers it.
@@ -141,18 +142,112 @@ fn seconds(ns: u64) -> i64 {
     (ns / 1_000_000_000) as i64
 }
 
-/// The offset of the first run that isn't a hole, or `HOLE`.
-pub fn start(runs: &[Run]) -> u64 {
-    runs.iter().find(|r| !r.is_hole()).map(|r| r.off).unwrap_or(HOLE)
+/// A file's content: its data, or its resource fork if it has nothing else.
+pub struct Body {
+    pub at: Layout,
+    pub size: u64,
+    /// The attribute of a compressed file. Then `at` is its resource fork.
+    packed: Option<Vec<u8>>,
+    /// Content that is in the record of an attribute.
+    inline: Vec<u8>,
+    only_fork: bool,
+}
+
+/// The version of an attribute that was current at transaction `xid`.
+fn attr<'a>(all: &'a [Attr], name: &str, xid: u64) -> Option<&'a Attr> {
+    let mut best: Option<&Attr> = None;
+    // The newest is first, so the last one that isn't older than `xid` is the nearest.
+    for a in all.iter().filter(|a| a.name == name) {
+        if a.xid <= xid {
+            return Some(a);
+        }
+        best = Some(a);
+    }
+    best
+}
+
+/// Finds the content of a file as it was at one version of its inode. `more` has records
+/// that can fill in what `records` lacks.
+pub fn body(place: &Place, records: &Records, more: Option<&Records>, i: &Inode) -> Body {
+    let lay = |stream: u64, size: u64| -> Layout {
+        let own = records.extents_of(stream);
+        match more.map(|m| m.extents_of(stream)) {
+            Some(other) if !other.is_empty() => {
+                let mut all = own.to_vec();
+                all.extend_from_slice(other);
+                layout(place, &all, size, i.xid)
+            }
+            _ => layout(place, own, size, i.xid),
+        }
+    };
+    let mut out = Body { at: Layout::default(), size: i.size, packed: None, inline: Vec::new(), only_fork: false };
+    if i.size > 0 {
+        out.at = lay(i.stream, i.size);
+        return out;
+    }
+    let attrs = records.attrs_of(i.id);
+    if let Some(a) = attr(attrs, decmpfs::ATTRIBUTE, i.xid) {
+        out.packed = Some(a.value.clone());
+    }
+    if let Some(a) = attr(attrs, decmpfs::FORK, i.xid) {
+        out.size = a.size;
+        out.at = lay(a.stream, if a.value.is_empty() { a.size } else { 0 });
+        out.inline = a.value.clone();
+        out.only_fork = out.packed.is_none();
+    }
+    out
+}
+
+impl Body {
+    pub fn is_empty(&self) -> bool {
+        self.size == 0 && self.packed.is_none()
+    }
+
+    /// What tells this content from another: where it starts, or a hash of it.
+    pub fn mark(&self) -> u64 {
+        let start = self.at.runs.iter().find(|r| !r.is_hole()).map(|r| r.off);
+        if let Some(off) = start {
+            return off;
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for x in self.packed.iter().flatten().chain(self.inline.iter()) {
+            h = (h ^ (*x as u64)).wrapping_mul(0x100_0000_01b3);
+        }
+        h | (1 << 63)
+    }
 }
 
 /// Makes the file that an inode describes.
-pub fn build(i: &Inode, at: &Layout, name: &str, path: String, origin: Origin) -> Found {
-    let mut file = Found::new(name.to_string(), path, i.size, FsKind::Apfs, origin);
+pub fn build(i: &Inode, body: &Body, name: &str, path: String, origin: Origin) -> Found {
+    let name = if body.only_fork { format!("{}.rsrc", name) } else { name.to_string() };
+    let mut file = Found::new(name, path, body.size, FsKind::Apfs, origin);
     file.created = seconds(i.created);
     file.modified = seconds(i.modified);
-    file.runs = at.runs.clone();
+    file.runs = body.at.runs.clone();
+    file.inline = body.inline.clone();
+    if let Some(value) = body.packed.as_ref() {
+        if !decmpfs::apply(&mut file, value, body.at.runs.clone()) {
+            file.health = Health::Poor;
+        }
+    }
     file
+}
+
+/// The blocks of a file's attributes that aren't its content. The scan has to know that
+/// they are in use.
+pub fn attr_blocks(place: &Place, records: &Records, i: &Inode, body: &Body) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for a in records.attrs_of(i.id).iter() {
+        if a.stream == 0 || (a.name == decmpfs::FORK && i.size == 0) {
+            continue;
+        }
+        for run in layout(place, records.extents_of(a.stream), a.size, a.xid).runs.iter() {
+            if !run.is_hole() && !body.at.runs.contains(run) {
+                push_run(&mut out, *run);
+            }
+        }
+    }
+    out
 }
 
 /// Every name that a file has: a hard link gives it more than one.

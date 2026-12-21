@@ -1,6 +1,7 @@
 //! The records of an APFS file system tree: inodes, names, extents and attributes.
 
 use crate::apfs_node::{header, Node};
+use crate::decmpfs;
 use crate::kernel::{le16, le64, u8_at};
 use crate::text;
 
@@ -151,9 +152,10 @@ impl Records {
         let len = le16(value, 2) as usize;
         let name = c_string(key.get(10..).unwrap_or(&[]));
         let data = value.get(4..).unwrap_or(&[]);
+        let useful = name == decmpfs::ATTRIBUTE || name == decmpfs::FORK;
         if flags & 1 != 0 && data.len() >= 16 {
             self.attrs.push(Attr { file, xid, name, value: Vec::new(), stream: le64(data, 0), size: le64(data, 8) });
-        } else if flags & 2 != 0 {
+        } else if flags & 2 != 0 && useful {
             let data = data.get(..len).unwrap_or(data);
             self.attrs.push(Attr { file, xid, name, value: data.to_vec(), stream: 0, size: data.len() as u64 });
         }
