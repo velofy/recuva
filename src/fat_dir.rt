@@ -2,6 +2,7 @@
 
 use crate::kernel::{le16, le32, u8_at};
 use crate::text;
+use std::collections::HashMap;
 
 pub const ENTRY: usize = 32;
 const DELETED: u8 = 0xE5;
@@ -20,6 +21,8 @@ pub struct Entry {
     pub size: u32,
     pub created: i64,
     pub modified: i64,
+    /// Whether the first letter of the name is lost, and an underscore stands for it.
+    pub cut: bool,
 }
 
 /// Reads the entries of a directory. `wide` says that cluster numbers have an upper half.
@@ -37,7 +40,9 @@ pub fn parse(raw: &[u8], wide: bool) -> Vec<Entry> {
             continue;
         }
         let deleted = e[0] == DELETED || ended;
-        let name = match long_name(raw, i, deleted) {
+        let long = long_name(raw, i, deleted);
+        let cut = long.is_none() && e[0] == DELETED;
+        let name = match long {
             Some(long) => long,
             None => short_name(e),
         };
@@ -49,9 +54,50 @@ pub fn parse(raw: &[u8], wide: bool) -> Vec<Entry> {
             size: le32(e, 28),
             created: created(e),
             modified: text::dos_time(le16(e, 24), le16(e, 22)),
+            cut,
         });
     }
+    restore_letters(&mut out);
     out
+}
+
+/// What the names of a camera's files have in common: `MG_` and `JPG` in `IMG_0001.JPG`.
+fn pattern(name: &str) -> Option<String> {
+    let dot = name.rfind('.')?;
+    let from = name.char_indices().nth(1)?.0;
+    let to = name.char_indices().nth(4)?.0;
+    if to > dot { None } else { Some(format!("{}{}", &name[from..to], &name[dot..]).to_uppercase()) }
+}
+
+/// Finds the first letter of deleted names that have no long name to give it. macOS
+/// writes a file `._photo.jpg` for `photo.jpg`, and its long name has the letter. Else,
+/// if all the other names in the folder that are alike start with one letter, it is that.
+fn restore_letters(all: &mut [Entry]) {
+    let mut doubles: HashMap<String, String> = HashMap::new();
+    // No letter stands for names that are alike but start with different ones.
+    let mut alike: HashMap<String, Option<char>> = HashMap::new();
+    for e in all.iter().filter(|e| !e.cut) {
+        if let Some(rest) = e.name.strip_prefix("._") {
+            if let Some((at, _)) = rest.char_indices().nth(1) {
+                doubles.insert(rest[at..].to_uppercase(), rest.to_string());
+            }
+        } else if let (Some(key), Some(first)) = (pattern(&e.name), e.name.chars().next()) {
+            let known = alike.entry(key).or_insert(Some(first));
+            if *known != Some(first) {
+                *known = None;
+            }
+        }
+    }
+    for e in all.iter_mut().filter(|e| e.cut) {
+        let rest = e.name[1..].to_string();
+        if let Some(name) = doubles.get(&rest.to_uppercase()) {
+            e.name = name.clone();
+            e.cut = false;
+        } else if let Some(Some(first)) = pattern(&e.name).and_then(|key| alike.get(&key)) {
+            e.name = format!("{}{}", first, rest);
+            e.cut = false;
+        }
+    }
 }
 
 /// The volume's label, which is an entry of the root directory.
@@ -389,5 +435,20 @@ pub mod tests {
         let all = parse(&raw, true);
         assert_eq!(all.len(), 2);
         assert!(!all[0].deleted && all[1].deleted && all[1].name == "OLD.JPG");
+    }
+
+    #[test]
+    fn first_letters_come_from_the_folder() {
+        let mut raw = short(b"\xE5MG_0001JPG", 0x20, 9, 1);
+        raw.extend(short(b"\xE5LAIN   JPG", 0x20, 9, 1));
+        raw.extend(short(b"\xE5SC_0001NEF", 0x20, 9, 1));
+        raw.extend(long("IMG_0002.JPG", short(b"IMG_0002JPG", 0x20, 9, 1)));
+        let mut double = long("._Plain.jpg", short(b"_PLAI~1 JPG", 0x22, 9, 1));
+        delete(&mut double);
+        raw.extend(double);
+        raw.extend(short(b"DSC_0002NEF", 0x20, 9, 1));
+        raw.extend(short(b"ASC_0003NEF", 0x20, 9, 1));
+        let names: Vec<String> = parse(&raw, true).iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names[..3], ["IMG_0001.JPG", "Plain.jpg", "_SC_0001.NEF"]);
     }
 }
