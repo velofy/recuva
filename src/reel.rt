@@ -7,7 +7,7 @@ use crate::ranges::Ranges;
 const FIRST: u64 = 64 * 1024;
 const MOST: u64 = 1024 * 1024;
 
-pub struct Tape<'a> {
+pub struct Reel<'a> {
     pub src: &'a dyn Source,
     pub used: &'a Ranges,
     /// The end of the source.
@@ -21,9 +21,9 @@ pub struct Tape<'a> {
     step: u64,
 }
 
-impl<'a> Tape<'a> {
-    pub fn new(src: &'a dyn Source, used: &'a Ranges, off: u64, end: u64) -> Tape<'a> {
-        Tape { src, used, end: end.min(src.size()), buf: Vec::new(), runs: Vec::new(), next: off, step: FIRST }
+impl<'a> Reel<'a> {
+    pub fn new(src: &'a dyn Source, used: &'a Ranges, off: u64, end: u64) -> Reel<'a> {
+        Reel { src, used, end: end.min(src.size()), buf: Vec::new(), runs: Vec::new(), next: off, step: FIRST }
     }
 
     /// Reads on where it stopped. Returns false at the end of the source, and in front of
@@ -93,7 +93,7 @@ impl<'a> Tape<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::Tape;
+    use super::Reel;
     use crate::disk::Memory;
     use crate::model::Run;
     use crate::ranges::Ranges;
@@ -103,19 +103,19 @@ mod tests {
         let data: Vec<u8> = (0..200_000u32).map(|i| (i / 512) as u8).collect();
         let src = Memory { data };
         let used = Ranges::build(vec![(81920, 4096)]);
-        let mut tape = Tape::new(&src, &used, 1024, 200_000);
-        assert!(!tape.reach(100_000));
-        assert_eq!(tape.buf.len(), 80896);
-        assert!(tape.at_wall());
-        tape.splice(80896, 86016);
-        assert!(tape.reach(100_000));
-        assert_eq!(tape.buf[80896], (86016 / 512) as u8);
-        assert_eq!(tape.place(80895), 81919);
-        assert_eq!(tape.place(80896), 86016);
-        assert_eq!(tape.runs(81000), vec![Run::new(1024, 80896), Run::new(86016, 104)]);
+        let mut reel = Reel::new(&src, &used, 1024, 200_000);
+        assert!(!reel.reach(100_000));
+        assert_eq!(reel.buf.len(), 80896);
+        assert!(reel.at_wall());
+        reel.splice(80896, 86016);
+        assert!(reel.reach(100_000));
+        assert_eq!(reel.buf[80896], (86016 / 512) as u8);
+        assert_eq!(reel.place(80895), 81919);
+        assert_eq!(reel.place(80896), 86016);
+        assert_eq!(reel.runs(81000), vec![Run::new(1024, 80896), Run::new(86016, 104)]);
         // A splice into the middle forgets what came after it.
-        tape.splice(4096, 0);
-        assert_eq!(tape.runs(1 << 20), vec![Run::new(1024, 4096)]);
-        assert!(tape.more() && tape.buf[4096] == 0);
+        reel.splice(4096, 0);
+        assert_eq!(reel.runs(1 << 20), vec![Run::new(1024, 4096)]);
+        assert!(reel.more() && reel.buf[4096] == 0);
     }
 }
