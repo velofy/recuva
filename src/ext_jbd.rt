@@ -1,0 +1,381 @@
+//! The journal of ext3 and ext4 (jbd2). It holds whole copies of the metadata blocks that
+//! each transaction changed: inode tables, folders and index blocks. The log runs in a
+//! circle, so copies from long before the last one are still there.
+
+use crate::disk::read_vec;
+use crate::ext_fs::Fs;
+use crate::ext_inode::{Inode, FLAG_EXTENTS};
+use crate::ext_map::{self, Budget};
+use crate::kernel::{be16, be32, be64, le32, u8_at};
+use crate::model::{Run, Sink};
+use std::collections::HashMap;
+
+pub const MAGIC: u32 = 0xC03B_3998;
+const DESCRIPTOR: u32 = 1;
+const COMMIT: u32 = 2;
+const SUPER_V1: u32 = 3;
+const SUPER_V2: u32 = 4;
+const INCOMPAT_64BIT: u32 = 0x2;
+const INCOMPAT_CSUM_V2: u32 = 0x8;
+const INCOMPAT_CSUM_V3: u32 = 0x10;
+const TAG_ESCAPED: u32 = 1;
+const TAG_SAME_UUID: u32 = 2;
+const TAG_LAST: u32 = 8;
+/// How much of the log one read takes.
+const BATCH: u64 = 4 * 1024 * 1024;
+
+/// The fields of a journal's superblock.
+#[derive(Clone, Debug)]
+pub struct Head {
+    pub block: u64,
+    /// Blocks in the journal, and the first one of the log.
+    pub max: u64,
+    pub first: u64,
+    /// The first transaction that isn't in the file system yet, and its block. The block is
+    /// 0 if the volume was unmounted cleanly.
+    pub sequence: u32,
+    pub start: u64,
+    pub incompat: u32,
+    pub uuid: [u8; 16],
+}
+
+impl Head {
+    pub fn parse(b: &[u8]) -> Option<Head> {
+        let kind = be32(b, 4);
+        if be32(b, 0) != MAGIC || (kind != SUPER_V1 && kind != SUPER_V2) || b.len() < 1024 {
+            return None;
+        }
+        let block = be32(b, 12) as u64;
+        let max = be32(b, 16) as u64;
+        let first = be32(b, 20) as u64;
+        if !block.is_power_of_two() || !(1024..=65536).contains(&block) || first == 0 || first >= max {
+            return None;
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&b[48..64]);
+        // The first version has no features.
+        let incompat = if kind == SUPER_V2 { be32(b, 40) } else { 0 };
+        Some(Head { block, max, first, sequence: be32(b, 24), start: be32(b, 28) as u64, incompat, uuid })
+    }
+
+    fn summed(&self) -> bool {
+        self.incompat & (INCOMPAT_CSUM_V2 | INCOMPAT_CSUM_V3) != 0
+    }
+}
+
+/// What a descriptor block says about one of the blocks that follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tag {
+    pub block: u64,
+    pub flags: u32,
+    pub sum: u32,
+}
+
+/// Reads the tags of a descriptor block. Also gives the journal's UUID that it holds.
+pub fn tags(head: &Head, b: &[u8]) -> (Vec<Tag>, Option<[u8; 16]>) {
+    let v3 = head.incompat & INCOMPAT_CSUM_V3 != 0;
+    let wide = head.incompat & INCOMPAT_64BIT != 0;
+    let size = if v3 { 16 } else if wide { 12 } else { 8 };
+    let end = b.len() - if head.summed() { 4 } else { 0 };
+    let mut out = Vec::new();
+    let mut uuid = None;
+    let mut at = 12usize;
+    while at + size <= end {
+        let low = be32(b, at) as u64;
+        let (flags, sum, high) = if v3 {
+            (be32(b, at + 4), be32(b, at + 12), be32(b, at + 8) as u64)
+        } else {
+            (be16(b, at + 6) as u32, be16(b, at + 4) as u32, be32(b, at + 8) as u64)
+        };
+        at += size;
+        if flags & TAG_SAME_UUID == 0 {
+            if at + 16 > end {
+                break;
+            }
+            let mut u = [0u8; 16];
+            u.copy_from_slice(&b[at..at + 16]);
+            uuid = Some(u);
+            at += 16;
+        }
+        out.push(Tag { block: low | if wide { high << 32 } else { 0 }, flags, sum });
+        if flags & TAG_LAST != 0 {
+            break;
+        }
+    }
+    (out, uuid)
+}
+
+/// A copy of a block in the journal.
+#[derive(Clone, Copy, Debug)]
+pub struct Kept {
+    /// Its place in time: transactions count up from it.
+    pub when: u64,
+    /// Where the copy is on the source.
+    pub off: u64,
+    pub sequence: u32,
+    pub flags: u32,
+    pub sum: u32,
+}
+
+/// The parts of the source that hold a journal, as one list of blocks.
+struct Strip {
+    block: u64,
+    /// The first block's index of each run, and its place.
+    runs: Vec<(u64, Run)>,
+}
+
+impl Strip {
+    fn new(block: u64, runs: Vec<Run>) -> Strip {
+        let mut all = Vec::new();
+        let mut index = 0u64;
+        for r in runs {
+            let count = r.len / block;
+            all.push((index, r));
+            index += count;
+        }
+        Strip { block, runs: all }
+    }
+
+    fn at(&self, index: u64) -> Option<u64> {
+        let n = self.runs.partition_point(|r| r.0 <= index);
+        let (first, run) = self.runs.get(n.checked_sub(1)?)?;
+        let skip = (index - first) * self.block;
+        if run.is_hole() || skip >= run.len { None } else { Some(run.off + skip) }
+    }
+}
+
+pub struct Log {
+    pub head: Head,
+    /// Every copy of each block of the volume, from the oldest to the newest.
+    pub kept: HashMap<u64, Vec<Kept>>,
+    /// When each transaction was committed, in seconds since 1970.
+    pub times: HashMap<u64, i64>,
+    seed: u32,
+}
+
+/// A descriptor block, while the log is read.
+struct Found {
+    index: u64,
+    sequence: u32,
+    tags: Vec<Tag>,
+}
+
+impl Log {
+    /// Reads the journal of a volume.
+    pub fn open(fs: &Fs, budget: &mut Budget, sink: &mut dyn Sink) -> Option<Log> {
+        if fs.sb.journal == 0 {
+            return None;
+        }
+        for inode in [fs.inode(fs.sb.journal), saved_inode(fs)] {
+            let inode = match inode {
+                Some(i) if i.is_file() && i.size >= fs.sb.block => i,
+                _ => continue,
+            };
+            let l = ext_map::layout(fs, fs, &inode, false, budget);
+            let strip = Strip::new(fs.sb.block, l.runs);
+            let start = match strip.at(0) {
+                Some(at) => at,
+                None => continue,
+            };
+            if let Some(head) = Head::parse(&read_vec(fs.src, start, 1024)) {
+                if head.block == fs.sb.block {
+                    return Some(Log::read(fs, head, &strip, sink));
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads the whole log, and not just the part that a mount would replay.
+    fn read(fs: &Fs, head: Head, strip: &Strip, sink: &mut dyn Sink) -> Log {
+        let seed = fs.crc.update(!0, &head.uuid);
+        let mut log = Log { head, kept: HashMap::new(), times: HashMap::new(), seed };
+        let mut found: Vec<Found> = Vec::new();
+        // The blocks that start with the journal's magic number. They hold no data now.
+        let mut used: HashMap<u64, u64> = HashMap::new();
+        let block = log.head.block;
+        for (first, run) in strip.runs.iter() {
+            let mut done = 0u64;
+            while done < run.len && !run.is_hole() && !sink.stopped() {
+                let n = BATCH.min(run.len - done);
+                let data = read_vec(fs.src, run.off + done, n as usize);
+                for (i, b) in data.chunks_exact(block as usize).enumerate() {
+                    let index = first + done / block + i as u64;
+                    if be32(b, 0) != MAGIC || index < log.head.first || index >= log.head.max {
+                        continue;
+                    }
+                    used.insert(index, u64::MAX);
+                    log.header(fs, index, b, &mut found);
+                }
+                done += n;
+            }
+        }
+        log.keep(strip, found, used);
+        log
+    }
+
+    /// Takes one block that starts with the journal's magic number.
+    fn header(&mut self, fs: &Fs, index: u64, b: &[u8], found: &mut Vec<Found>) {
+        let sequence = be32(b, 8);
+        match be32(b, 4) {
+            DESCRIPTOR => {
+                let (tags, _) = tags(&self.head, b);
+                if !self.head.summed() || self.tail_fits(fs, b) {
+                    found.push(Found { index, sequence, tags });
+                }
+            }
+            COMMIT => {
+                self.times.insert(self.when(sequence), be64(b, 48) as i64);
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks the sum at the end of a descriptor block.
+    fn tail_fits(&self, fs: &Fs, b: &[u8]) -> bool {
+        let end = b.len() - 4;
+        fs.crc.update(fs.crc.update(self.seed, &b[..end]), &[0, 0, 0, 0]) == be32(b, end)
+    }
+
+    /// Orders the transactions. Their numbers can wrap, so they count from the journal's own.
+    fn when(&self, sequence: u32) -> u64 {
+        let from = sequence.wrapping_sub(self.head.sequence) as i32 as i64;
+        ((1i64 << 32) + from) as u64
+    }
+
+    /// Finds the data blocks of each descriptor. Where two claim the same block of the log,
+    /// the later transaction has overwritten the other's.
+    fn keep(&mut self, strip: &Strip, found: Vec<Found>, mut used: HashMap<u64, u64>) {
+        let span = self.head.max - self.head.first;
+        for f in found.iter() {
+            for i in 0..f.tags.len() as u64 {
+                let index = self.head.first + (f.index - self.head.first + 1 + i) % span;
+                let when = self.when(f.sequence);
+                let owner = used.entry(index).or_insert(when);
+                *owner = when.max(*owner);
+            }
+        }
+        for f in found.iter() {
+            let when = self.when(f.sequence);
+            for (i, t) in f.tags.iter().enumerate() {
+                let index = self.head.first + (f.index - self.head.first + 1 + i as u64) % span;
+                if used.get(&index) != Some(&when) {
+                    continue;
+                }
+                if let Some(off) = strip.at(index) {
+                    let kept = Kept { when, off, sequence: f.sequence, flags: t.flags, sum: t.sum };
+                    self.kept.entry(t.block).or_default().push(kept);
+                }
+            }
+        }
+        for all in self.kept.values_mut() {
+            all.sort_by(|a, b| a.when.cmp(&b.when));
+        }
+    }
+
+    /// Reads a copy. Gives nothing if its checksum says that it was overwritten.
+    pub fn data(&self, fs: &Fs, k: &Kept) -> Option<Vec<u8>> {
+        let mut b = read_vec(fs.src, k.off, self.head.block as usize);
+        if self.head.summed() {
+            let c = fs.crc.update(fs.crc.update(self.seed, &k.sequence.to_be_bytes()), &b);
+            let mask = if self.head.incompat & INCOMPAT_CSUM_V3 != 0 { u32::MAX } else { 0xFFFF };
+            if c & mask != k.sum {
+                return None;
+            }
+        }
+        if k.flags & TAG_ESCAPED != 0 {
+            // The block itself starts with the magic number, and the journal has zeros there.
+            b[..4].copy_from_slice(&MAGIC.to_be_bytes());
+        }
+        Some(b)
+    }
+}
+
+/// The journal's inode as the superblock remembers it: 15 words of its map, and its size.
+fn saved_inode(fs: &Fs) -> Option<Inode> {
+    let saved = &fs.sb.journal_map;
+    if saved.len() < 68 {
+        return None;
+    }
+    let mut raw = vec![0u8; 128];
+    raw[1] = 0x81;
+    raw[26] = 1;
+    raw[4..8].copy_from_slice(&saved[64..68]);
+    raw[108..112].copy_from_slice(&saved[60..64]);
+    raw[40..100].copy_from_slice(&saved[..60]);
+    if u8_at(saved, 0) == 0x0A && u8_at(saved, 1) == 0xF3 && le32(saved, 0) != 0 {
+        raw[32..36].copy_from_slice(&FLAG_EXTENTS.to_le_bytes());
+    }
+    Some(Inode::parse(fs.sb.journal, &raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::{Memory, Source};
+    use crate::ext_make::{Catch, Journal, Maker, BLOCK};
+
+    fn open(m: &Maker) -> (Log, Vec<Option<Vec<u8>>>, Vec<u64>) {
+        let src = Memory { data: m.data.clone() };
+        let fs = Fs::open(&src, 0, src.size()).unwrap();
+        let log = Log::open(&fs, &mut Budget::new(), &mut Catch { files: Vec::new() }).unwrap();
+        let kept = log.kept.get(&300).cloned().unwrap_or_default();
+        let data = kept.iter().map(|k| log.data(&fs, k)).collect();
+        let when = kept.iter().map(|k| k.when).collect();
+        (log, data, when)
+    }
+
+    #[test]
+    fn reads_every_copy_in_order() {
+        for incompat in [0u32, INCOMPAT_64BIT, INCOMPAT_CSUM_V2, INCOMPAT_CSUM_V3 | INCOMPAT_64BIT] {
+            let mut m = Maker::new(128);
+            let mut j = Journal::new(&mut m, 1000, 20, incompat);
+            j.commit(&mut m, &[(300, vec![1u8; BLOCK]), (301, vec![9u8; BLOCK])]);
+            j.commit(&mut m, &[(300, vec![2u8; BLOCK])]);
+            let (log, data, when) = open(&m);
+            assert_eq!(data, vec![Some(vec![1u8; BLOCK]), Some(vec![2u8; BLOCK])], "features {}", incompat);
+            assert!(when[0] < when[1]);
+            assert_eq!(log.kept.len(), 2);
+            assert_eq!(log.times.get(&when[1]), Some(&1_700_000_002));
+        }
+    }
+
+    #[test]
+    fn restores_the_magic_of_an_escaped_block() {
+        let mut m = Maker::new(128);
+        let mut b = vec![5u8; BLOCK];
+        b[..4].copy_from_slice(&MAGIC.to_be_bytes());
+        Journal::new(&mut m, 1000, 20, INCOMPAT_CSUM_V3).commit(&mut m, &[(300, b.clone())]);
+        assert_eq!(open(&m).1, vec![Some(b)]);
+    }
+
+    #[test]
+    fn drops_what_the_log_has_overwritten() {
+        for incompat in [0u32, INCOMPAT_CSUM_V3] {
+            let mut m = Maker::new(128);
+            // A log of 7 blocks. The third transaction wraps, and covers the first one's
+            // descriptor and one block of the second.
+            let mut j = Journal::new(&mut m, 1000, 8, incompat);
+            j.commit(&mut m, &[(300, vec![1u8; BLOCK])]);
+            j.commit(&mut m, &[(300, vec![2u8; BLOCK])]);
+            j.commit(&mut m, &[(300, vec![3u8; BLOCK]), (301, vec![4u8; BLOCK])]);
+            let (log, data, _) = open(&m);
+            assert_eq!(data, vec![Some(vec![2u8; BLOCK]), Some(vec![3u8; BLOCK])]);
+            assert_eq!(log.kept[&301].len(), 1);
+        }
+    }
+
+    #[test]
+    fn finds_the_journal_from_the_superblock() {
+        let mut m = Maker::new(128);
+        let mut j = Journal::new(&mut m, 1000, 20, 0);
+        j.commit(&mut m, &[(300, vec![1u8; BLOCK])]);
+        let at = m.place(8);
+        let map = m.data[at + 40..at + 100].to_vec();
+        m.data[1024 + 253] = 1;
+        m.data[1024 + 268..1024 + 328].copy_from_slice(&map);
+        m.data[1024 + 332..1024 + 336].copy_from_slice(&(20 * BLOCK as u32).to_le_bytes());
+        m.data[at..at + 128].fill(0);
+        assert_eq!(open(&m).1.len(), 1);
+    }
+}

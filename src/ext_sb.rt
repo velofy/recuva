@@ -47,7 +47,7 @@ pub struct Super {
     pub label: String,
     /// The inode of the journal, or 0.
     pub journal: u32,
-    /// The superblock's own copy of the journal inode's block map, if it has one.
+    /// The superblock's own copy of the journal inode's block map and size, if it has one.
     pub journal_map: Vec<u8>,
     /// The two groups with backups, for a volume with `sparse_super2`.
     pub backups: [u32; 2],
@@ -123,8 +123,8 @@ impl Super {
         uuid.copy_from_slice(&b[104..120]);
         let name = &b[120..136];
         let end = name.iter().position(|x| *x == 0).unwrap_or(16);
-        // Type 1 says that the copy of the journal's inode is there: 15 words of its map.
-        let journal_map = if u8_at(b, 253) == 1 { b[268..328].to_vec() } else { Vec::new() };
+        // Type 1 says that the journal's inode is copied here: 15 words of its map, and its size.
+        let journal_map = if u8_at(b, 253) == 1 { b[268..336].to_vec() } else { Vec::new() };
         Some(Super {
             block,
             blocks,
