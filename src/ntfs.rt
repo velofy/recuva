@@ -1,12 +1,46 @@
 //! NTFS: the MFT, deleted records, and records that outlived a format.
 
-use crate::disk::Source;
-use crate::model::{Hint, Hints, Sink, Volume};
-use crate::ntfs_mft as mft;
+use crate::disk::{read_vec, Source};
+use crate::model::{FsKind, Hint, Hints, Sink, Volume};
+use crate::ntfs_mft::{self as mft, Boot, Mft};
+use crate::ntfs_record as record;
+use crate::text;
 
 /// Recognizes the file system that starts at `base`. `len` is the room it may take.
-pub fn probe(_src: &dyn Source, _base: u64, _len: u64) -> Option<Volume> {
-    None
+pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
+    let (boot, table) = find(src, base, len)?;
+    Some(Volume {
+        fs: FsKind::Ntfs,
+        base: boot.base,
+        len: boot.bytes().saturating_add(boot.sector).min(src.size().saturating_sub(boot.base)),
+        label: label(src, &table),
+        block: boot.cluster as u32,
+        lost: false,
+    })
+}
+
+/// Finds a volume's boot sector and its file table.
+fn find(src: &dyn Source, base: u64, _len: u64) -> Option<(Boot, Mft)> {
+    let boot = mft::boot(&read_vec(src, base, 512), base)?;
+    let table = Mft::open(src, &boot)?;
+    Some((boot, table))
+}
+
+/// The volume's name, from the record of `$Volume`.
+fn label(src: &dyn Source, table: &Mft) -> String {
+    let mirror = table.boot.place(table.boot.mirror).saturating_add(3 * table.boot.record as u64);
+    for at in [table.map.place(3 * table.boot.record as u64), Some(mirror)] {
+        let mut b = read_vec(src, at.unwrap_or(u64::MAX), table.boot.record);
+        if record::parse(&mut b, 0).is_none() {
+            continue;
+        }
+        for attr in record::attributes(&b) {
+            if attr.kind == record::VOLUME_NAME {
+                return text::utf16le(record::value(&b, &attr));
+            }
+        }
+    }
+    String::new()
 }
 
 /// Reports every live and deleted file that the volume's own records describe.
@@ -26,3 +60,22 @@ pub fn sniff(b: &[u8]) -> Option<Hint> {
 
 /// Reports files from what the sweep saw, that `scan` can't reach.
 pub fn harvest(_src: &dyn Source, _hints: &Hints, _vols: &[Volume], _sink: &mut dyn Sink) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_make as make;
+
+    #[test]
+    fn recognizes_a_volume() {
+        let mut v = make::Disk::small();
+        v.system("Été 🎉");
+        let src = v.source();
+        let vol = probe(&src, 1 << 20, 4 << 20).unwrap();
+        assert_eq!((vol.fs, vol.base, vol.len, vol.block), (FsKind::Ntfs, 1 << 20, 4 << 20, 1024));
+        assert_eq!(vol.label, "Été 🎉");
+        assert!(probe(&src, 0, src.size()).is_none());
+        // The boot sector alone isn't a volume.
+        assert!(probe(&make::Disk::small().source(), 1 << 20, 4 << 20).is_none());
+    }
+}
