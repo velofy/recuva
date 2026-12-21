@@ -151,7 +151,7 @@ impl Walk for Fragments {
 pub fn carve(tape: Tape, brand: &[u8], used: &Ranges) -> Option<Carved> {
     let mut w = Window::new(tape);
     let mut walk = Fragments { at: 0, number: 0, tracks: Vec::new(), due: Vec::new(), data: 0 };
-    let rules = Rules { used, reach: 256 * 1024 * 1024, steps: 2 };
+    let rules = Rules { used, reach: 256 * 1024 * 1024, steps: 2, weak: false };
     let path = follow(&mut w, &mut walk, &rules);
     if walk.data == 0 && path.torn == 0 {
         return None;

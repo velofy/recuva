@@ -128,7 +128,7 @@ pub fn carve_packets(src: &dyn Source, size: usize, off: u64, end: u64, used: &R
     }
     let mut w = Window::new(Tape::new(src, off, end));
     let mut walk = Packets { at: 0, size: size as u64 };
-    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 12 });
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 12, weak: false });
     let ext = if size == 188 { "ts" } else { "m2ts" };
     if walk.at < 40 * size as u64 { None } else { made(&w, walk.at, path, used, ext, String::new(), 0) }
 }
@@ -244,7 +244,7 @@ pub fn carve_program(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Opt
     }
     let mut w = Window::new(Tape::new(src, off, end));
     let mut walk = Packs { at: 0, count: 0, disc: false, kinds: 0, form: 0, time: 0 };
-    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 4 });
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 512 << 20, steps: 4, weak: false });
     let ext = if walk.disc { "vob" } else { "mpg" };
     if walk.count < 4 { None } else { made(&w, walk.at, path, used, ext, String::new(), 0) }
 }

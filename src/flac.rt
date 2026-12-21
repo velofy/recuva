@@ -315,7 +315,7 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
         most: if most > 0 { most + 1 } else { raw.min(1 << 20) },
         by_sample: false,
     };
-    let path = follow(&mut w, &mut walk, &Rules { used, reach: 128 << 20, steps: 1 });
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 128 << 20, steps: 1, weak: false });
     if walk.samples == 0 {
         return None;
     }

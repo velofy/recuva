@@ -109,7 +109,7 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
     }
     let mut walk = Packets { at: head.len() as u64, end: f.size, data: 0, packet: f.packet, mark: false };
     let reach = f.size.saturating_mul(4).clamp(64 << 20, 1 << 30);
-    let path = follow(&mut w, &mut walk, &Rules { used, reach, steps: 6 });
+    let path = follow(&mut w, &mut walk, &Rules { used, reach, steps: 6, weak: false });
     let ext = if f.video { "wmv" } else { "wma" };
     made(&w, f.size, Path { torn: 0, ..path }, used, ext, f.name, f.created)
 }

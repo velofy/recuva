@@ -70,7 +70,7 @@ pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carv
         return None;
     }
     let mut walk = Chunks { at: if caf { 8 } else { 12 }, end: size, sound: false, name: (0, 0) };
-    let rules = Rules { used, reach: 256 << 20, steps: 1 };
+    let rules = Rules { used, reach: 256 << 20, steps: 1, weak: false };
     let mut path = follow(&mut w, &mut walk, &rules);
     if !walk.sound {
         return None;

@@ -95,7 +95,7 @@ fn plays(b: &[u8]) -> bool {
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     let mut w = Window::new(Tape::new(src, off, end));
     let mut walk = Tracks { at: 14, left: w.be16(10) };
-    let path = follow(&mut w, &mut walk, &Rules { used, reach: 16 << 20, steps: 2 });
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 16 << 20, steps: 2, weak: false });
     let size = walk.at.max(path.torn);
     if size <= 14 {
         return None;

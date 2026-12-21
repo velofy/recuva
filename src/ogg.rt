@@ -110,7 +110,7 @@ impl Walk for Pages {
 pub fn carve(src: &dyn Source, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
     let mut w = Window::new(Tape::new(src, off, end));
     let mut walk = Pages { at: 0, streams: [Stream::default(); 6] };
-    let path = follow(&mut w, &mut walk, &Rules { used, reach: 64 << 20, steps: 2 });
+    let path = follow(&mut w, &mut walk, &Rules { used, reach: 64 << 20, steps: 2, weak: false });
     if walk.at == 0 {
         return None;
     }
