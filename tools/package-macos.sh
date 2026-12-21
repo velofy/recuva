@@ -10,8 +10,8 @@ lipo -create -output dist/recuva/recuva target/{aarch64,x86_64}-apple-darwin/rel
 codesign --force --sign - dist/recuva/recuva
 cp README.md LICENSE dist/recuva/
 tar -C dist -czf dist/recuva-macos-universal.tar.gz recuva
-if [ -x desktop/bundle-macos.sh ]; then
-  desktop/bundle-macos.sh dist/recuva/recuva dist
-fi
+desktop/bundle-macos.sh universal
+ditto -c -k --keepParent dist/Recuva.app dist/recuva-macos-app.zip
+rm -r dist/Recuva.app
 rm -r dist/recuva
 ls -l dist
