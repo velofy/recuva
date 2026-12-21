@@ -1,480 +1,762 @@
-//! Following a file from element to element, and over the gaps of one that was stored in pieces.
+//! Finding the lost pieces of a JPEG.
 //!
-//! Most formats are a chain: each element says where the next one starts. Where the chain
-//! breaks at a cluster's edge, the file goes on somewhere further, and only the right place
-//! continues the chain.
+//! A photo that was stored in pieces decodes up to the end of its first piece and then breaks.
+//! The next piece starts at some cluster of the disk, and the photo itself says which one: only
+//! there do the codes go on, and the picture with them, down to its last block and the EOI marker.
+//!
+//! So a join is a pair: the cluster boundary where the last piece ends, and the cluster where the
+//! next one starts. The decoder breaks a little after the first, and the second is most often a
+//! little further on, so the search begins there and widens. Every pair is tried by decoding on.
+//! Most of them break at once, and most others show a picture that doesn't fit the rows above it.
+//! A pair that goes on for long is followed first: its piece is joined, and the search goes on
+//! from the end of that one, up to the pair that ends the image exactly.
 
-use crate::carve::{self, Carved};
-use crate::model::Health;
+use crate::jpeg::{BETWEEN, Decoder, Scan, Stop};
 use crate::ranges::Ranges;
-use crate::tape::{whole_blocks, Tape, Window};
-use crate::text::{plausible, safe_name};
+use crate::reel::Reel;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Step {
-    /// The element fits, and there may be another.
-    More,
-    /// The file ends where the walk is now.
-    End,
-    /// There is no element here, and the file could end here: this is a sector's end.
-    Maybe,
-    /// There is no element here. The one before may have been cut short.
-    Bad,
-    /// The element's header fits, but its content fails its own check. The walk is after it.
-    Torn,
+/// Clusters are at least this large on every common disk, and larger ones are multiples of it.
+pub const CLUSTER: u64 = 4096;
+/// How far forward the search looks for all likely breaks, and for the likeliest ones.
+const NEAR: u64 = 8 * 1024 * 1024;
+const FAR: u64 = 96 * 1024 * 1024;
+/// How far it looks in front of the file.
+const BEHIND: u64 = 32 * 1024 * 1024;
+/// What a trial decodes at first.
+const TASTE: usize = 12 * 1024;
+/// What it decodes at most. The rest is decoded only if the pair is followed.
+const MEAL: usize = 40 * 1024;
+/// A piece of this many bytes that fits is followed before the search goes on.
+const PROMISING: usize = 24 * 1024;
+/// The trust that makes a pair good enough to follow at once.
+const SURE: f64 = 8.0;
+/// The trust that the last pair needs to call an image whole. A tail of a few units can fit by
+/// chance.
+const CERTAIN: f64 = 7.0;
+/// What a search costs at most that doesn't look at the picture.
+const BOLD: u64 = 12 * 1024 * 1024;
+/// How many pieces are joined at most.
+const PIECES: usize = 12;
+
+/// A pair that decodes for a while.
+#[derive(Clone, Copy, Debug)]
+struct Join {
+    /// Where the last piece ends, in the file.
+    cut: usize,
+    /// Where the next one starts, on the disk.
+    next: u64,
+    /// How many bytes behind the cut make sense.
+    good: usize,
+    whole: bool,
+    /// How much speaks for it: about the logarithm of the odds.
+    trust: f64,
+    /// Whether the brightness of the picture was compared, which says the most.
+    shown: bool,
 }
 
-/// A walk over a file's elements. A copy of it is a place to go back to, so it has to be small.
-pub trait Walk: Clone {
-    /// Where the next element starts.
-    fn at(&self) -> u64;
-    fn step(&mut self, w: &mut Window) -> Step;
-    /// Whether what comes next, after a gap, belongs to this file and not to one like it.
-    fn same(&self, _w: &mut Window) -> bool {
-        true
-    }
-    /// About how many bytes it takes to check the elements up to `to`.
-    fn cost(&self, to: u64) -> u64 {
-        to - self.at()
-    }
+/// Where a piece may end, and how much speaks for it.
+#[derive(Clone, Copy, Debug)]
+struct Cut {
+    at: usize,
+    trust: f64,
 }
 
-pub struct Rules<'r> {
-    pub used: &'r Ranges,
-    /// How far on the next piece may be.
-    pub reach: u64,
-    /// How many elements have to fit after a gap.
-    pub steps: u32,
+/// What the picture is like in front of a cut.
+struct Habit {
+    /// The mean roughness, if there is a row to compare with.
+    rough: Option<f64>,
+    /// The kinship of a progressive scan's blocks.
+    kin: Option<f64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Path {
-    /// The walk got to the file's end.
-    pub whole: bool,
-    /// A piece's last block couldn't be proved, only guessed.
-    pub guessed: bool,
-    pub joins: u32,
-    /// Where the element ends that the walk couldn't get over, if its header fits, or 0.
-    pub torn: u64,
+struct Mender<'t, 'a> {
+    reel: &'t mut Reel<'a>,
+    decoder: &'t mut Decoder,
+    /// What the search may still cost, in bytes read and decoded.
+    budget: u64,
+    /// What a decoded byte costs.
+    price: u64,
+    /// Whether the last pair that was followed goes on to the end of a scan too early.
+    short: bool,
+    /// Whether the last pair of a whole image is beyond doubt.
+    sure: bool,
+    /// Whether to try pairs whose picture doesn't fit the rows above it too.
+    bold: bool,
+    /// The pairs so far, as cuts and places on the disk.
+    joins: Vec<(usize, u64)>,
+    /// How much spoke for each of them.
+    trust: Vec<f64>,
+    /// The end of what made sense at best, with the pairs that gave it.
+    best: (usize, Vec<(usize, u64)>),
 }
 
-const MAX_JOINS: u32 = 64;
-/// How many bytes a search for one piece may check.
-const BUDGET: u64 = 512 * 1024 * 1024;
-
-/// Walks to the file's end. Leaves the window's tape with the gaps cut out, and the walk
-/// after the last element that fits.
-pub fn follow<W: Walk>(w: &mut Window, walk: &mut W, rules: &Rules) -> Path {
-    let mut path = Path::default();
-    let mut last = walk.clone();
+/// Decodes on, as far as the data makes sense.
+pub fn resume(reel: &mut Reel, decoder: &mut Decoder) -> Stop {
     loop {
-        let here = walk.clone();
-        let step = walk.step(w);
-        if step == Step::More {
-            last = here;
-            continue;
+        let stop = decoder.run(&reel.buf, false);
+        if stop != Stop::More {
+            return stop;
         }
-        if step == Step::End {
-            path.whole = true;
-            return path;
+        if !reel.more() {
+            return decoder.run(&reel.buf, true);
         }
-        let torn = step == Step::Torn;
-        let near = Rules { used: rules.used, reach: rules.reach.min(64 << 20), steps: rules.steps };
-        let rules = if step == Step::Maybe { &near } else { rules };
-        let from = if torn { here.clone() } else { last.clone() };
-        let to = if torn { walk.clone() } else { here.clone() };
-        if path.joins < MAX_JOINS {
-            if let Some((tape, sure)) = rejoin(w, &from, &to, torn, rules) {
-                w.set(tape);
-                path.joins += 1;
-                path.guessed |= !sure;
-                *walk = from.clone();
-                last = from;
-                continue;
-            }
-        }
-        if torn {
-            path.torn = walk.at();
-        }
-        path.whole = step == Step::Maybe;
-        *walk = here;
-        return path;
     }
 }
 
-/// What it means that a format without an end mark has no element at `at`. Systems fill a file's
-/// last sector with zeros.
-pub fn over(w: &mut Window, at: u64) -> Step {
-    if !w.ends_at(at) {
-        return Step::Bad;
+/// Looks for the pieces of an image that broke at `bad`. Returns whether it is whole now, and
+/// its end in the file. If it isn't whole, the reel has the most that could be joined.
+pub fn mend(reel: &mut Reel, decoder: &mut Decoder, bad: usize) -> (bool, usize) {
+    decoder.strict = true;
+    let budget = 40 * 1024 * 1024 + 12 * bad as u64;
+    // Progressive scans take about three times as long to decode.
+    let price = if decoder.frame.as_ref().is_some_and(|f| f.coding == 2) { 2 } else { 1 };
+    let mut m = Mender { reel, decoder, budget, price, short: false, sure: false, bold: false, joins: Vec::new(), trust: Vec::new(), best: (bad, Vec::new()) };
+    if let Some(end) = m.piece(bad, 0) {
+        return (m.sure, end);
     }
-    if at % 512 != 0 || w.at(at, 512).iter().all(|x| *x == 0) { Step::End } else { Step::Maybe }
-}
-
-/// Finds where the file goes on, when it stops somewhere from `from` to `to`.
-fn rejoin<'a, W: Walk>(w: &Window<'a>, from: &W, to: &W, torn: bool, rules: &Rules) -> Option<(Tape<'a>, bool)> {
-    let next = next_piece(w, from, to, torn, rules)?;
-    if next.places.len() == 1 {
-        return Some((w.tape.cut(next.places[0], next.gap), true));
-    }
-    let (at, sure) = choose(&w.tape, &next.places, next.gap, next.unit, rules.used);
-    Some((w.tape.cut(at, next.gap), sure))
-}
-
-/// Where a file goes on: the size of the gap, and every place where it could start.
-pub struct Next {
-    pub gap: u64,
-    pub places: Vec<u64>,
-    pub unit: u64,
-}
-
-pub fn next_piece<W: Walk>(w: &Window, from: &W, to: &W, torn: bool, rules: &Rules) -> Option<Next> {
-    let (a, b) = (from.at(), to.at());
-    let mut budget = BUDGET;
-    for unit in [4096u64, 512] {
-        let last = b - b % unit;
-        if last < a || last == 0 {
-            continue;
-        }
-        let reach = if unit == 4096 { rules.reach } else { rules.reach.min(16 * 1024 * 1024) };
-        let mut gaps = Gaps::new(&w.tape, a, last, unit, reach, rules.used);
-        while let Some(gap) = gaps.next(rules.used) {
-            let mut probe = Window::narrow(w.tape.cut(last, gap));
-            match steady(&mut probe, to, rules.steps) {
-                Some(true) => {}
-                Some(false) if torn => {}
-                _ => continue,
-            }
-            if !to.same(&mut probe) {
-                continue;
-            }
-            let mut places: Vec<u64> = Vec::new();
-            let mut at = whole_blocks(a.max(unit), 0, unit);
-            while at <= last {
-                let mut try_it = Window::narrow(w.tape.cut(at, gap));
-                if steady(&mut try_it, from, rules.steps + 1).is_some() {
-                    places.push(at);
-                }
-                budget = budget.saturating_sub(from.cost(b));
-                at += unit;
-            }
-            if !places.is_empty() {
-                return Some(Next { gap, places, unit });
-            }
-            if budget == 0 {
-                return None;
-            }
-        }
-    }
-    None
-}
-
-/// Whether the next elements fit. `Some(false)` if the file ends before there is one.
-fn steady<W: Walk>(w: &mut Window, walk: &W, steps: u32) -> Option<bool> {
-    let mut walk = walk.clone();
-    for i in 0..steps {
-        match walk.step(w) {
-            Step::More => {}
-            Step::End | Step::Maybe => return Some(i > 0),
-            _ => return None,
-        }
-    }
-    Some(true)
-}
-
-/// The gaps to try after a break, likely ones first: a live file that is in the way, then
-/// each number of blocks up to the reach. Skips places that live files use.
-pub struct Gaps {
-    here: u64,
-    size: u64,
-    unit: u64,
-    reach: u64,
-    first: u64,
-    at: u64,
-}
-
-impl Gaps {
-    /// For a file that stops from `a` to `last`, two offsets on the tape.
-    pub fn new(tape: &Tape, a: u64, last: u64, unit: u64, reach: u64, used: &Ranges) -> Gaps {
-        let here = tape.place(last);
-        let live = used.next_used(tape.place(a));
-        let first = if live <= here {
-            whole_blocks(used.next_free(live), live, unit) - live
-        } else {
-            0
-        };
-        Gaps { here, size: tape.place(0).max(here).saturating_add(tape.len().saturating_sub(last)), unit, reach, first, at: 0 }
-    }
-
-    pub fn next(&mut self, used: &Ranges) -> Option<u64> {
-        if self.first > 0 {
-            let gap = self.first;
-            self.first = 0;
-            return Some(gap);
-        }
-        self.at += self.unit;
-        let place = self.here.saturating_add(self.at);
-        let free = used.next_free(place);
-        if free > place {
-            self.at = whole_blocks(free, self.here, self.unit) - self.here;
-        }
-        if self.at > self.reach || self.here.saturating_add(self.at) >= self.size {
-            return None;
-        }
-        Some(self.at)
-    }
-}
-
-/// How the high halves of a block's bytes are spread, in thousandths.
-fn spread(block: &[u8]) -> [i64; 16] {
-    let mut n = [0i64; 16];
-    for x in block.iter() {
-        n[(*x >> 4) as usize] += 1;
-    }
-    let all = block.len().max(1) as i64;
-    for x in n.iter_mut() {
-        *x = *x * 1000 / all;
-    }
-    n
-}
-
-/// A block that surely isn't the file's own scores at least this much.
-const SURE: i64 = 3000;
-
-/// How little a block looks like the file's own: 0 is alike.
-fn strange(block: &[u8], place: u64, own: &[[i64; 16]], used: &Ranges) -> i64 {
-    if used.contains(place) {
-        return 1_000_000;
-    }
-    if block.iter().all(|x| *x == 0) {
-        return SURE + 1000;
-    }
-    let mut look = block.to_vec();
-    look.resize(4096, 0);
-    if carve::detect(&look).is_some() {
-        return SURE + 5000;
-    }
-    // The last block of a file, with the zeros that fill it up.
-    if block.len() >= 512 && block[block.len() - 16..].iter().all(|x| *x == 0) {
-        return SURE;
-    }
-    let mine = spread(block);
-    let mut best = 2000i64;
-    for other in own.iter() {
-        let mut sum = 0i64;
-        for (x, y) in mine.iter().zip(other.iter()) {
-            sum += (*x - *y).abs();
-        }
-        best = best.min(sum);
-    }
-    if best < 200 { 0 } else { best }
-}
-
-/// Picks one of several places where the file could stop, when its structure fits all of them:
-/// the one that leaves the least strange blocks in the file. Says whether a live file proves it.
-pub fn choose(tape: &Tape, splits: &[u64], gap: u64, unit: u64, used: &Ranges) -> (u64, bool) {
-    let first = splits[0];
-    let last = splits[splits.len() - 1];
-    let mut buf = vec![0u8; unit as usize];
-    let mut own: Vec<[i64; 16]> = Vec::new();
-    if first >= unit {
-        tape.read(first - unit, &mut buf);
-        own.push(spread(&buf));
-    }
-    let after = tape.cut(last, gap);
-    after.read(last, &mut buf);
-    own.push(spread(&buf));
-
-    // Each block between two splits is either the one before the gap or the one after it.
-    let mut left: Vec<i64> = Vec::new();
-    let mut right: Vec<i64> = Vec::new();
-    for pair in splits.windows(2) {
-        let (mut l, mut r) = (0i64, 0i64);
-        let mut at = pair[0];
-        while at < pair[1] {
-            tape.read(at, &mut buf);
-            l += strange(&buf, tape.place(at), &own, used);
-            let other = tape.cut(at, gap);
-            other.read(at, &mut buf);
-            r += strange(&buf, other.place(at), &own, used);
-            at += unit;
-        }
-        left.push(l);
-        right.push(r);
-    }
-    let mut cost: i64 = right.iter().sum();
-    let mut best = (cost, 0usize, 0usize);
-    for i in 0..left.len() {
-        cost += left[i] - right[i];
-        if cost < best.0 {
-            best = (cost, i + 1, i + 1);
-        } else if cost == best.0 && best.2 == i {
-            best.2 = i + 1;
-        }
-    }
-    // Of places that are as good, the ones next to a strange block are likelier.
-    let after_strange = best.1 == 0 || right[best.1 - 1] >= SURE;
-    let before_strange = best.2 < left.len() && left[best.2] >= SURE;
-    let i = if before_strange && !after_strange { best.2 } else { best.1 };
-    let at = splits[i];
-    let live = used.contains(tape.place(at)) && !used.contains(tape.place(at.saturating_sub(1)));
-    (at, live)
-}
-
-/// For a file of a known size whose content has no marks from `from` on. If its last byte isn't
-/// followed by the zeros that fill a sector, the file is in two pieces: looks for a block that
-/// ends where the file does, and cuts out what isn't the file's own.
-pub fn settle(w: &mut Window, path: &mut Path, from: u64, size: u64, rules: &Rules) {
-    if !path.whole || w.ends_at(size) {
-        return;
-    }
-    path.whole = false;
-    let last = size - size % 4096;
-    let first = whole_blocks(from.max(4096), 0, 4096);
-    if last < first || size % 512 == 0 || (last - first) / 4096 > 262_144 {
-        return;
-    }
-    let mut buf = vec![0u8; 4096];
-    w.tape.read(first - 4096, &mut buf);
-    let own = [spread(&buf)];
-    let mut at = first;
-    let mut foreign = false;
-    while at < last && !foreign {
-        w.tape.read(at, &mut buf);
-        foreign = strange(&buf, w.tape.place(at), &own, rules.used) >= SURE;
-        at += 4096;
-    }
-    let tail = (size - last) as usize;
-    let mut gaps = Gaps::new(&w.tape, first, last, 4096, rules.reach, rules.used);
-    while foreign && let Some(gap) = gaps.next(rules.used) {
-        w.tape.cut(last, gap).read(last, &mut buf);
-        let filled = tail.next_multiple_of(512);
-        let ends = buf[tail..filled].iter().all(|x| *x == 0) && buf[tail.saturating_sub(8)..tail].iter().any(|x| *x != 0);
-        if !ends || strange(&buf[..tail], 0, &own, &Ranges::new()) >= 1200 {
-            continue;
-        }
-        let places: Vec<u64> = (0..=(last - first) / 4096).map(|i| first + i * 4096).collect();
-        let (at, sure) = choose(&w.tape, &places, gap, 4096, rules.used);
-        w.set(w.tape.cut(at, gap));
-        path.whole = true;
-        path.guessed |= !sure;
-        path.joins += 1;
-        return;
-    }
-}
-
-/// The result of a walk: the first `size` bytes of the tape, as a file.
-pub fn made(w: &Window, size: u64, path: Path, used: &Ranges, ext: &'static str, name: String, created: i64) -> Option<Carved> {
-    if size == 0 || size > w.len() {
-        return None;
-    }
-    let runs = w.tape.runs(0, size);
-    let shared = runs.iter().any(|r| used.covered(r.off, r.len) > 0);
-    let health = if path.whole && !path.guessed && !shared { Health::Good } else { Health::Partial };
-    Some(Carved { ext, name, size, runs, health, created })
-}
-
-/// A file name from a title in the content: one line, not too long, or an empty string.
-pub fn title(text: &str) -> String {
-    let mut out = String::new();
-    for word in text.trim_matches('\0').split_whitespace() {
-        if out.len() + word.len() > 100 {
+    let (end, joins) = std::mem::take(&mut m.best);
+    for (cut, next) in joins {
+        if !reel.reach(cut) {
             break;
         }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
+        reel.splice(cut, next);
     }
-    let out = out.replace('/', "-");
-    if plausible(&out) && out.chars().any(|c| c.is_alphanumeric()) { safe_name(&out) } else { String::new() }
+    reel.reach(end);
+    (false, end)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::disk::Memory;
-    use crate::model::Run;
-
-    /// Records of a mark, a number, a length and that many bytes.
-    #[derive(Clone)]
-    struct Records {
-        at: u64,
-        number: u8,
+impl<'t, 'a> Mender<'t, 'a> {
+    /// Finds the next piece, and those after it. `least` is the first byte of the file where
+    /// the piece that broke at `bad` can end.
+    fn piece(&mut self, bad: usize, least: usize) -> Option<usize> {
+        if self.joins.len() >= PIECES {
+            return None;
+        }
+        let cuts = self.breaks(bad, least);
+        let first = cuts.iter().map(|c| c.at).min()?;
+        let home = self.reel.place(0);
+        let grid = home % CLUSTER;
+        let mut found: Vec<Join> = Vec::new();
+        // Forward from the break, in windows that grow, so that a near piece is found before
+        // far ones cost anything.
+        let near = self.reel.place(cuts[0].at);
+        let mut at = align(near.saturating_add(1), grid);
+        let mut gone = 0u64;
+        let mut size = 512 * 1024u64;
+        while gone < FAR && self.budget > 0 {
+            at = align(self.reel.used.next_free(at), grid);
+            let stop = self.reel.used.next_used(at).min(self.reel.end);
+            if at >= stop {
+                break;
+            }
+            let len = size.min(stop - at);
+            let some = if gone < NEAR { cuts.len() } else { cuts.len().min(3) };
+            if let Some(end) = self.window(at, len, &cuts[..some], &mut found) {
+                return Some(end);
+            }
+            // Between an early break and the place where the codes went wrong.
+            let early = self.reel.place(first);
+            if gone == 0 && early < near && near - early < NEAR {
+                if let Some(end) = self.window(align(early + 1, grid), near + 1 - early, &cuts, &mut found) {
+                    return Some(end);
+                }
+            }
+            at += len;
+            gone += len;
+            size = (size * 2).min(4 * 1024 * 1024);
+            let least = if gone >= NEAR && gone - len < NEAR { 2.0 } else { 6.0 };
+            if let Some(end) = self.follow_best(&mut found, least) {
+                return Some(end);
+            }
+        }
+        // Then in front of the file, from its start back.
+        let mut to = home;
+        let mut gone = 0u64;
+        while gone < BEHIND && self.budget > 0 && to > grid {
+            let len = (2 * 1024 * 1024).min(to - grid);
+            to -= len;
+            gone += len;
+            if let Some(end) = self.window(to, len, &cuts[..cuts.len().min(3)], &mut found) {
+                return Some(end);
+            }
+            if let Some(end) = self.follow_best(&mut found, 6.0) {
+                return Some(end);
+            }
+        }
+        if let Some(end) = self.follow_best(&mut found, 0.0) {
+            return Some(end);
+        }
+        // An edge in the picture can lie right at the break. There the next piece doesn't fit
+        // the rows above it, and only the end can prove a pair.
+        if self.bold || !self.joins.is_empty() && self.budget < BOLD {
+            return None;
+        }
+        self.bold = true;
+        let kept = self.budget;
+        self.budget = BOLD;
+        let mut end = None;
+        let mut at = align(near.saturating_add(1), grid);
+        for size in [512 * 1024u64, 1536 * 1024, 4096 * 1024] {
+            let len = size.min(self.reel.end.saturating_sub(at));
+            found.clear();
+            end = self.window(at, len, &cuts[..cuts.len().min(3)], &mut found);
+            if end.is_none() {
+                end = self.follow_best(&mut found, -40.0);
+            }
+            at += len;
+            if end.is_some() || self.budget == 0 || at >= self.reel.end {
+                break;
+            }
+        }
+        self.bold = false;
+        self.budget = kept;
+        end
     }
 
-    impl Walk for Records {
-        fn at(&self) -> u64 {
-            self.at
-        }
-        fn step(&mut self, w: &mut Window) -> Step {
-            let head = w.at(self.at, 4).to_vec();
-            if head[0] == 0 && self.number > 0 {
-                return Step::End;
+    /// Follows the pairs that fit best, if they have at least this much trust. The others are
+    /// kept for later.
+    fn follow_best(&mut self, found: &mut Vec<Join>, least: f64) -> Option<usize> {
+        found.sort_by(|a, b| b.trust.total_cmp(&a.trust));
+        for _ in 0..3 {
+            match found.first() {
+                Some(j) if j.trust >= least => {
+                    let join = found.remove(0);
+                    if let Some(end) = self.follow(&join, true) {
+                        return Some(end);
+                    }
+                }
+                _ => return None,
             }
-            if head[0] != 0xA5 || head[1] != self.number {
-                return Step::Bad;
-            }
-            self.number = self.number.wrapping_add(1);
-            self.at += 4 + head[2] as u64 * 256 + head[3] as u64;
-            Step::More
         }
+        None
     }
 
-    fn records(count: u8, len: usize) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::new();
-        for i in 0..count {
-            out.extend_from_slice(&[0xA5, i, (len / 256) as u8, (len % 256) as u8]);
-            out.resize(out.len() + len, 0xC7);
+    /// Joins a piece, and looks for those after it if `deep` is set. If that doesn't lead to the
+    /// image's end, everything is as before, but for the decoder.
+    fn follow(&mut self, join: &Join, deep: bool) -> Option<usize> {
+        if !self.decoder.stand_before(&self.reel.buf, join.cut) {
+            return None;
         }
+        let old = self.reel.splice(join.cut, join.next);
+        self.joins.push((join.cut, join.next));
+        self.trust.push(join.trust);
+        // What comes after a wrong pair must not cost all that is left.
+        let kept = self.budget / 3 * 2;
+        self.budget -= kept;
+        let result = match resume(self.reel, self.decoder) {
+            Stop::End(at) => {
+                // A long way to the exact end says as much as an end that the trial saw.
+                let way = if join.whole { 0.0 } else { ((at - join.cut) as f64 / CLUSTER as f64).min(7.0) };
+                self.sure = join.trust + way >= CERTAIN && self.trust.iter().all(|t| *t >= CERTAIN / 2.0);
+                Some(at)
+            }
+            Stop::More => None,
+            Stop::Bad(at) => {
+                self.budget = self.budget.saturating_sub((at - join.cut.min(at)) as u64 * self.price);
+                if at > self.best.0 {
+                    self.best = (at, self.joins.clone());
+                }
+                // Data that goes on to the end of a scan too early was joined at the wrong place,
+                // or it is another photo's.
+                self.short = ends_scan(&self.reel.buf, at, 0);
+                if deep && at >= join.cut + CLUSTER as usize {
+                    let share = if self.short { self.budget / 4 } else { self.budget };
+                    let rest = self.budget - share;
+                    self.budget = share;
+                    let end = self.piece(at, join.cut + CLUSTER as usize);
+                    self.budget += rest;
+                    end
+                } else {
+                    None
+                }
+            }
+        };
+        self.budget += kept;
+        if result.is_none() {
+            self.joins.pop();
+            self.trust.pop();
+            self.reel.put_back(old);
+            self.decoder.forget_behind(join.cut);
+        }
+        result
+    }
+
+    /// The cluster boundaries where the last piece may end, the likeliest first.
+    fn breaks(&self, bad: usize, least: usize) -> Vec<Cut> {
+        let step = CLUSTER as usize;
+        let len = self.reel.buf.len();
+        let odd = self.oddities(least);
+        let odd_at = |i: usize| odd.iter().find(|o| o.0 == i).map_or(0.0, |o| o.1.clamp(0.0, 3.0));
+        let shown = self.decoder.scan.is_some_and(|s| s.from == 0);
+        let mut out: Vec<Cut> = Vec::new();
+        let mut add = |i: usize, trust: f64| {
+            let at = i * step;
+            if at >= least.max(step) && at <= bad.min(len) && !out.iter().any(|c| c.at == at) && out.len() < 18 {
+                // The cluster behind the cut should look odd, and the one in front of it not. In
+                // a scan of coefficients, that goes for all in front of it.
+                let before = if !shown {
+                    odd.iter().filter(|o| o.0 < i).fold(0.0, |most, o| o.1.max(most))
+                } else if i > 0 {
+                    odd_at(i - 1)
+                } else {
+                    0.0
+                };
+                out.push(Cut { at, trust: trust + odd_at(i) - before });
+            }
+        };
+        // In front of a live file, or at the end of the disk, there is no doubt.
+        if bad >= len && len % step == 0 {
+            add(len / step, 2.0);
+        }
+        let last = bad / step;
+        // An empty cluster isn't a photo's, but its zeros can be codes.
+        for i in least.div_ceil(step)..last + 1 {
+            if let Some(head) = self.reel.buf.get(i * step..i * step + 64) {
+                if head.iter().all(|x| *x == 0) {
+                    add(i, 1.0);
+                    break;
+                }
+            }
+        }
+        // Most data breaks the codes within a cluster. Another photo's may not, up to its end.
+        add(last, if ends_scan(&self.reel.buf, bad, 0) { -2.0 } else { 1.0 });
+        let mut peaks: Vec<usize> = Vec::new();
+        for (i, _) in odd.iter() {
+            // Neighbours show the same jump.
+            if peaks.len() < 4 && !peaks.iter().any(|p| p.abs_diff(*i) <= 1) {
+                peaks.push(*i);
+            }
+        }
+        for i in peaks {
+            add(i, -2.0);
+            add(i.saturating_sub(1), -2.5);
+            add(i + 1, -2.5);
+        }
+        for i in 1..6 {
+            add(last.saturating_sub(i), -(i as f64));
+        }
+        out.sort_by(|a, b| b.trust.total_cmp(&a.trust));
         out
     }
 
-    fn walk(disk: Vec<u8>, used: &Ranges) -> (Path, Vec<Run>) {
-        let src = Memory { data: disk };
-        let mut w = Window::new(Tape::new(&src, 0, src.data.len() as u64));
-        let mut walk = Records { at: 0, number: 0 };
-        let path = follow(&mut w, &mut walk, &Rules { used, reach: 1 << 20, steps: 3 });
-        (path, w.tape.runs(0, walk.at))
-    }
-
-    #[test]
-    fn finds_the_next_piece() {
-        let file = records(100, 300);
-        let mut disk = file[..8192].to_vec();
-        disk.extend_from_slice(&[0x33; 12288]);
-        disk.extend_from_slice(&file[8192..]);
-        disk.resize(65536, 0);
-        let (path, runs) = walk(disk, &Ranges::new());
-        assert!(path.whole && path.joins == 1 && !path.guessed);
-        assert_eq!(runs, vec![Run::new(0, 8192), Run::new(20480, file.len() as u64 - 8192)]);
-    }
-
-    #[test]
-    fn picks_the_block_where_the_data_changes() {
-        // Each record covers five blocks, so the structure can't say where the file stops.
-        let file = records(6, 20000);
-        let mut disk = file[..49152].to_vec();
-        disk.extend_from_slice(&[0x33; 8192]);
-        disk.extend_from_slice(&file[49152..]);
-        disk.resize(200_000, 0);
-        let (path, runs) = walk(disk.clone(), &Ranges::new());
-        assert!(path.whole && path.guessed);
-        assert_eq!(runs, vec![Run::new(0, 49152), Run::new(57344, file.len() as u64 - 49152)]);
-        // A live file in the gap proves the place.
-        let (path, again) = walk(disk, &Ranges::build(vec![(49152, 5000)]));
-        assert!(path.whole && !path.guessed);
-        assert_eq!(runs, again);
-    }
-
-    #[test]
-    fn a_broken_file_stops_at_the_break() {
-        let mut disk = records(100, 300);
-        for x in disk[9000..].iter_mut() {
-            *x = 0x33;
+    /// The clusters from which on the picture doesn't fit the rows above, the oddest first:
+    /// another photo's data often decodes too. Gives their numbers and how odd they are.
+    fn oddities(&self, least: usize) -> Vec<(usize, f64)> {
+        let mut all: Vec<(usize, f64)> = Vec::new();
+        let scan = match self.decoder.scan {
+            Some(s) => s,
+            None => return all,
+        };
+        let number = self.decoder.scan_number();
+        let end = self.decoder.state.unit.min(scan.units);
+        let all_kin = self.decoder.kinship(0, end);
+        for m in self.decoder.marks.iter().rev().take(4096) {
+            let unit = m.state.unit;
+            if m.scan != number || m.state.bits.at + CLUSTER as usize <= least || unit < 2 * scan.across {
+                break;
+            }
+            let odd = if scan.from == 0 {
+                let below = self.decoder.roughness(unit, end.min(unit + scan.across));
+                if below.1 < 8 { 0.0 } else { -likeness(&scan, below, self.calm_at(&scan, unit)) }
+            } else {
+                let rows = 12 * scan.across;
+                let above = all_kin.between(unit.saturating_sub(4 * rows), unit);
+                -kin(all_kin.between(unit, end.min(unit + rows)), above)
+            };
+            if odd > 0.0 {
+                all.push(((m.state.bits.at + CLUSTER as usize / 2) / CLUSTER as usize, odd));
+            }
         }
-        let (path, runs) = walk(disk, &Ranges::new());
-        assert!(!path.whole && path.joins == 0);
-        assert_eq!(runs, vec![Run::new(0, 304 * 30)]);
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        all
+    }
+
+    /// Tries every cluster of a part of the disk behind every cut. Returns the image's end if
+    /// a pair leads to it.
+    fn window(&mut self, off: u64, len: u64, cuts: &[Cut], found: &mut Vec<Join>) -> Option<usize> {
+        let mut disk = vec![0u8; len as usize];
+        self.reel.src.read_at(off, &mut disk);
+        self.budget = self.budget.saturating_sub(len / 4);
+        let spots: Vec<usize> = (0..disk.len() / CLUSTER as usize)
+            .map(|i| i * CLUSTER as usize)
+            .filter(|at| plausible(&disk[*at..*at + CLUSTER as usize]) && !self.reel.used.contains(off + *at as u64))
+            .collect();
+        if spots.is_empty() {
+            return None;
+        }
+        let mut quick = 0u32;
+        for cut in cuts.iter() {
+            if !self.decoder.stand_before(&self.reel.buf, cut.at) {
+                continue;
+            }
+            let mut head = self.reel.buf[self.decoder.state.bits.at.min(cut.at)..cut.at].to_vec();
+            let mut habit = self.habit();
+            let here = self.reel.place(cut.at);
+            for at in spots.iter() {
+                let next = off + *at as u64;
+                // Straight on is where it broke.
+                if next == here || self.budget == 0 || self.reel.holds(cut.at, next) {
+                    continue;
+                }
+                let join = match self.taste(&head, &disk[*at..], cut, next, &habit) {
+                    Some(j) => j,
+                    None => continue,
+                };
+                found.push(join);
+                // Most photos have two pieces, so see at once whether this one is the last.
+                if !join.shown || join.trust < SURE || !(join.whole || join.good >= PROMISING) || quick >= 3 {
+                    continue;
+                }
+                quick += 1;
+                if let Some(end) = self.follow(&join, false) {
+                    return Some(end);
+                }
+                if self.short {
+                    if let Some(j) = found.last_mut() {
+                        j.trust -= 10.0;
+                    }
+                }
+                if !self.decoder.stand_before(&self.reel.buf, cut.at) {
+                    break;
+                }
+                head = self.reel.buf[self.decoder.state.bits.at.min(cut.at)..cut.at].to_vec();
+                habit = self.habit();
+            }
+        }
+        None
+    }
+
+    /// What the rows in front of the current unit are like.
+    fn habit(&self) -> Habit {
+        let unit = self.decoder.state.unit;
+        match self.decoder.scan {
+            Some(scan) if unit != BETWEEN => {
+                let from = unit.saturating_sub(32 * scan.across);
+                Habit { rough: self.calm_at(&scan, unit), kin: self.decoder.kinship(from, unit).between(from, unit) }
+            }
+            _ => Habit { rough: None, kin: None },
+        }
+    }
+
+    /// How rough the rows in front of a unit are. The last few may be a wrong piece already, so
+    /// they don't count for more than the ones above them.
+    fn calm_at(&self, scan: &Scan, unit: usize) -> Option<f64> {
+        let row = scan.across;
+        let near = self.decoder.roughness(unit.saturating_sub(3 * row), unit);
+        if near.1 < 8 {
+            return None;
+        }
+        let near = mean(near);
+        let far = self.decoder.roughness(unit.saturating_sub(16 * row), unit.saturating_sub(4 * row));
+        Some(if far.1 < row as u64 { near } else { near.min(mean(far) * 1.4 + 0.5) })
+    }
+
+    /// Decodes on at another place of the disk, whose first bytes are `rest`.
+    fn taste(&mut self, head: &[u8], rest: &[u8], cut: &Cut, next: u64, habit: &Habit) -> Option<Join> {
+        let mut buf: Vec<u8> = Vec::with_capacity(head.len() + TASTE);
+        buf.extend_from_slice(head);
+        buf.extend_from_slice(&rest[..rest.len().min(TASTE)]);
+        let first = self.decoder.state.unit;
+        let scan = self.decoder.scan;
+        let shown = scan.is_some_and(|s| s.from == 0 && !s.refines) && first != BETWEEN;
+        let (src, used, end) = (self.reel.src, self.reel.used, self.reel.end);
+        let mut step = 32 * 1024usize;
+        let bold = self.bold;
+        let mut more = |decoder: &Decoder, buf: &mut Vec<u8>| -> bool {
+            if shown && !bold && decoder.state.unit != BETWEEN && !fits(decoder, first, decoder.state.unit, habit.rough) {
+                return false;
+            }
+            if buf.len() >= MEAL {
+                return false;
+            }
+            extend(buf, src, used, next + (buf.len() - head.len()) as u64, end, step);
+            step = (step * 2).min(1 << 20);
+            true
+        };
+        let trial = self.decoder.try_on(&mut buf, &mut more);
+        let good = trial.at.saturating_sub(head.len());
+        self.budget = self.budget.saturating_sub((good as u64 + 512) * self.price);
+        let whole = matches!(trial.stop, Stop::End(_));
+        // A piece has at least a cluster.
+        if !whole && good + 64 < CLUSTER as usize || (trial.stop == Stop::More && buf.len() < MEAL) {
+            return None;
+        }
+        let units = scan.map_or(0, |s| trial.unit.min(s.units)).saturating_sub(first);
+        let mut trust = cut.trust + (good as f64 / CLUSTER as f64).min(8.0);
+        if !whole && ends_scan(&buf, trial.at, head.len()) {
+            // The data goes on to the end of its scan, but the image has more units than that. So
+            // this is a later part of the piece, or another photo's.
+            trust -= 10.0;
+        }
+        // In a later pass the codes depend on what each block has, so noise falls into step with
+        // the data at some point, and a short piece says little.
+        if !whole && good < 4 * CLUSTER as usize && scan.is_some_and(|s| s.refines && s.from > 0) {
+            trust -= 4.0;
+        }
+        // A scan that ends with its last unit is hard to hit by chance.
+        trust += trial.scans.min(2) as f64 * 4.0;
+        if whole {
+            trust += (units as f64 + 1.0).ln().min(7.0);
+        }
+        if let Some(scan) = &scan {
+            if first != BETWEEN {
+                trust += if scan.from == 0 { likeness(scan, trial.rough, habit.rough) } else { kin(trial.kin, habit.kin) };
+            }
+        }
+        if trust < 0.0 && !(bold && (whole || good >= PROMISING)) { None } else { Some(Join { cut: cut.at, next, good, whole, trust, shown }) }
+    }
+}
+
+fn mean(rough: (u64, u64)) -> f64 {
+    if rough.1 == 0 { 0.0 } else { rough.0 as f64 / rough.1 as f64 }
+}
+
+/// How much the roughness of up to a row of units speaks for a picture that goes on, where the
+/// rows above have a roughness of `calm`. Measured on right and wrong pairs: it is 0.8 times as
+/// rough as above at the median if it is right, and 5 times if it isn't.
+fn likeness(scan: &Scan, rough: (u64, u64), calm: Option<f64>) -> f64 {
+    match calm {
+        Some(c) if !scan.refines => {
+            (1.45 - mean(rough) / (c + 2.0)).max(-4.0) * 6.0 * rough.1 as f64 / scan.across as f64
+        }
+        _ => 0.0,
+    }
+}
+
+/// The same for the other coefficients of a progressive image: the logarithm of the odds that
+/// blocks are as much like the ones above as they were before, and not like noise, if both vary
+/// by 0.04.
+fn kin(now: Option<f64>, before: Option<f64>) -> f64 {
+    match (now, before) {
+        (Some(n), Some(b)) => {
+            let (n, b) = (1.0 - n, (1.0 - b).clamp(0.0, 0.15));
+            ((2.0 * n * b - b * b) / 0.0032).clamp(-8.0, 8.0)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Whether units go on with the picture above them. A few units say less than a row.
+fn fits(decoder: &Decoder, first: usize, to: usize, calm: Option<f64>) -> bool {
+    let across = decoder.scan.map_or(1, |s| s.across);
+    let rough = decoder.roughness(first, to.min(first + across));
+    let calm = match calm {
+        Some(c) if rough.1 >= 8 => c,
+        _ => return true,
+    };
+    let times = if rough.1 < 32 { 4.0 } else if rough.1 < across as u64 { 3.0 } else { 2.5 };
+    mean(rough) <= times * (calm + 2.0)
+}
+
+/// Whether the data goes on up to a marker that ends a scan. `base` is where a cluster starts:
+/// in one of noise the first FF is near its start, and has such a marker by chance.
+fn ends_scan(buf: &[u8], at: usize, base: usize) -> bool {
+    if buf.get(at) != Some(&0xFF) || !matches!(buf.get(at + 1), Some(0xD9) | Some(0xC4) | Some(0xDA) | Some(0xDD)) {
+        return false;
+    }
+    let start = at - (at.saturating_sub(base)) % CLUSTER as usize;
+    at - start > 1536 || buf[start..at].windows(2).any(|w| w[0] == 0xFF && w[1] == 0)
+}
+
+/// Reads more bytes of the disk into a buffer, up to a live file.
+fn extend(buf: &mut Vec<u8>, src: &dyn crate::disk::Source, used: &Ranges, at: u64, end: u64, step: usize) {
+    let stop = used.next_used(at).min(end);
+    if at < stop {
+        let had = buf.len();
+        buf.resize(had + (step as u64).min(stop - at) as usize, 0);
+        src.read_at(at, &mut buf[had..]);
+    }
+}
+
+/// The first offset at or after `at` that is on the grid of clusters.
+pub fn align(at: u64, grid: u64) -> u64 {
+    at.saturating_sub(grid).div_ceil(CLUSTER).saturating_mul(CLUSTER).saturating_add(grid)
+}
+
+/// Whether a cluster can be entropy-coded data: every FF has a zero or a restart marker
+/// behind it, up to a marker that ends the scan, and its bytes are varied.
+fn plausible(b: &[u8]) -> bool {
+    let mut at = 0usize;
+    let mut marks = 0u32;
+    while let Some(i) = b[at..].iter().position(|x| *x == 0xFF) {
+        at += i + 1;
+        match b.get(at) {
+            None => break,
+            Some(0) | Some(0xD0..=0xD7) => marks += 1,
+            Some(0xFF) => {}
+            Some(0xD9) | Some(0xC4) | Some(0xDA) | Some(0xDD) => return true,
+            Some(_) => return false,
+        }
+    }
+    if marks > 0 {
+        return true;
+    }
+    let mut seen = [false; 256];
+    for x in b.iter() {
+        seen[*x as usize] = true;
+    }
+    seen.iter().filter(|x| **x).count() >= 40
+}
+
+#[cfg(test)]
+pub mod tests {
+    use crate::carve::Carved;
+    use crate::disk::Memory;
+    use crate::model::{Health, Run, push_run};
+    use crate::photo::carve;
+    use crate::ranges::Ranges;
+
+    pub fn next(x: &mut u32) -> u32 {
+        *x = x.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+        *x >> 8
+    }
+
+    /// Codes of the DC sizes 0 to 11 have 4 bits, and all 176 AC symbols have 8. That is a poor
+    /// code, but a short encoder.
+    fn tables() -> Vec<u8> {
+        let mut b = vec![0xFF, 0xC4, 0, 19 + 12, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        b.extend(0..12u8);
+        b.extend([0xFF, 0xC4, 0, 19 + 176, 0x10, 0, 0, 0, 0, 0, 0, 0, 176, 0, 0, 0, 0, 0, 0, 0, 0]);
+        b.extend((0..176u8).map(symbol));
+        b
+    }
+
+    /// The runs 0 to 15 with the sizes 0 to 10, in this order.
+    fn symbol(i: u8) -> u8 {
+        (i / 11) << 4 | (i % 11)
+    }
+
+    /// Encodes a grey picture with soft shapes and grain, and `extra` bytes of metadata.
+    pub fn photo(wide: usize, high: usize, seed: u32, extra: usize) -> Vec<u8> {
+        let mut x = seed;
+        let mut b = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        b.extend(((extra + 2) as u16).to_be_bytes());
+        b.extend(b"Exif\0\0");
+        b.extend((6..extra).map(|i| if i % 3 == 0 { 0 } else { next(&mut x) as u8 & 15 }));
+        b.extend([0xFF, 0xDB, 0, 67, 0]);
+        b.extend([4u8; 64]);
+        b.extend([0xFF, 0xC0, 0, 11, 8]);
+        b.extend((high as u16).to_be_bytes());
+        b.extend((wide as u16).to_be_bytes());
+        b.extend([1, 1, 0x11, 0]);
+        b.extend(tables());
+        b.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
+        let phase = seed as f32;
+        let mut acc = 0u64;
+        let mut held = 0u32;
+        let mut last = 0i32;
+        let mut put = |b: &mut Vec<u8>, value: u32, n: u32| {
+            acc = acc << n | value as u64;
+            held += n;
+            while held >= 8 {
+                let byte = (acc >> (held - 8)) as u8;
+                b.push(byte);
+                if byte == 0xFF {
+                    b.push(0);
+                }
+                held -= 8;
+            }
+        };
+        let bits = |v: i32| if v == 0 { 0 } else { 32 - v.unsigned_abs().leading_zeros() };
+        let tail = |v: i32, n: u32| (if v < 0 { v - 1 } else { v }) as u32 & ((1u32 << n) - 1);
+        for block in 0..(wide / 8) * (high / 8) {
+            let (bx, by) = ((block % (wide / 8)) as f32, (block / (wide / 8)) as f32);
+            // The mean follows the shapes, and the other coefficients are grain.
+            let mean = 90.0 * (bx / 7.0 + phase).sin() * (by / 5.0 + phase * 2.0).cos() + 40.0 * (bx / 23.0).cos();
+            let dc = (mean * 8.0 / 4.0) as i32;
+            let n = bits(dc - last);
+            put(&mut b, n, 4);
+            put(&mut b, tail(dc - last, n), n);
+            last = dc;
+            let mut k = 1u32;
+            while k < 40 {
+                let run = next(&mut x) % 3;
+                let size = 1 + next(&mut x) % if k < 10 { 5 } else { 2 };
+                let v = (1i32 << (size - 1)) + (next(&mut x) % (1 << (size - 1))) as i32;
+                let v = if next(&mut x) & 1 == 1 { v } else { -v };
+                put(&mut b, run * 11 + size, 8);
+                put(&mut b, tail(v, size), size);
+                k += run + 1;
+            }
+            put(&mut b, 0, 8);
+        }
+        put(&mut b, 0x7F, 7);
+        b.extend([0xFF, 0xD9]);
+        b
+    }
+
+    /// Lays a file on a disk in pieces, each at a cluster, with something else between them.
+    /// Returns the disk and the runs of the file.
+    pub fn scatter(file: &[u8], cuts: &[usize], gaps: &[&[u8]]) -> (Memory, Vec<Run>) {
+        let mut x = 77u32;
+        let mut data: Vec<u8> = (0..8192).map(|_| next(&mut x) as u8).collect();
+        let mut runs = Vec::new();
+        let mut from = 0usize;
+        for i in 0..cuts.len() + 1 {
+            let to = if i < cuts.len() { cuts[i] * 4096 } else { file.len() };
+            push_run(&mut runs, Run::new(data.len() as u64, (to - from) as u64));
+            data.extend_from_slice(&file[from..to]);
+            while data.len() % 4096 != 0 {
+                data.push(next(&mut x) as u8);
+            }
+            if i < gaps.len() {
+                data.extend_from_slice(gaps[i]);
+                data.resize(data.len().div_ceil(4096) * 4096, 0);
+            }
+            from = to;
+        }
+        data.extend((0..65536).map(|_| next(&mut x) as u8));
+        (Memory { data }, runs)
+    }
+
+    fn found(src: &Memory) -> Carved {
+        carve(src, 8192, src.data.len() as u64, &Ranges::new()).unwrap()
+    }
+
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 4242u32;
+        (0..n * 4096).map(|_| next(&mut x) as u8).collect()
+    }
+
+    #[test]
+    fn joins_two_pieces() {
+        let file = photo(640, 400, 3, 100);
+        assert!(file.len() > 24 * 4096);
+        let other = photo(640, 400, 9, 100);
+        let text = b"All of this is text, and no picture. ".repeat(500);
+        for (gap, cut) in [(noise(3), 5), (vec![0u8; 40960], 1), (text, 12), (other[8192..40960].to_vec(), 9), (other.clone(), 19)] {
+            let (src, runs) = scatter(&file, &[cut], &[&gap]);
+            let got = found(&src);
+            assert_eq!((got.runs, got.health, got.size), (runs, Health::Good, file.len() as u64), "cut {}", cut);
+        }
+    }
+
+    #[test]
+    fn joins_three_pieces() {
+        let file = photo(480, 320, 5, 100);
+        let other = photo(480, 320, 8, 100);
+        let (src, runs) = scatter(&file, &[6, 15], &[&noise(20), &other[4096..45056]]);
+        let got = found(&src);
+        assert_eq!((got.runs, got.health), (runs, Health::Good));
+    }
+
+    #[test]
+    fn skips_live_files() {
+        let file = photo(480, 320, 3, 100);
+        let (src, runs) = scatter(&file, &[7], &[&noise(9)]);
+        let used = Ranges::build(vec![(8192 + 7 * 4096, 9 * 4096)]);
+        let got = carve(&src, 8192, src.data.len() as u64, &used).unwrap();
+        assert_eq!((got.runs, got.health), (runs, Health::Good));
+    }
+
+    #[test]
+    fn keeps_what_is_there_of_a_cut_photo() {
+        let file = photo(480, 320, 3, 100);
+        let (mut src, _) = scatter(&file[..10 * 4096], &[], &[]);
+        src.data.extend(noise(40));
+        let got = found(&src);
+        assert_eq!(got.health, Health::Partial);
+        assert_eq!(got.runs[0].off, 8192);
+        assert!(got.size >= 10 * 4096 && got.size < 11 * 4096, "{}", got.size);
     }
 }
