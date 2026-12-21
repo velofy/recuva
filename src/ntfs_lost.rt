@@ -110,7 +110,7 @@ fn one_volume(
 fn tables_in_use(clues: &Clues) -> Ranges {
     let mut all: Vec<(u64, u64)> = Vec::new();
     for table in clues.tables.iter() {
-        for run in table.map.runs.iter().filter(|r| !r.is_hole()) {
+        for run in table.pieces() {
             all.push((run.off, run.len));
         }
         all.push((table.boot.place(table.boot.mirror), 4 * table.boot.record as u64));
@@ -125,9 +125,9 @@ pub fn after_table(src: &dyn Source, table: &Mft) -> Vec<u64> {
     let end = table.boot.base.saturating_add(table.boot.bytes()).min(src.size());
     let size = table.boot.record;
     let mut buf = vec![0u8; WINDOW as usize];
-    for run in table.map.runs.iter().take(256) {
+    for run in table.pieces().iter().take(256) {
         let mut at = run.off.saturating_add(run.len);
-        while !run.is_hole() && at < end {
+        while at < end {
             let n = fit(at, WINDOW, end) as usize;
             src.read_at(at, &mut buf[..n]);
             let before = out.len();
@@ -399,6 +399,21 @@ mod tests {
         assert!(bag.files.iter().all(|f| f.origin == Origin::Lost));
         assert!(bag.content(&v.source(), "Photos/a.dat") == photo);
         assert_eq!(bag.get("Photos/a.dat").modified, MADE + 200);
+    }
+
+    #[test]
+    fn inside_the_new_table() {
+        let mut v = Disk::small();
+        used(&mut v);
+        v.made += 10_000;
+        // The new table has room for 128 records, and 32 of them were written.
+        let size = 128 * 1024;
+        let table = make::stored(DATA, "", 0, 0, 0, &[Run::new(16, 128)], size, 32 * 1024, 1024);
+        let name = make::name(reference(ROOT, 5), "$MFT", 3, false);
+        v.record(0, &make::record(1024, 0, 1, 1, 0, &[make::standard(v.made, v.made), name, table]));
+        for found in [v.scan(), v.sweep()] {
+            assert_eq!(found.paths(), ["Photos/a.dat", "Photos/b.txt"]);
+        }
     }
 
     #[test]
