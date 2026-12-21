@@ -8,16 +8,18 @@ use crate::disk::{read_vec, Source};
 use crate::exfat_boot;
 use crate::exfat_dir;
 use crate::exfat_tree::Tree;
-use crate::fat_lost::{in_use, Silent};
+use crate::fat_lost::{grid_from, in_use, Silent};
 use crate::fat_space::{Bits, Grid};
 use crate::model::{FsKind, Hint, Hints, Sink, Volume};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The most sectors of folders to look at.
 const MOST: usize = 1 << 23;
-/// How many places of folders and how many of their entries are used to check a geometry.
+/// How many places of folders and how many of their entries take part in the vote for a
+/// geometry, and how many geometries are checked after it.
 const PLACES: usize = 1024;
 const VOTERS: usize = 256;
+const CHECKED: usize = 32;
 
 pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn Sink) {
     let mut left: Vec<u64> = hints.iter().filter(|h| h.0 == Hint::ExFatDir).map(|h| h.1).take(MOST).collect();
@@ -43,7 +45,7 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
     for _ in 0..8 {
         let seen = Seen::new(src, &left);
         let mut best: Option<(u32, Grid)> = None;
-        for grid in known.iter().map(|k| k.0) {
+        for grid in known.iter().map(|k| k.0).chain(vote(&seen, src.size())) {
             let score = seen.score(src, &grid);
             if best.is_none_or(|b| score > b.0) {
                 best = Some((score, grid));
@@ -114,6 +116,23 @@ impl Seen {
         }
         score
     }
+}
+
+/// The geometries that put the most folders where folders are.
+fn vote(seen: &Seen, size: u64) -> Vec<Grid> {
+    let mut votes: HashMap<(u64, u64), u32> = HashMap::new();
+    for c in seen.folders.iter() {
+        for top in seen.tops.iter().take(PLACES) {
+            for shift in 9..=25u32 {
+                if let Some(data) = top.checked_sub((*c as u64 - 2) << shift) {
+                    *votes.entry((data, 1 << shift)).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut all: Vec<((u64, u64), u32)> = votes.into_iter().collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    all.into_iter().take(CHECKED).map(|v| grid_from(v.0.0, v.0.1, size)).collect()
 }
 
 /// Reports the files of the folders that are in `mine`, under those that lead to them.
@@ -211,6 +230,24 @@ mod tests {
         let mut sink = Kept { files: Vec::new() };
         harvest(&src, &sweep(&card.disk), &[vol], &mut sink);
         check(&card.disk, &sink.files);
+    }
+
+    #[test]
+    fn another_format_leaves_them_too() {
+        let old = used_card();
+        // The new volume has other sizes, so the old clusters fit none of its own.
+        let mut disk = old.disk.clone();
+        crate::exfat_boot::tests::format(&mut disk, 0, 5, 700);
+        let src = Memory { data: disk.clone() };
+        let vol = probe(&src, 0, src.size()).unwrap();
+        assert_ne!(vol.block, 4096);
+        let mut sink = Kept { files: Vec::new() };
+        harvest(&src, &sweep(&disk), &[vol], &mut sink);
+        check(&disk, &sink.files);
+        // And without any volume.
+        let mut sink = Kept { files: Vec::new() };
+        harvest(&src, &sweep(&disk), &[], &mut sink);
+        check(&disk, &sink.files);
     }
 
     #[test]
