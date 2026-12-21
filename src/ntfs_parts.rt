@@ -6,7 +6,7 @@
 use crate::disk::Source;
 use crate::model::{push_run, Run};
 use crate::ntfs_mft::{list_of, Boot};
-use crate::ntfs_record::{number_of, reference, Record, Stream, DATA, LIST};
+use crate::ntfs_record::{number_of, prefer, reference, Record, Stream, DATA, LIST};
 use crate::ntfs_tree::known_as;
 use std::collections::{HashMap, HashSet};
 
@@ -69,9 +69,7 @@ fn adopt(src: &dyn Source, boot: &Boot, file: &mut Record, mut mine: Vec<Record>
 fn take(file: &mut Record, mut part: Record) {
     file.streams.append(&mut part.streams);
     file.names.append(&mut part.names);
-    if file.names.iter().any(|n| n.space != 2) {
-        file.names.retain(|n| n.space != 2);
-    }
+    prefer(&mut file.names);
 }
 
 /// Joins the parts of each stream. A part that is missing becomes a hole, and the stream is

@@ -160,8 +160,44 @@ pub struct Name {
     /// The reference of the directory.
     pub parent: u64,
     pub text: String,
-    /// 0 is POSIX, 1 is Win32, 2 is DOS (8.3), 3 is both.
+    /// 0 is POSIX, 1 is Win32, 2 is DOS (8.3), 3 is both. `LEFTOVER` is ours.
     pub space: u8,
+}
+
+/// Marks a name that was removed from a record, but is still in its free space.
+pub const LEFTOVER: u8 = 4;
+
+/// Keeps the best of a record's names: full ones, or else 8.3 ones, or else a leftover.
+pub fn prefer(names: &mut Vec<Name>) {
+    let rank = |n: &Name| -> u8 {
+        match n.space {
+            LEFTOVER => 2,
+            2 => 1,
+            _ => 0,
+        }
+    };
+    let best = names.iter().map(rank).min().unwrap_or(0);
+    names.retain(|n| rank(n) == best);
+}
+
+/// Looks for a name in the free space of a deleted record. Its attribute's header is gone,
+/// but its value has times and lengths that random bytes don't match.
+fn leftover(b: &[u8]) -> Option<Name> {
+    let end = attributes(b).last().map_or(le16(b, 0x14) as usize, |a| a.at + a.len);
+    let mut at = end + 8;
+    while at + 0x44 <= b.len() {
+        let v = &b[at..];
+        let timely = [8usize, 16, 24, 32].iter().all(|o| (0x01A0_0000_0000_0000..0x0240_0000_0000_0000).contains(&le64(v, *o)));
+        if timely && le16(v, 6) != 0 && number_of(le64(v, 0)) >= ROOT {
+            if let Some(n) = name(v) {
+                if text::plausible(&n.text) {
+                    return Some(Name { parent: n.parent, text: n.text, space: LEFTOVER });
+                }
+            }
+        }
+        at += 8;
+    }
+    None
 }
 
 /// Reads the value of a `$FILE_NAME` attribute, which is also an index entry's key.
@@ -300,9 +336,10 @@ pub fn parse(b: &mut [u8], at: u64) -> Option<Record> {
             }
         }
     }
-    if out.names.iter().any(|n| n.space != 2) {
-        out.names.retain(|n| n.space != 2);
+    if out.names.is_empty() && !out.live {
+        out.names.extend(leftover(b));
     }
+    prefer(&mut out.names);
     Some(out)
 }
 
@@ -405,6 +442,21 @@ mod tests {
         let mut b = make::record(1024, 9, 1, 0, 0, &[make::name(ROOT, "A~1.TXT", 2, false)]);
         let r = parse(&mut b, 0).unwrap();
         assert_eq!((r.names[0].text.as_str(), r.live), ("A~1.TXT", false));
+    }
+
+    #[test]
+    fn a_name_in_free_space() {
+        let named = make::name(reference(77, 2), "was here.txt", 1, false);
+        let mut b = make::record(1024, 9, 1, 0, 0, &[make::standard(1, 2), named]);
+        // Removing an attribute moves the end marker over its header.
+        let at = 0x38 + 72;
+        b[at..at + 8].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+        b[0x18..0x1C].copy_from_slice(&(at as u32 + 8).to_le_bytes());
+        let r = parse(&mut b.clone(), 0).unwrap();
+        assert_eq!((r.names[0].text.as_str(), r.names[0].parent), ("was here.txt", reference(77, 2)));
+        // In a record that is in use, it says nothing.
+        b[0x16] = 1;
+        assert!(parse(&mut b, 0).unwrap().names.is_empty());
     }
 
     #[test]

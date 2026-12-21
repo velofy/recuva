@@ -118,6 +118,9 @@ pub fn name_value(parent: u64, name: &str, space: u8, dir: bool) -> Vec<u8> {
     let text = utf16(name);
     let mut v = vec![0u8; 0x42];
     put(&mut v, 0, &parent.to_le_bytes());
+    for at in [8, 16, 24, 32] {
+        put(&mut v, at, &stamp(MADE).to_le_bytes());
+    }
     put(&mut v, 0x38, &(if dir { 0x1000_0000u32 } else { 0x20 }).to_le_bytes());
     v[0x40] = (text.len() / 2) as u8;
     v[0x41] = space;
