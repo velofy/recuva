@@ -8,6 +8,8 @@
 
 #[path = "../src/apfs.rt"]
 mod apfs;
+#[path = "../src/apfs_container.rt"]
+mod apfs_container;
 #[path = "../src/apfs_node.rt"]
 mod apfs_node;
 #[path = "../src/api.rt"]
