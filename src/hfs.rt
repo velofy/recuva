@@ -84,7 +84,10 @@ pub fn probe(src: &dyn Source, base: u64, len: u64) -> Option<Volume> {
         base: h.space.base,
         // The copy of the header is counted from the end of the partition.
         len: if Header::parse(&first, base).is_some() { size.min(room) } else { room },
-        label: label(src, &h),
+        label: match Journal::open(src, &h).and_then(|j| j.replay(src, &h)) {
+            Some(now) => label(&now, &h),
+            None => label(src, &h),
+        },
         block: h.space.block as u32,
         lost: false,
     })

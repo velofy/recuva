@@ -21,6 +21,7 @@ mod carve_image;
 mod carve_media;
 mod claims;
 mod cli;
+mod compose;
 mod content;
 mod crc32;
 mod decmpfs;
