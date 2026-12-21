@@ -3,15 +3,24 @@
 use crate::carve::Carved;
 use crate::disk::Source;
 use crate::gif;
+use crate::layout::Layout;
+use crate::model::Health;
 use crate::photo;
+use crate::pictures::{self, Shape};
 use crate::png;
 use crate::ranges::Ranges;
+use crate::tiff::Read;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Jpeg,
     Png,
     Gif,
+    Bmp,
+    Webp,
+    Ico,
+    Icns,
+    Qoi,
 }
 
 pub fn detect(sector: &[u8]) -> Option<Kind> {
@@ -22,16 +31,46 @@ pub fn detect(sector: &[u8]) -> Option<Kind> {
         0xFF if photo::detect(sector) => Some(Kind::Jpeg),
         0x89 if png::detect(sector) => Some(Kind::Png),
         b'G' if gif::detect(sector) => Some(Kind::Gif),
+        b'B' if pictures::is_bmp(sector) => Some(Kind::Bmp),
+        b'R' if pictures::is_webp(sector) => Some(Kind::Webp),
+        0 if pictures::is_ico(sector) => Some(Kind::Ico),
+        b'i' if pictures::is_icns(sector) => Some(Kind::Icns),
+        b'q' if pictures::is_qoi(sector) => Some(Kind::Qoi),
         _ => None,
     }
 }
 
 pub fn carve(src: &dyn Source, kind: Kind, off: u64, end: u64, used: &Ranges) -> Option<Carved> {
+    let laid = |walk: fn(Read, u64) -> Option<Shape>| lay(src, off, end, used, walk);
     match kind {
         Kind::Jpeg => photo::carve(src, off, end, used),
         Kind::Png => png::carve(src, off, end, used),
         Kind::Gif => gif::carve(src, off, end, used),
+        Kind::Bmp => laid(pictures::bmp),
+        Kind::Webp => laid(pictures::webp),
+        Kind::Ico => laid(pictures::ico),
+        Kind::Icns => laid(pictures::icns),
+        Kind::Qoi => laid(pictures::qoi),
     }
+}
+
+/// Rebuilds a file whose own structure says where it ends. It goes around live files, and then
+/// it is good only if its content proves that this was right.
+fn lay(src: &dyn Source, off: u64, end: u64, used: &Ranges, walk: fn(Read, u64) -> Option<Shape>) -> Option<Carved> {
+    let layout = Layout::new(src, used, off, end);
+    let read = |at: u64, buf: &mut [u8]| layout.read(at, buf);
+    let shape = walk(&read, layout.size())?;
+    let size = shape.size.min(layout.size());
+    if size == 0 {
+        return None;
+    }
+    let fine = shape.fits && shape.size <= layout.size() && (shape.proved || layout.straight(size));
+    let (name, created) = match shape.taken {
+        Some(t) => (t.name, t.time),
+        None => (String::new(), 0),
+    };
+    let health = if fine { Health::Good } else { Health::Partial };
+    Some(Carved { ext: shape.ext, name, size, runs: layout.runs(size), health, created })
 }
 
 /// The offset and length of the small copy of the picture in a photo's EXIF data, to show
@@ -43,6 +82,9 @@ pub fn thumbnail(ext: &str, read: &dyn Fn(u64, &mut [u8]) -> usize, size: u64) -
 /// Whether a head fits an extension. A picture with another picture's extension still
 /// opens, so any known picture fits all of them.
 pub fn agrees(ext: &str, head: &[u8]) -> Option<bool> {
-    let known = matches!(ext, "jpg" | "jpeg" | "jpe" | "png" | "apng" | "gif");
+    let known = matches!(
+        ext,
+        "jpg" | "jpeg" | "jpe" | "png" | "apng" | "gif" | "bmp" | "webp" | "ico" | "icns" | "qoi"
+    );
     if known { Some(detect(head).is_some()) } else { None }
 }

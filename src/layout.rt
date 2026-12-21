@@ -1,0 +1,97 @@
+//! A file on the disk whose length is in its own header, for formats that say where they end.
+
+use crate::disk::Source;
+use crate::model::{Run, push_run};
+use crate::ranges::Ranges;
+
+/// The most places where a file can go around live files' blocks.
+const PIECES: usize = 128;
+const CLUSTER: u64 = 4096;
+
+/// Reads a file that starts somewhere on the disk and goes on in the next blocks that aren't a
+/// live file's.
+pub struct Layout<'a> {
+    src: &'a dyn Source,
+    /// The file offset, the disk offset and the length of each piece.
+    pieces: Vec<(u64, u64, u64)>,
+    size: u64,
+}
+
+impl<'a> Layout<'a> {
+    pub fn new(src: &'a dyn Source, used: &Ranges, off: u64, end: u64) -> Layout<'a> {
+        let end = end.min(src.size());
+        let mut pieces = Vec::new();
+        let mut size = 0u64;
+        let mut at = off;
+        while at < end && pieces.len() < PIECES {
+            let stop = used.next_used(at).min(end);
+            if stop > at {
+                pieces.push((size, at, stop - at));
+                size += stop - at;
+            }
+            // A live file may end inside its last cluster.
+            let next = used.next_free(stop);
+            at = off + (next - off).div_ceil(CLUSTER) * CLUSTER;
+        }
+        Layout { src, pieces, size }
+    }
+
+    /// The longest that the file can be.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn read(&self, at: u64, buf: &mut [u8]) -> usize {
+        let mut done = 0usize;
+        for (from, disk, len) in self.pieces.iter() {
+            let here = at + done as u64;
+            if here >= *from && here < from + len && done < buf.len() {
+                let n = (from + len - here).min((buf.len() - done) as u64) as usize;
+                self.src.read_at(disk + (here - from), &mut buf[done..done + n]);
+                done += n;
+            }
+        }
+        for x in buf[done..].iter_mut() {
+            *x = 0;
+        }
+        done
+    }
+
+    /// Where the first `size` bytes are.
+    pub fn runs(&self, size: u64) -> Vec<Run> {
+        let mut out = Vec::new();
+        for (from, disk, len) in self.pieces.iter() {
+            if *from < size {
+                push_run(&mut out, Run::new(*disk, (*len).min(size - from)));
+            }
+        }
+        out
+    }
+
+    /// Whether the first `size` bytes are in one piece, so that nothing was guessed.
+    pub fn straight(&self, size: u64) -> bool {
+        self.pieces.first().is_some_and(|p| p.2 >= size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Layout;
+    use crate::disk::Memory;
+    use crate::model::Run;
+    use crate::ranges::Ranges;
+
+    #[test]
+    fn goes_around_live_files() {
+        let src = Memory { data: (0..40960u32).map(|i| (i / 4096) as u8).collect() };
+        let used = Ranges::build(vec![(8192, 4096), (16384, 5000)]);
+        let l = Layout::new(&src, &used, 4096, 40960);
+        assert_eq!(l.size(), 4096 + 4096 + 16384);
+        let mut b = vec![0u8; 20480];
+        assert_eq!(l.read(2048, &mut b), 20480);
+        assert_eq!((b[0], b[2048], b[6143], b[6144]), (1, 3, 3, 6));
+        assert_eq!(l.runs(9000), vec![Run::new(4096, 4096), Run::new(12288, 4096), Run::new(24576, 808)]);
+        assert!(l.straight(4096) && !l.straight(4097));
+        assert_eq!(l.read(24000, &mut b), 576);
+    }
+}

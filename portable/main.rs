@@ -124,10 +124,8 @@ mod json;
 mod kernel {
     include!(concat!(env!("OUT_DIR"), "/kernel.rs"));
 }
-#[path = "../src/lzbitmap.rt"]
-mod lzbitmap;
-#[path = "../src/lzfse.rt"]
-mod lzfse;
+#[path = "../src/layout.rt"]
+mod layout;
 #[path = "../src/lznt1.rt"]
 mod lznt1;
 #[path = "../src/lzvn.rt"]
@@ -173,6 +171,8 @@ mod ntfs_tree;
 mod parts;
 #[path = "../src/photo.rt"]
 mod photo;
+#[path = "../src/pictures.rt"]
+mod pictures;
 #[cfg(target_os = "linux")]
 #[path = "../src/platform.rt"]
 mod platform;
