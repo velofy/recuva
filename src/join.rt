@@ -234,7 +234,7 @@ fn strange(block: &[u8], place: u64, own: &[[i64; 16]], used: &Ranges) -> i64 {
         return SURE + 5000;
     }
     // The last block of a file, with the zeros that fill it up.
-    if block[block.len() - 16..].iter().all(|x| *x == 0) {
+    if block.len() >= 512 && block[block.len() - 16..].iter().all(|x| *x == 0) {
         return SURE;
     }
     let mine = spread(block);
@@ -298,6 +298,48 @@ pub fn choose(tape: &Tape, splits: &[u64], gap: u64, unit: u64, used: &Ranges) -
     let at = splits[i];
     let live = used.contains(tape.place(at)) && !used.contains(tape.place(at.saturating_sub(1)));
     (at, live)
+}
+
+/// For a file of a known size whose content has no marks from `from` on. If its last byte isn't
+/// followed by the zeros that fill a sector, the file is in two pieces: looks for a block that
+/// ends where the file does, and cuts out what isn't the file's own.
+pub fn settle(w: &mut Window, path: &mut Path, from: u64, size: u64, rules: &Rules) {
+    if !path.whole || w.ends_at(size) {
+        return;
+    }
+    path.whole = false;
+    let last = size - size % 4096;
+    let first = whole_blocks(from.max(4096), 0, 4096);
+    if last < first || size % 512 == 0 || (last - first) / 4096 > 262_144 {
+        return;
+    }
+    let mut buf = vec![0u8; 4096];
+    w.tape.read(first - 4096, &mut buf);
+    let own = [spread(&buf)];
+    let mut at = first;
+    let mut foreign = false;
+    while at < last && !foreign {
+        w.tape.read(at, &mut buf);
+        foreign = strange(&buf, w.tape.place(at), &own, rules.used) >= SURE;
+        at += 4096;
+    }
+    let tail = (size - last) as usize;
+    let mut gaps = Gaps::new(&w.tape, first, last, 4096, rules.reach, rules.used);
+    while foreign && let Some(gap) = gaps.next(rules.used) {
+        w.tape.cut(last, gap).read(last, &mut buf);
+        let filled = tail.next_multiple_of(512);
+        let ends = buf[tail..filled].iter().all(|x| *x == 0) && buf[tail.saturating_sub(8)..tail].iter().any(|x| *x != 0);
+        if !ends || strange(&buf[..tail], 0, &own, &Ranges::new()) >= 1200 {
+            continue;
+        }
+        let places: Vec<u64> = (0..=(last - first) / 4096).map(|i| first + i * 4096).collect();
+        let (at, sure) = choose(&w.tape, &places, gap, 4096, rules.used);
+        w.set(w.tape.cut(at, gap));
+        path.whole = true;
+        path.guessed |= !sure;
+        path.joins += 1;
+        return;
+    }
 }
 
 /// The result of a walk: the first `size` bytes of the tape, as a file.
