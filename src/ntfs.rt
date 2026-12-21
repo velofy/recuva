@@ -149,6 +149,7 @@ pub fn harvest(src: &dyn Source, hints: &Hints, vols: &[Volume], sink: &mut dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Run;
     use crate::ntfs_make as make;
 
     #[test]
@@ -205,5 +206,74 @@ mod tests {
         assert_eq!(sniff(&text), None);
         text.drain(..23);
         assert_eq!((&text[..4], sniff(&text)), (&b"INDX"[..], None));
+    }
+
+    /// A volume with one of everything: directories with both kinds of index, a file in two
+    /// records, a compressed one, a sparse one, a stream, and an old table after the new one.
+    fn full() -> make::Disk {
+        let mut v = make::Disk::small();
+        let root = record::reference(record::ROOT, 5);
+        let runs = |list: &[(u64, u64)]| -> Vec<Run> {
+            list.iter().map(|r| if r.0 == 0 { Run::hole(r.1) } else { Run::new(r.0, r.1) }).collect()
+        };
+        v.system("All");
+        for first in [30u64, 70] {
+            let own = |n: u64| record::reference(first + n, 1);
+            let index = make::stored(record::INDEX, "$I30", 0, 0, 0, &runs(&[(600 + first, 4)]), 4096, 4096, 1024);
+            v.put(600 + first, &make::index_block(own(0), 0, &[(own(1), "sub", true)], &[(own(9), "old", true)]));
+            v.file(first, 1, 3, root, "dir", &[index]);
+            let small = make::index_root(own(1), &[(own(2), "big.bin", false)]);
+            v.file(first + 1, 1, 3, own(0), "sub", &[make::resident(record::INDEX_ROOT, "$I30", &small)]);
+            let list = [make::entry(record::DATA, "", 0, own(2)), make::entry(record::DATA, "", 40, own(3))].concat();
+            let part = make::stored(record::DATA, "", 0, 0, 0, &runs(&[(100, 20), (200, 20)]), 50_000, 45_000, 1024);
+            v.file(first + 2, 1, 1, own(1), "big.bin", &[make::resident(record::LIST, "", &list), part]);
+            let rest = make::stored(record::DATA, "", 0, 0, 40, &runs(&[(300, 10)]), 0, 0, 1024);
+            v.record(first + 3, &make::record(1024, first + 3, 1, 1, own(2), &[rest]));
+            let packed = runs(&[(400, 2), (0, 14), (0, 16), (420, 16)]);
+            let packed = make::stored(record::DATA, "", record::COMPRESSED, 4, 0, &packed, 48_000, 48_000, 1024);
+            v.file(first + 4, 2, 0, own(1), "packed.txt", &[packed, make::resident(record::DATA, "note", b"text")]);
+            let sparse = runs(&[(500, 1), (0, 900), (501, 1)]);
+            let sparse = make::stored(record::DATA, "", record::SPARSE, 0, 0, &sparse, 900_000, 900_000, 1024);
+            v.file(first + 5, 2, 0, own(9), "sparse", &[sparse]);
+        }
+        v.put(400, &crate::lznt1::tests::encode(&b"words and words. ".repeat(900))[..2048.min(900)]);
+        v
+    }
+
+    #[test]
+    fn damaged_volumes_never_panic() {
+        let whole = full();
+        let base = whole.boot.base as usize;
+        let mut junk = crate::lznt1::tests::noise(1 << 20, 11).into_iter().cycle();
+        let mut next = move || junk.next().unwrap_or(0) as usize;
+        let mut files = 0usize;
+        for round in 0..1500usize {
+            let mut v = make::Disk { data: whole.data.clone(), boot: whole.boot };
+            for _ in 0..1 + round % 8 {
+                // The records, or an index block, or the boot sector.
+                let from = match next() % 8 {
+                    0 => base + 0x0B,
+                    1 => base + 630 * 1024,
+                    2 => base + 16 * 1024,
+                    _ => base + (16 + 30 + next() % 48) * 1024,
+                };
+                let at = from + if next() % 8 == 0 { next() * 4 } else { next() * 2 };
+                let x = [0, 0xFF, 0x80, 1, next() as u8, next() as u8][next() % 6];
+                v.data[at] = x;
+            }
+            let src = v.source();
+            let mut bag = v.sweep();
+            if let Some(vol) = probe(&src, v.boot.base, 4 << 20) {
+                scan(&src, &vol, &mut bag);
+            }
+            files += bag.files.len();
+            let mut buf = vec![0u8; 20_000];
+            for f in bag.files.iter() {
+                for off in [0, f.size / 2, f.size.saturating_sub(9000)] {
+                    crate::content::read(&src, f, off, &mut buf);
+                }
+            }
+        }
+        assert!(files > 10_000, "{}", files);
     }
 }
