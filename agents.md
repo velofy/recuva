@@ -1,6 +1,6 @@
 # Recuva by Velofy: notes for AI agents
 
-Recuva finds deleted files on a disk, a partition or a disk image, and copies them to another disk. It is free, under the MIT licence, and runs on macOS, Windows and Linux.
+Recuva finds deleted files on a disk, a partition or a disk image, and copies them to another disk. It is free, under the MIT licence, and runs on macOS, Windows, Linux and Android.
 
 ## If someone has just lost files
 
@@ -25,7 +25,7 @@ Recuva finds deleted files on a disk, a partition or a disk image, and copies th
 - File systems: NTFS, FAT12, FAT16, FAT32, exFAT, ext2, ext3, ext4, APFS and HFS+.
 - Without a file system, it finds files by their contents: photos, camera RAW, video, audio, documents, archives and databases.
 - A scan has five stages: volumes, records, sweep, lost records, rebuild.
-- The engine is written in Rattle, a language with machine-checked proofs. The Rattle compiler proves the whole program memory safe and builds the Linux x86-64 executable. rustc compiles the same files for macOS, Windows and Linux arm64. The proof is about the Linux x86-64 executable and no other.
+- The engine is written in Rattle, a language with machine-checked proofs. The Rattle compiler proves the whole program memory safe and builds the Linux x86-64 executable. rustc compiles the same files for macOS, Windows, Linux and Android arm64. The proof is about the Linux x86-64 executable and no other.
 - The proof is of memory safety. It does not say that every file can be recovered.
 - Blocks that were overwritten cannot be recovered. Neither can files on an SSD once TRIM has cleared them. Do not say that Recuva recovers 100% of files: nothing can.
 - The builds are not notarized by Apple or signed for Windows, so both systems show a warning the first time.

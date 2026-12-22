@@ -5,8 +5,8 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Recuva by Velofy: file recovery for macOS, Windows and Linux</title>
-<meta name="description" content="Recuva reads a disk sector by sector and puts deleted files back together. Free and open source, for macOS, Windows and Linux. Written in Rattle, with the Linux build proved memory safe.">
+<title>Recuva by Velofy: file recovery for macOS, Windows, Linux and Android</title>
+<meta name="description" content="Recuva reads a disk sector by sector and puts deleted files back together. Free and open source, for macOS, Windows, Linux and Android. Written in Rattle, with the Linux build proved memory safe.">
 <meta name="robots" content="index, follow, max-image-preview:large">
 <link rel="canonical" href="https://velofy.co/recuva/">
 <meta name="author" content="Velofy">
@@ -14,7 +14,7 @@
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#eef1f6">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#11151c">
 <meta property="og:title" content="Recuva by Velofy: deleting a file doesn’t erase it">
-<meta property="og:description" content="File recovery for macOS, Windows and Linux. Free, open source, and read-only on the disk you scan.">
+<meta property="og:description" content="File recovery for macOS, Windows, Linux and Android. Free, open source, and read-only on the disk you scan.">
 <meta property="og:type" content="website"><meta property="og:site_name" content="Recuva by Velofy"><meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://velofy.co/recuva/">
 <meta property="og:image" content="https://velofy.co/recuva/og.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="A disk drawn as a ring of sectors, with a photo of a dog put back together in its hub.">
@@ -64,7 +64,7 @@
 <section class="hero wrap" aria-labelledby="h-hero">
   <div class="hero-words">
     <h1 id="h-hero">Deleting a file doesn’t erase&nbsp;it</h1>
-    <p class="lead">Recuva reads your disk sector by sector and puts deleted files back together. Free and open source, for macOS, Windows and Linux.</p>
+    <p class="lead">Recuva reads your disk sector by sector and puts deleted files back together. Free and open source, for macOS, Windows, Linux and Android.</p>
     <p class="actions"><a class="btn" href="#install">Download Recuva</a><a class="link" href="https://github.com/velofy/recuva">Source on GitHub</a></p>
   </div>
 
@@ -227,17 +227,21 @@ pub fn fit(off: u64, want: u64, total: u64) -&gt; u64
     <div data-os="mac">
       <h3>macOS</h3>
       <p>Take <code>recuva-macos-app.zip</code>, for Apple silicon and Intel, or <code>recuva-macos-universal.tar.gz</code> for the command line alone. It isn’t notarized, so macOS will say that it can’t check it for malware. Open System Settings, then Privacy &amp; Security, and choose Open Anyway.</p>
-      <p>To read a disk directly, run it with <code>sudo</code> and give your terminal Full Disk Access.</p>
+      <p>To read a disk directly, give Recuva Full Disk Access.</p>
     </div>
     <div data-os="win">
       <h3>Windows</h3>
-      <p>Take <code>recuva-windows-x64.zip</code>. It isn’t signed, so SmartScreen will say “Windows protected your PC”. Choose More info, then Run anyway. Windows will show the publisher as unknown.</p>
-      <p>To read a disk directly, run it as administrator.</p>
+      <p>Take <code>recuva-windows-x64.zip</code>. Unpack it and open Recuva App. It isn’t signed, so SmartScreen will say “Windows protected your PC”. Choose More info, then Run anyway. Windows will show the publisher as unknown.</p>
+      <p>Windows asks for an administrator, because only one can read a disk directly.</p>
     </div>
     <div data-os="linux">
       <h3>Linux</h3>
-      <p>Take <code>recuva-linux-x86_64.tar.gz</code> for the proved build. There is an arm64 build too, compiled with rustc.</p>
+      <p>Take <code>recuva-linux-app-amd64.deb</code> for the app, on Ubuntu 22.04, Debian 12 or later. <code>recuva-linux-x86_64.tar.gz</code> is the proved engine alone, and there is an arm64 build, compiled with rustc.</p>
       <div class="cmd-line"><code><span class="t">tar</span> <span class="t">xzf</span> <span class="t">recuva-linux-x86_64.tar.gz</span> <span class="t">&amp;&amp;</span> <span class="t">sudo</span> <span class="t">recuva/recuva</span></code><button class="copy needs-js" type="button">Copy</button></div>
+    </div>
+    <div data-os="android">
+      <h3>Android</h3>
+      <p>Take <code>recuva-android.apk</code>, for Android 10 or later. It brings back files from the phone’s hidden trash and scans disk images. Scanning a memory card on the phone needs root, so put the card into a computer.</p>
     </div>
   </div>
   <p class="after">Each release has a <code>SHA256SUMS</code> file. To build it yourself: <code>cargo build --release</code>, with no dependencies to fetch.</p>
