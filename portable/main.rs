@@ -223,7 +223,7 @@ mod pdf;
 mod photo;
 #[path = "../src/pictures.rt"]
 mod pictures;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "../src/platform.rt"]
 mod platform;
 #[cfg(target_os = "macos")]

@@ -73,7 +73,17 @@ fn menu() -> muda::Result<muda::Menu> {
     Ok(all)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    if let Err(e) = run() {
+        // Without a web view (an old Windows, or Linux without WebKitGTK), the browser does.
+        eprintln!("recuva: {e}");
+        if let Err(Trouble::Failed(text)) = engine::browser() {
+            eprintln!("recuva: {text}");
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let events = EventLoopBuilder::<Happened>::with_user_event().build();
     let proxy = events.create_proxy();
     let window = WindowBuilder::new()
@@ -81,6 +91,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(900.0, 600.0))
         .build(&events)?;
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::IconExtWindows;
+        window.set_window_icon(tao::window::Icon::from_resource(1, None).ok());
+    }
     #[cfg(target_os = "macos")]
     let _menu = menu()?;
 

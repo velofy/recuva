@@ -370,8 +370,11 @@ export async function results() {
 
   // Putting it together
 
+  const drawer = tool('filter', 'Types, folders and filters', { onclick() { root.classList.toggle('drawer'); } });
+  drawer.classList.add('narrow');
+  panes.classList.add('wide');
   const middle = h('section', { id: 'middle', 'aria-label': 'Files' },
-    h('div', { class: 'tools' }, h('div', { class: 'search' }, icon('search'), search), filters, h('div', { class: 'grow' }), order, slider, views, panes),
+    h('div', { class: 'tools' }, drawer, h('div', { class: 'search' }, icon('search'), search), filters, h('div', { class: 'grow' }), order, slider, views, panes),
     chips, header, h('div', { class: 'stage' }, list.el, empty));
   const edge = handle(inspector.el, 'inspector', -1, 280, 900);
   const drawPane = () => {
@@ -380,6 +383,7 @@ export async function results() {
   };
   drawPane();
   const root = h('div', { id: 'results' }, scan, h('div', { class: 'panes' }, side, handle(side, 'side', 1, 180, 400), middle, edge, inspector.el), foot);
+  middle.addEventListener('click', e => { if (!drawer.contains(e.target)) root.classList.remove('drawer'); });
   show(root, [['Sources', () => { running(); sources(); }], [status.name]]);
   new ResizeObserver(drawMap).observe(map);
   addEventListener('repaint', drawMap);

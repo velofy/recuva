@@ -35,6 +35,8 @@ export class List {
       onscroll: () => this.scrolled(),
       onkeydown: e => this.key(e),
       onmousedown: e => this.press(e),
+      // A finger has no second button and no hover: one tap opens the file.
+      onclick: e => { if (!matchMedia('(pointer: coarse)').matches) return; const i = this.index(e); if (i >= 0 && !e.target.closest('.box')) this.onopen(i); },
       ondblclick: e => { const i = this.index(e); if (i >= 0 && !e.target.closest('.box')) this.onopen(i); },
     }, this.spacer);
     new ResizeObserver(() => this.resized()).observe(this.el);

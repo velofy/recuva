@@ -6,5 +6,13 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\windows.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
+        #[cfg(windows)]
+        winresource::WindowsResource::new()
+            .set_icon("../assets/app-icon.ico")
+            .set("ProductName", "Recuva")
+            .set("FileDescription", "Recuva")
+            .set("CompanyName", "Velofy")
+            .compile()
+            .expect("the icon");
     }
 }

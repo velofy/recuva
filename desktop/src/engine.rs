@@ -107,6 +107,12 @@ pub fn plain() -> Result<Engine, Trouble> {
     child(command)
 }
 
+/// Runs the engine with its interface in the browser, until the person quits it there.
+pub fn browser() -> Result<(), Trouble> {
+    let done = Command::new(beside()?).arg("ui").status();
+    done.map(|_| ()).map_err(|e| Trouble::Failed(e.to_string()))
+}
+
 /// Windows: the manifest of this program asks for an administrator, so the engine is one too.
 #[cfg(windows)]
 pub fn elevated() -> Result<Engine, Trouble> {

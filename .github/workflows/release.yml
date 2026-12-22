@@ -33,6 +33,45 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: dist/* }
 
+  linux-app:
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: linux, path: engine }
+      - run: tar -C engine -xzf engine/recuva-linux-x86_64.tar.gz
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
+      - run: tools/package-linux-app.sh engine/recuva/recuva
+      - run: tools/shoot-linux.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: linux-app, path: dist/* }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shot-linux, path: shot-*.png }
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/package-android.sh
+      - name: Make a card whose photos were deleted
+        run: |
+          sudo apt-get update && sudo apt-get install -y mtools dosfstools ffmpeg
+          ffmpeg -loglevel error -f lavfi -i mandelbrot=size=1600x1200 -frames:v 1 -q:v 2 photo.jpg
+          truncate -s 64M card.img && mkfs.vfat -F 32 card.img
+          mmd -i card.img ::DCIM && mcopy -i card.img photo.jpg ::DCIM/photo.jpg && mdel -i card.img ::DCIM/photo.jpg
+      - run: echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with: { api-level: 34, arch: x86_64, target: google_apis, profile: pixel_6, script: tools/shoot-android.sh }
+      - uses: actions/upload-artifact@v4
+        with: { name: android, path: dist/* }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shot-android, path: shot-*.png }
+
   macos:
     runs-on: macos-latest
     timeout-minutes: 40
@@ -49,17 +88,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: tools/package-windows.ps1
+      - name: Open the app and keep a picture
+        run: |
+          Expand-Archive dist/recuva-windows-x64.zip try
+          $p = Start-Process "try/recuva/Recuva App.exe" -PassThru
+          Start-Sleep 20
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size)
+          $i.Save("$pwd/shot-windows.png")
+          Get-Process recuva
+          Stop-Process $p
+          Start-Sleep 5
+          if (Get-Process recuva -ErrorAction SilentlyContinue) { throw "the engine outlived its window" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shot-windows, path: shot-*.png }
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: dist/* }
 
   publish:
-    needs: [linux, macos, windows]
+    needs: [linux, linux-app, macos, windows, android]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { path: all, merge-multiple: true }
+      - run: rm -f all/shot-*.png
       - run: cd all && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - run: gh release create "$GITHUB_REF_NAME" all/* --title "Recuva ${GITHUB_REF_NAME#v}" --notes-file docs/RELEASE_NOTES.md --verify-tag
         env:
