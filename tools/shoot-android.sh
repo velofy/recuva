@@ -28,3 +28,6 @@ adb push target/android/lib/x86_64/librecuva.so /data/local/tmp/recuva && adb sh
 adb shell "HOME=/sdcard /data/local/tmp/recuva recover /sdcard/Download/card.img --to /data/local/tmp/out"
 adb shell "find /data/local/tmp/out -name '*.jpg' | head"
 adb shell "find /data/local/tmp/out -name '*.jpg' | grep -q ."
+# Whether something ended the app since, and what. An update of the system's web view does that too.
+adb logcat -d | grep -E "Killing|Force stopping" | grep recuva || true
+adb shell pidof $app || echo "the app is gone"
