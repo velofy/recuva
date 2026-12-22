@@ -1,0 +1,7 @@
+<!-- The mark, small enough for the mask of any launcher. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+  <group android:translateX="28" android:translateY="28" android:scaleX="0.8125" android:scaleY="0.8125">
+    <path android:fillColor="#FFFFFF" android:pathData="M30 4.072A28 28 0 0 0 4.072 30H20.168A12 12 0 0 1 30 20.168ZM34 4.072A28 28 0 0 1 59.928 30H43.832A12 12 0 0 0 34 20.168ZM30 59.928A28 28 0 0 1 4.072 34H20.168A12 12 0 0 0 30 43.832Z"/>
+    <path android:fillColor="#A9C2FF" android:pathData="M59.928 34A28 28 0 0 0 34 59.928H50.096A12 12 0 0 1 59.928 50.096Z"/>
+  </group>
+</vector>

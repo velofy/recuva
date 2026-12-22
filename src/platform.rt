@@ -44,6 +44,12 @@ fn mounts() -> Vec<(String, String, String)> {
     out
 }
 
+/// Where a disk's device file is. Android keeps them in a folder of their own.
+fn node(name: &str) -> String {
+    let own = format!("/dev/block/{}", name);
+    if fs::metadata(&own).is_ok() { own } else { format!("/dev/{}", name) }
+}
+
 pub fn devices() -> Vec<Device> {
     let mut out = Vec::new();
     let mounts = mounts();
@@ -67,11 +73,15 @@ pub fn devices() -> Vec<Device> {
         if size == 0 {
             continue;
         }
-        let path = format!("/dev/{}", name);
+        let path = node(name);
         let ssd = first_line(&format!("{}/queue/rotational", dir)) == "0";
         let trim = first_line(&format!("{}/queue/discard_max_bytes", dir)).parse::<u64>().unwrap_or(0) > 0;
         let removable = first_line(&format!("{}/removable", dir)) == "1";
         let (mount, kind_fs) = mounted(&mounts, &path);
+        // Ubuntu mounts each snap package as a disk of its own.
+        if kind_fs == "squashfs" {
+            continue;
+        }
         out.push(Device {
             path: path.clone(),
             name: name.clone(),
@@ -99,7 +109,7 @@ pub fn devices() -> Vec<Device> {
         parts.sort();
         for part in parts.iter() {
             let size = first_line(&format!("{}/{}/size", dir, part)).parse::<u64>().unwrap_or(0) * 512;
-            let at = format!("/dev/{}", part);
+            let at = node(part);
             let (mount, kind_fs) = mounted(&mounts, &at);
             out.push(Device {
                 path: at,
@@ -139,7 +149,7 @@ pub fn open(path: &str) -> Result<(File, u64, u32), String> {
         Err(e) => return Err(format!("can't find the size of {}: {}", path, e)),
     };
     let mut sector = 512u32;
-    if let Some(name) = path.strip_prefix("/dev/") {
+    if let Some(name) = path.strip_prefix("/dev/block/").or(path.strip_prefix("/dev/")) {
         let one = first_line(&format!("/sys/class/block/{}/queue/logical_block_size", name));
         let up = first_line(&format!("/sys/class/block/{}/../queue/logical_block_size", name));
         sector = one.parse::<u32>().or(up.parse::<u32>()).unwrap_or(512);
@@ -199,7 +209,15 @@ pub fn elevated() -> bool {
     false
 }
 
+/// Whether this is Android, whose kernel is Linux.
+fn android() -> bool {
+    fs::metadata("/system/bin/app_process").is_ok()
+}
+
 pub fn elevation_hint() -> &'static str {
+    if android() {
+        return "Android lets only a rooted phone read its storage or a memory card directly.";
+    }
     "Run it with sudo to read disks directly."
 }
 
@@ -213,7 +231,7 @@ pub fn home() -> String {
 }
 
 pub fn system() -> &'static str {
-    "linux"
+    if android() { "android" } else { "linux" }
 }
 
 /// Sets a recovered file's time of last change.

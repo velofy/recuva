@@ -1164,6 +1164,7 @@ impl App {
         }
         let window = match (platform::system(), platform::elevated()) {
             ("macos", true) => "Give Recuva Full Disk Access in System Settings > Privacy & Security, and open it again.",
+            ("android", _) => platform::elevation_hint(),
             _ => "Open Recuva again and give an administrator's password.",
         };
         text.replace(platform::elevation_hint(), window)

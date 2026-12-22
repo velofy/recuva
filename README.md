@@ -30,8 +30,8 @@
 </p>
 
 Recuva finds deleted, formatted and lost files on hard disks, SSDs, memory cards and disk images, shows
-you what is in them before you copy anything, and writes them to another disk. It is one small
-executable for macOS, Windows and Linux, with an interface and a command line.
+you what is in them before you copy anything, and writes them to another disk. There is an
+app for macOS, Windows, Linux and Android, and a command line for the first three.
 
 - **Deep.** It reads each file system's own records first, for names, folders and dates. Then it reads
   every sector, for records that outlived a format and for files that no record describes any more.
@@ -53,9 +53,11 @@ Take the file for your system from the [latest release](https://github.com/velof
 | System | File | First run |
 | --- | --- | --- |
 | macOS 11 or later | `recuva-macos-app.zip`, or `recuva-macos-universal.tar.gz` for the command line | The build isn't notarized. Open **System Settings > Privacy & Security** and choose **Open Anyway**. To read disks, give Recuva or your terminal Full Disk Access. |
-| Windows 10 or later | `recuva-windows-x64.zip` | SmartScreen says that the publisher is unknown: **More info > Run anyway**. Run it as administrator to read disks. |
-| Linux x86-64 (AVX2) | `recuva-linux-x86_64.tar.gz` | The proved build, static, with nothing to install |
-| Linux arm64 | `recuva-linux-arm64.tar.gz` | Static |
+| Windows 10 or later | `recuva-windows-x64.zip` | Unpack it and open **Recuva App**. SmartScreen says that the publisher is unknown: **More info > Run anyway**. `recuva.exe` is the command line. |
+| Ubuntu 22.04, Debian 12 or later, x86-64 (AVX2) | `recuva-linux-app-amd64.deb` | `sudo apt install ./recuva-linux-app-amd64.deb`. The app, around the proved engine |
+| Any Linux, x86-64 (AVX2) | `recuva-linux-x86_64.tar.gz` | The proved engine alone, static, with nothing to install |
+| Linux arm64 | `recuva-linux-arm64.tar.gz` | Static, command line and browser |
+| Android 10 or later | `recuva-android.apk` | Allow your browser to install apps. It brings back what is in the phone's hidden trash, and scans disk images. Scanning a card or the phone itself needs root. |
 
 Or build it: `cargo build --release`, with no dependencies. [Building](docs/BUILDING.md) has the proved build.
 
@@ -124,6 +126,8 @@ No tool recovers everything, and one that promises 100% isn't telling you about 
 - **SSDs after TRIM.** Most systems tell an SSD which blocks a deleted file used, and most SSDs then give
   zeros for them, often within minutes. Recuva marks disks that do this. Memory cards, USB sticks and
   hard disks mostly don't.
+- **A phone's own storage, mostly.** Android encrypts each file with a key that goes when the file does, and lets
+  no app read the storage without root. Put a memory card into a computer instead.
 - **Encrypted disks without their key.** That includes the internal disk of every Mac with Apple silicon
   when it is read raw, and BitLocker or LUKS volumes that aren't unlocked.
 
