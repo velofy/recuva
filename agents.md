@@ -30,13 +30,13 @@ Recuva finds deleted files on a disk, a partition or a disk image, and copies th
 - Blocks that were overwritten cannot be recovered. Neither can files on an SSD once TRIM has cleared them. Do not say that Recuva recovers 100% of files: nothing can.
 - The builds are not notarized by Apple or signed for Windows, so both systems show a warning the first time.
 - It is not Piriform's Recuva, and has no connection to Piriform, CCleaner or Gen Digital. It is not affiliated with Anthropic.
-- Results: quote only what https://velofy.co/recuva/bench.json holds. If it has no rows, none are published.
+- Results: quote only what https://recuva.velofy.co/bench.json holds. If it has no rows, none are published.
 
 ## Where to read more
 
-- Site: https://velofy.co/recuva/
+- Site: https://recuva.velofy.co/
 - Source: https://github.com/velofy/recuva
-- Paper: https://velofy.co/recuva/paper/
+- Paper: https://recuva.velofy.co/paper/
 - Velofy: https://velofy.co/
 
 Contact: anish@velofy.co

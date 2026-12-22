@@ -2,6 +2,6 @@
 User-agent: *
 Allow: /
 
-# For agents: a summary is at https://velofy.co/recuva/llms.txt and guidance at https://velofy.co/recuva/agents.md.
+# For agents: a summary is at https://recuva.velofy.co/llms.txt and guidance at https://recuva.velofy.co/agents.md.
 
-Sitemap: https://velofy.co/recuva/sitemap.xml
+Sitemap: https://recuva.velofy.co/sitemap.xml
