@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub trait Source: Send + Sync {
     fn size(&self) -> u64;
@@ -33,6 +34,13 @@ pub fn read_vec(src: &dyn Source, off: u64, len: usize) -> Vec<u8> {
 const BLOCK: u64 = 64 * 1024;
 const SHARDS: usize = 16;
 const BLOCKS_PER_SHARD: usize = 96;
+/// How many of the sweep's chunks stay in memory: 256 MB.
+const WINDOW: usize = 64;
+/// How many seconds one block may take. A drive can try for many seconds to read a single bad sector.
+const PATIENCE: u64 = 8;
+/// The smallest and the largest part that the sweep leaves out behind a bad place.
+const STEP: u64 = 64 * 1024;
+const LEAP: u64 = 256 * 1024 * 1024;
 
 struct Shard {
     blocks: HashMap<u64, Arc<Vec<u8>>>,
@@ -47,6 +55,23 @@ pub struct Disk {
     shards: Vec<Mutex<Shard>>,
     bad: Mutex<Vec<Run>>,
     read: AtomicU64,
+    /// Whether the disk has one head, or may have. Then only one thread reads ahead.
+    pub one_head: bool,
+    /// What the sweep read last, for whoever looks at the files in it.
+    window: Mutex<VecDeque<(u64, Arc<Vec<u8>>)>>,
+    /// What the sweep left out because the disk gave errors there.
+    skipped: Mutex<Vec<Run>>,
+    /// Where the sweep may read again, and how far it leaps at the next error.
+    leap: Mutex<(u64, u64)>,
+    /// Places that give an error without being asked. Only tests have any.
+    pub broken: Vec<Run>,
+}
+
+/// Whether many readers would make a disk slower: a hard disk, or one that nobody knows.
+fn one_head(path: &str) -> bool {
+    let raw = path.starts_with("/dev/") || path.starts_with("\\\\.\\");
+    let plain = |p: &str| p.replace("/dev/r", "/dev/");
+    raw && !platform::devices().iter().any(|d| d.ssd && plain(&d.path) == plain(path))
 }
 
 impl Disk {
@@ -66,6 +91,11 @@ impl Disk {
             shards,
             bad: Mutex::new(Vec::new()),
             read: AtomicU64::new(0),
+            one_head: one_head(path),
+            window: Mutex::new(VecDeque::new()),
+            skipped: Mutex::new(Vec::new()),
+            leap: Mutex::new((0, STEP)),
+            broken: Vec::new(),
         })
     }
 
@@ -81,11 +111,11 @@ impl Disk {
 
     /// Reads an aligned range from the device. Splits a range that fails, so one bad
     /// sector costs one sector.
-    fn device(&self, off: u64, buf: &mut [u8]) {
+    fn device(&self, off: u64, buf: &mut [u8], until: Instant) {
         let mut done = 0usize;
         while done < buf.len() {
             let at = off + done as u64;
-            match platform::read_at(&self.file, at, &mut buf[done..]) {
+            match self.ask(at, &mut buf[done..]) {
                 Ok(0) => break,
                 Ok(n) => {
                     done += n;
@@ -94,7 +124,7 @@ impl Disk {
                 Err(_) => {
                     let rest = buf.len() - done;
                     let sector = self.sector as usize;
-                    if rest <= sector {
+                    if rest <= sector || Instant::now() >= until {
                         for x in buf[done..].iter_mut() {
                             *x = 0;
                         }
@@ -104,8 +134,8 @@ impl Disk {
                     let half = (rest / 2).div_ceil(sector) * sector;
                     let half = if half >= rest { sector } else { half };
                     let (first, second) = buf[done..].split_at_mut(half);
-                    self.device(at, first);
-                    self.device(at + half as u64, second);
+                    self.device(at, first, until);
+                    self.device(at + half as u64, second, until);
                     return;
                 }
             }
@@ -113,6 +143,117 @@ impl Disk {
         for x in buf[done..].iter_mut() {
             *x = 0;
         }
+    }
+
+    /// Reads for the sweep, which has to get on. Behind an error it leaves out a part that
+    /// doubles each time, and `skipped` keeps those for later.
+    pub fn sweep_read(&self, off: u64, buf: &mut [u8]) {
+        let len = fit(off, buf.len() as u64, self.size);
+        for x in buf.iter_mut() {
+            *x = 0;
+        }
+        let free = self.leap.lock().unwrap().0;
+        let mut at = off;
+        // The end of an image can be inside a sector, and then there is no device to be asked nicely.
+        if at >= free && self.try_read(off, &mut buf[..len as usize]) {
+            return;
+        }
+        while at < off + len {
+            let (free, step) = *self.leap.lock().unwrap();
+            if at < free {
+                let n = (free - at).min(off + len - at);
+                self.skipped.lock().unwrap().push(Run::new(at, n));
+                at += n;
+                continue;
+            }
+            let n = STEP.min(off + len - at);
+            let from = (at - off) as usize;
+            if self.try_read(at, &mut buf[from..from + n as usize]) {
+                *self.leap.lock().unwrap() = (0, STEP);
+                at += n;
+            } else {
+                *self.leap.lock().unwrap() = (at.saturating_add(step), (step * 2).min(LEAP));
+            }
+        }
+    }
+
+    fn ask(&self, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        if !self.broken.is_empty() && self.broken.iter().any(|r| crate::kernel::overlaps(r.off, r.len, off, buf.len() as u64)) {
+            return Err("a bad sector".to_string());
+        }
+        platform::read_at(&self.file, off, buf)
+    }
+
+    /// Reads all of `buf`, or leaves zeros and returns false.
+    fn try_read(&self, off: u64, buf: &mut [u8]) -> bool {
+        let mut done = 0usize;
+        while done < buf.len() {
+            match self.ask(off + done as u64, &mut buf[done..]) {
+                Ok(0) => return true,
+                Ok(n) => {
+                    done += n;
+                    self.read.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    for x in buf.iter_mut() {
+                        *x = 0;
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Goes back to a part that was left out, sector by sector where it has to.
+    pub fn second_try(&self, off: u64, buf: &mut [u8], until: Instant) {
+        let len = fit(off, buf.len() as u64, self.size) as usize;
+        self.device(off, &mut buf[..len], until.min(Instant::now() + Duration::from_secs(PATIENCE)));
+    }
+
+    /// The parts that the sweep left out. They count as unread until someone reads them.
+    pub fn take_skipped(&self) -> Vec<Run> {
+        std::mem::take(&mut *self.skipped.lock().unwrap())
+    }
+
+    pub fn give_up(&self, run: Run) {
+        self.bad.lock().unwrap().push(run);
+    }
+
+    /// Keeps a chunk in memory, in place of the oldest.
+    pub fn remember(&self, off: u64, data: Vec<u8>) {
+        let mut all = self.window.lock().unwrap();
+        all.push_back((off, Arc::new(data)));
+        if all.len() > WINDOW {
+            all.pop_front();
+        }
+    }
+
+    pub fn forget(&self) {
+        self.window.lock().unwrap().clear();
+    }
+
+    /// Fills `buf` from the chunks in memory, if they have all of it.
+    fn remembered(&self, off: u64, buf: &mut [u8]) -> bool {
+        if !self.one_head {
+            return false;
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = off + done as u64;
+            let chunk = {
+                let all = self.window.lock().unwrap();
+                match all.iter().find(|c| c.0 <= at && at - c.0 < c.1.len() as u64) {
+                    Some(c) => c.clone(),
+                    None => return false,
+                }
+            };
+            let from = (at - chunk.0) as usize;
+            let n = (chunk.1.len() - from).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&chunk.1[from..from + n]);
+            done += n;
+        }
+        true
     }
 
     fn block(&self, index: u64) -> Arc<Vec<u8>> {
@@ -128,7 +269,7 @@ impl Disk {
         // The last block of an image may end inside a sector.
         let sector = self.sector as usize;
         let mut data = vec![0u8; len.div_ceil(sector) * sector];
-        self.device(start, &mut data);
+        self.device(start, &mut data, Instant::now() + Duration::from_secs(PATIENCE));
         let data = Arc::new(data);
         let mut held = shard.lock().unwrap();
         if !held.blocks.contains_key(&index) {
@@ -164,7 +305,12 @@ impl Source for Disk {
         let sector = self.sector as u64;
         // A large aligned read goes straight to the device.
         if len as u64 >= BLOCK && off % sector == 0 && len as u64 % sector == 0 {
-            self.device(off, &mut buf[..len]);
+            if !self.remembered(off, &mut buf[..len]) {
+                self.device(off, &mut buf[..len], Instant::now() + Duration::from_secs(PATIENCE));
+            }
+            return len;
+        }
+        if self.remembered(off, &mut buf[..len]) {
             return len;
         }
         let mut done = 0usize;

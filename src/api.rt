@@ -158,6 +158,16 @@ impl Open {
     /// The index, with what the scan has found up to now.
     fn index(&self) -> MutexGuard<'_, Index> {
         let mut index = self.index.lock().unwrap();
+        let revision = self.session.revision();
+        if index.revision != revision {
+            // Files got a name, or their right blocks. Keep what the person has chosen.
+            let chosen: Vec<u32> = (0..index.len() as u32).filter(|id| index.is_picked(*id)).collect();
+            let mut fresh = Index::new(self.session.disk.size());
+            fresh.revision = revision;
+            fresh.add(self.session.since(0), &self.session.volumes());
+            fresh.pick(&chosen, true);
+            *index = fresh;
+        }
         if index.len() < self.session.count() {
             let volumes = self.session.volumes();
             let new = self.session.since(index.len());
@@ -1130,7 +1140,7 @@ impl App {
         if source.is_empty() {
             return Err("Choose what to scan first.".to_string());
         }
-        let options = scan::Options { deep, everywhere, threads: 0 };
+        let options = scan::Options { deep, everywhere, threads: 0, one_head: false };
         let session = match Session::new(source, options) {
             Ok(s) => Arc::new(s),
             Err(text) => return Err(self.advice(&text)),
@@ -1311,7 +1321,7 @@ mod tests {
         use crate::model::{FsKind, Run, Volume};
         let path = std::env::temp_dir().join(format!("recuva-api-{:?}.bin", std::thread::current().id()));
         std::fs::write(&path, vec![b'x'; 4096]).unwrap();
-        let options = scan::Options { deep: false, everywhere: false, threads: 1 };
+        let options = scan::Options { deep: false, everywhere: false, threads: 1, one_head: false };
         let session = Arc::new(Session::new(&path.to_string_lossy(), options).unwrap());
         let mut index = Index::new(4096);
         let mut files = Vec::new();

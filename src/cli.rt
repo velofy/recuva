@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.2.1";
 
 const HELP: &str = "Recuva by Velofy. File recovery for macOS, Windows and Linux.
 
@@ -37,6 +37,7 @@ options for scan and recover:
   --match <text>    keep files whose path has this text
   --all             keep live files and files whose content is gone too
   --everywhere      look for content inside live files too
+  --hard-disk       read one place after the other (disks that aren't SSDs always are)
   --threads <n>     use this many threads
   --json            print JSON
 
@@ -52,6 +53,7 @@ struct Args {
     quick: bool,
     all: bool,
     everywhere: bool,
+    hard_disk: bool,
     json: bool,
     no_open: bool,
     print_url: bool,
@@ -68,6 +70,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         quick: false,
         all: false,
         everywhere: false,
+        hard_disk: false,
         json: false,
         no_open: false,
         print_url: false,
@@ -94,6 +97,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             "--deep" => a.quick = false,
             "--all" => a.all = true,
             "--everywhere" => a.everywhere = true,
+            "--hard-disk" => a.hard_disk = true,
             "--json" => a.json = true,
             "--no-open" => a.no_open = true,
             "--print-url" => a.print_url = true,
@@ -243,7 +247,7 @@ pub fn device_json(d: &platform::Device) -> String {
 
 /// Runs a scan, with a progress line if a person is watching.
 fn scanned(source: &str, a: &Args) -> Result<Arc<Session>, String> {
-    let options = Options { deep: !a.quick, everywhere: a.everywhere, threads: a.threads };
+    let options = Options { deep: !a.quick, everywhere: a.everywhere, threads: a.threads, one_head: a.hard_disk };
     let session = Arc::new(Session::new(source, options)?);
     let worker = session.clone();
     let handle = std::thread::spawn(move || scan::run(&worker));

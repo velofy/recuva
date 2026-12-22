@@ -316,7 +316,10 @@ export async function results() {
     empty.hidden = !none;
     if (!none) return;
     const hidden = Object.values(status.groups).reduce((a, b) => a + b, 0);
-    if (!status.finished && !hidden) empty.replaceChildren(icon('search'), h('h2', null, 'Looking for files'), h('p', null, 'Files appear here as they are found. You can look at them and recover them while the scan runs.'));
+    const live = status.files - hidden;
+    const showLive = () => { f.origin.add('live'); again(); };
+    if (!hidden && live > 0 && !f.origin.has('live')) empty.replaceChildren(icon('folder'), h('h2', null, `${files(live)} on this disk aren’t deleted`), h('p', null, status.finished ? 'No deleted files were found. If the disk doesn’t open any more, these are the ones to copy.' : 'Deleted files appear here as they are found. If the disk doesn’t open any more, copy these.'), button('Show them', { onclick: showLive }));
+    else if (!status.finished && !hidden) empty.replaceChildren(icon('search'), h('h2', null, 'Looking for files'), h('p', null, 'Files appear here as they are found. You can look at them and recover them while the scan runs.'));
     else if (hidden) empty.replaceChildren(icon('filter'), h('h2', null, 'No file fits these filters'), h('p', null, `${files(hidden)} were found in all.`), button('Clear the filters', { onclick: clear }));
     else empty.replaceChildren(icon('search'), h('h2', null, 'No files found'), h('p', null, status.deep ? 'The drive may have erased the space of its deleted files, or it was overwritten. A drive that makes noises or gives errors needs a recovery lab.' : 'A deep scan reads every sector, and can find what the file system has forgotten.'), !status.deep && button('Start a deep scan', { onclick: deeper }));
   }

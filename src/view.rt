@@ -142,6 +142,8 @@ pub struct Index {
     pub totals: [(u64, u64); 8],
     source: u64,
     pub picked: u64,
+    /// The session's revision that this has.
+    pub revision: u64,
     pub picked_bytes: u64,
 }
 
@@ -223,6 +225,7 @@ impl Index {
             totals: [(0, 0); 8],
             source: source.max(1),
             picked: 0,
+            revision: 0,
             picked_bytes: 0,
         }
     }
