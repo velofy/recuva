@@ -78,6 +78,10 @@ pub fn devices() -> Vec<Device> {
         let trim = first_line(&format!("{}/queue/discard_max_bytes", dir)).parse::<u64>().unwrap_or(0) > 0;
         let removable = first_line(&format!("{}/removable", dir)) == "1";
         let (mount, kind_fs) = mounted(&mounts, &path);
+        // Ubuntu mounts each snap package as a disk of its own.
+        if kind_fs == "squashfs" {
+            continue;
+        }
         out.push(Device {
             path: path.clone(),
             name: name.clone(),
