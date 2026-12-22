@@ -34,7 +34,7 @@ Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0
 Recommends: pkexec | policykit-1
 Section: utils
 Priority: optional
-Homepage: https://velofy.github.io/recuva/
+Homepage: https://recuva.velofy.co/
 Description: Recover deleted, formatted and lost files
  An app and a command line tool. The engine is proved memory safe.
 CONTROL
