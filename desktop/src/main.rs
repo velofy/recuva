@@ -74,6 +74,13 @@ fn menu() -> muda::Result<muda::Menu> {
 }
 
 fn main() {
+    // WebKitGTK shares its picture with the window through the graphics card. With some drivers, and
+    // without one, that gives a black window.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
     if let Err(e) = run() {
         // Without a web view (an old Windows, or Linux without WebKitGTK), the browser does.
         eprintln!("recuva: {e}");
