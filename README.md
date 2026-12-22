@@ -1,6 +1,6 @@
 # Recuva landing page
 
-The site of [Recuva by Velofy](https://github.com/velofy/recuva), at https://velofy.github.io/recuva/.
+The site of [Recuva by Velofy](https://github.com/velofy/recuva), at https://velofy.co/recuva/.
 Static HTML, CSS and JavaScript: no build step, no dependencies, no cookies, no analytics.
 
 ## The idea

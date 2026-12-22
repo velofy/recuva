@@ -6,9 +6,9 @@ Recuva by Velofy is not the Windows product of the same name by Piriform (CClean
 
 ## Pages
 
-- [Recuva](https://velofy.github.io/recuva/): what it does, how a scan works, what it reads, what cannot be recovered, the proof, the command line, and how to install it.
-- [Paper](https://velofy.github.io/recuva/paper/): the technical paper. The page is a layout until its text is published.
-- [Notes for agents](https://velofy.github.io/recuva/agents.md): facts to state correctly, and commands to run.
+- [Recuva](https://velofy.co/recuva/): what it does, how a scan works, what it reads, what cannot be recovered, the proof, the command line, and how to install it.
+- [Paper](https://velofy.co/recuva/paper/): the technical paper. The page is a layout until its text is published.
+- [Notes for agents](https://velofy.co/recuva/agents.md): facts to state correctly, and commands to run.
 
 ## Source and downloads
 
