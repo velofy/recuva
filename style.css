@@ -36,6 +36,17 @@ html:not(.js) .stages li { min-height: 0; padding-block: 1.5rem }
 .btn-quiet:hover { background: var(--line) }
 .btn-quiet:active { background: var(--line) }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .9rem 1.6rem }
+/* Downloads. All are filled until the page knows the visitor's system. Then only that one is. */
+.gets { display: flex; flex-wrap: wrap; gap: .6rem }
+.get { gap: .6rem }
+.get svg { flex: none; margin-top: -.1em }
+:root[data-os='mac'] .gets, :root[data-os='win'] .gets, :root[data-os='android'] .gets { display: grid; grid-template-columns: 1fr 1fr; width: min(100%, 21rem) }
+:root[data-os='mac'] .gets [data-os='mac'], :root[data-os='win'] .gets [data-os='win'], :root[data-os='android'] .gets [data-os='android'] { grid-column: 1 / -1; order: -1 }
+.gets-more { color: var(--muted) }
+.dl { display: none }
+:root[data-os='mac'] [data-os='mac'] .dl, :root[data-os='win'] [data-os='win'] .dl, :root[data-os='android'] [data-os='android'] .dl { display: inline }
+:root[data-os='mac'] .get:not([data-os='mac']), :root[data-os='win'] .get:not([data-os='win']), :root[data-os='android'] .get:not([data-os='android']), :root[data-os='linux'] .get:not([data-os='linux']) { background: var(--inset); color: var(--ink) }
+:root[data-os='mac'] .get:not([data-os='mac']):hover, :root[data-os='win'] .get:not([data-os='win']):hover, :root[data-os='android'] .get:not([data-os='android']):hover, :root[data-os='linux'] .get:not([data-os='linux']):hover { background: var(--line) }
 
 /* ---- header ---- */
 .top { position: relative; z-index: 2; display: flex; align-items: center; gap: 2rem; min-height: 4.75rem }
@@ -64,7 +75,8 @@ html:not(.js) .stages li { min-height: 0; padding-block: 1.5rem }
 .hero { --d: min(57vw, 100svh - 5rem, 54rem); position: relative; display: grid; grid-template-columns: minmax(0, 1fr) var(--d); grid-template-rows: 1fr auto; column-gap: clamp(1.5rem, 3vw, 3rem); min-height: min(100svh - 4.75rem, 56rem); padding-bottom: clamp(2rem, 4vh, 3.5rem) }
 .hero-words { align-self: center; padding-block: .5rem 1.5rem }
 .hero-words .lead { margin-top: 1.4rem; max-width: 27em }
-.hero-words .actions { margin-top: 1.9rem }
+.hero-words .gets { margin-top: 1.9rem }
+.hero-words .gets-more { margin-top: 1rem }
 .hero-disk { grid-column: 2; grid-row: 1 / 3; align-self: center; width: var(--d) }
 .platter { position: relative; width: 100%; aspect-ratio: 1 }
 .platter canvas, .platter .still { position: absolute; inset: 0; width: 100%; height: 100% }
@@ -206,6 +218,7 @@ tbody tr { border-top: 1px solid var(--line) }
 .systems p, .systems .cmd-line { margin-top: .8rem }
 .systems p { color: var(--muted) }
 .systems code { color: inherit }
+.systems p a:not(.btn) { color: var(--accent-text) }
 .install .after { margin-top: clamp(2rem, 4vw, 3rem) }
 
 /* ---- questions ---- */
