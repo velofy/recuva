@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://velofy.github.io/recuva/"><picture>
+  <a href="https://recuva.velofy.co/"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/tile-dark.svg">
     <img alt="Recuva by Velofy" src="assets/tile-light.svg" width="440">
   </picture></a>
@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <a href="https://velofy.github.io/recuva/">Website</a> ·
+  <a href="https://recuva.velofy.co/">Website</a> ·
   <a href="https://github.com/velofy/recuva/releases/latest">Download</a> ·
-  <a href="https://velofy.github.io/recuva/paper/">Paper</a> ·
+  <a href="https://recuva.velofy.co/paper/">Paper</a> ·
   <a href="docs/ENGINE.md">How it works</a> ·
   <a href="docs/TESTING.md">Test it yourself</a>
 </p>
@@ -111,7 +111,7 @@ still on the disk are counted, since nothing can bring back the others.
 | No file system left, files in three pieces | 176 of 236 | **74.6%** |
 | **All** | **9,618 of 10,095** | **95.3%** |
 
-On the same images and by the same rule, PhotoRec 7.2 returned 64.9%. [The paper](https://velofy.github.io/recuva/paper/)
+On the same images and by the same rule, PhotoRec 7.2 returned 64.9%. [The paper](https://recuva.velofy.co/paper/)
 has every volume, seven more tools and what these numbers don't show: the images are synthetic, and none was written by
 Windows or by a camera. [Testing](docs/TESTING.md) says how to repeat it.
 
@@ -138,7 +138,7 @@ room, and each hour it runs can cost more data.
 
 One set of source files, two compilers. Rattle proves the program and builds it for Linux x86-64, and
 rustc builds the same files for macOS, Windows and Linux arm64. [The engine](docs/ENGINE.md) explains the
-five stages of a scan, and [the paper](https://velofy.github.io/recuva/paper/) has the methods, the
+five stages of a scan, and [the paper](https://recuva.velofy.co/paper/) has the methods, the
 measurements and the limits in detail.
 
 The proof says that the Linux executable is memory safe. It doesn't say that every file will be found:
