@@ -95,8 +95,8 @@
   }))
 
   // ---- the visitor's system, marked and put first ----
-  const ua = navigator.userAgent, os = /Android|iPhone|iPad/.test(ua) ? '' : /Mac/.test(ua) ? 'mac' : /Windows/.test(ua) ? 'win' : /Linux|X11/.test(ua) ? 'linux' : ''
-  if (os) $(`[data-os=${os}]`).classList.add('yours')
+  const os = document.documentElement.dataset.os // set by theme.js
+  if (os) $(`.systems > [data-os=${os}]`).classList.add('yours')
 
   // ---- measured results: bench.json. A field that is missing or null is not shown. ----
   const has = v => v !== undefined && v !== null && v !== ''
