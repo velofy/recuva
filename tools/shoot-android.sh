@@ -19,11 +19,12 @@ adb shell ls /sdcard/Pictures/holiday.jpg
 adb shell am force-stop $app
 adb shell am start -W -n $app/.MainActivity --es open plain; sleep 10
 adb exec-out screencap -p > shot-android-3.png
+adb shell "ps -A | grep -E 'recuva|velofy'" || true
+adb logcat -d -b crash | tail -40
+adb logcat -d | grep -iE "velofy|recuva" | tail -30
+adb shell pidof $app
 # The engine itself, as the app would use it.
-lib=$(adb shell pm path $app | head -1 | sed 's/package://; s/base.apk//' | tr -d '\r')
-adb shell "run-as $app true" 2>/dev/null || true
 adb push target/android/lib/x86_64/librecuva.so /data/local/tmp/recuva && adb shell chmod 755 /data/local/tmp/recuva
 adb shell "HOME=/sdcard /data/local/tmp/recuva recover /sdcard/Download/card.img --to /data/local/tmp/out"
 adb shell "find /data/local/tmp/out -name '*.jpg' | head"
 adb shell "find /data/local/tmp/out -name '*.jpg' | grep -q ."
-adb shell pidof $app

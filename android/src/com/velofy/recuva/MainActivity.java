@@ -64,6 +64,12 @@ public final class MainActivity extends Activity {
         return t;
     }
 
+    private Button strong(Button b) {
+        b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF1F5EFF));
+        b.setTextColor(0xFFFFFFFF);
+        return b;
+    }
+
     private void choice(LinearLayout to, String title, String about, String action, Runnable go) {
         TextView name = text(title, 18, true);
         name.setPadding(0, dp(20), 0, dp(4));
@@ -73,6 +79,7 @@ public final class MainActivity extends Activity {
         b.setText(action);
         b.setAllCaps(false);
         b.setMinHeight(dp(48));
+        strong(b);
         b.setOnClickListener(v -> go.run());
         to.addView(b);
     }
@@ -83,7 +90,7 @@ public final class MainActivity extends Activity {
         all.setOrientation(LinearLayout.VERTICAL);
         all.setPadding(dp(20), dp(12), dp(20), dp(24));
         all.addView(text("Recuva only reads what it scans. Recovered files go to a folder that you choose.", 15, false));
-        choice(all, "The trash", "Photos and videos that you deleted stay hidden on the phone for about 30 days. This finds them all, from every app.",
+        choice(all, "The trash", "Photos and videos that you deleted stay hidden on the phone for about 30 days. This finds the ones in Android\u2019s own trash, whichever app put them there.",
             "Look in the trash", () -> { if (allowed()) trash(); });
         choice(all, "A disk image", "A copy of a disk, a memory card or another phone, saved as a file.",
             "Open a disk image", () -> { if (allowed()) start(false); });
@@ -151,7 +158,7 @@ public final class MainActivity extends Activity {
         ListView list = new ListView(this);
         list.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
         list.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_multiple_choice, rows));
-        TextView none = text(found.isEmpty() ? "The trash is empty." : found.size() + " files. Choose what you want back.", 15, true);
+        TextView none = text(found.isEmpty() ? "The trash is empty." : found.size() + (found.size() == 1 ? " file" : " files") + ". Choose what you want back.", 15, true);
         none.setPadding(dp(16), dp(16), dp(16), dp(8));
         all.addView(none);
         all.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -173,6 +180,7 @@ public final class MainActivity extends Activity {
         });
         every.setEnabled(!found.isEmpty());
         back.setEnabled(!found.isEmpty());
+        if (!found.isEmpty()) strong(back);
         foot.addView(every);
         foot.addView(back);
         all.addView(foot);
