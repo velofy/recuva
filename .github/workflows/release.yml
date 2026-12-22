@@ -65,7 +65,7 @@ jobs:
           mmd -i card.img ::DCIM && mcopy -i card.img photo.jpg ::DCIM/photo.jpg && mdel -i card.img ::DCIM/photo.jpg
       - run: echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@v2
-        with: { api-level: 34, arch: x86_64, target: google_apis, profile: pixel_6, script: tools/shoot-android.sh }
+        with: { api-level: 34, arch: x86_64, target: default, profile: pixel_6, script: tools/shoot-android.sh }
       - uses: actions/upload-artifact@v4
         with: { name: android, path: dist/* }
       - uses: actions/upload-artifact@v4
