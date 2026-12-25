@@ -155,3 +155,5 @@ have come back, is the most useful report there is.
 
 [MIT](LICENSE). Not affiliated with Piriform, CCleaner or Gen Digital, whose Windows product has the same
 name, or with Anthropic.
+
+Made by [Velofy](https://velofy.co/). Co-founder: [Anish Kr Singh](https://anishfyi.com/).
